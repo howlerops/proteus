@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { gateBinary, type World, world } from '../fixture.ts'
-import { type Answer, cookie, send } from './client.ts'
+import { type Answer, freshPass, send, signIn } from './client.ts'
 
 let w: World
 before(async () => void (w = await world({ port: 4700 })))
@@ -23,12 +23,9 @@ let people = 0
 
 /** Signs a new person in the whole way and gives back both cookies. */
 async function editor(email = `r${people++}@example.com`) {
-  const token = new URL(w.invite(email, 'Ana')).searchParams.get('token')!
-  const own = await send(`${w.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `token=${token}` })
-  assert.equal(own.status, 307)
-  const app = await send(own.headers.location!, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `token=${token}` })
-  assert.equal(app.status, 303)
-  return { email, token, gate: cookie(own), app: cookie(app), enter: own.headers.location! }
+  const e = await signIn(send, w, w.invite(email, 'Ana'))
+  assert.deepEqual([e.own.status, e.into.status], [303, 303])
+  return { email, ...e }
 }
 const build = () => JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')).id as string
 const api = (op: string, c: string, more: Record<string, string> = {}, body: object = {}) =>
@@ -135,16 +132,20 @@ test('sign-in links and passes work once, and only from the gate’s own page', 
   const e = await editor()
   // The link again, and the pass again.
   assert.equal((await send(`${w.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `token=${e.token}` })).status, 404)
-  const again = await send(e.enter, { method: 'POST', headers: { ...FORM, origin: w.gate } })
+  const enter = (pass: string, h: Record<string, string> = { origin: w.gate }, method = 'POST') => send(`${w.app}/__live/enter`, { method, headers: { ...PAGE, ...FORM, ...h }, body: `pass=${pass}` })
+  const again = await enter(e.pass!)
   assert.ok(!again.headers['set-cookie'])
   // An editor who hands their own fresh pass to a visitor, to show them a page of the editor's making.
   for (const [method, h] of [['GET', {}], ['POST', {}], ['POST', { origin: 'https://evil.example' }], ['POST', { origin: 'null' }], ['POST', { origin: w.app }], ['POST', { referer: w.gate }]] as const) {
-    const open = await send(`${w.gate}/open`, { method: 'POST', headers: { ...FORM, origin: w.gate, cookie: e.gate } })
-    const res = await send(open.headers.location!, { method, headers: { ...PAGE, ...h } })
+    const pass = (await freshPass(send, w.gate, e.gate))!
+    const res = await enter(pass, h as Record<string, string>, method)
     assert.ok(!res.headers['set-cookie'], `${method} ${JSON.stringify(h)}`)
+    // It was good, and still is for the page it was made for.
+    assert.ok((await enter(pass)).headers['set-cookie'])
+    assert.ok(!(await send(`${w.app}/__live/enter?pass=${pass}`, { method: 'POST', headers: { ...FORM, origin: w.gate } })).headers['set-cookie'])
   }
   // Nor can another site press the gate's buttons.
-  for (const path of ['/signin', '/open', '/signout', '/send'])
+  for (const path of ['/signin', '/signout', '/send'])
     for (const origin of [undefined, 'null', w.app, 'https://evil.example', `${w.gate}.evil.example`])
       assert.equal((await send(`${w.gate}${path}`, { method: 'POST', headers: { ...FORM, cookie: e.gate, ...(origin ? { origin } : {}) }, body: 'token=x' })).status, 403, `${path} from ${origin}`)
 })
@@ -206,7 +207,8 @@ test('another address with the same gate behind it, such as a staging host', asy
   for (const host of ['staging.localhost:4700', 'localhost:4700', '127.0.0.1:4700', 'app.localhost', 'app.localhost:4700.evil.example', '', w.gate.slice(7)]) {
     const a = await send(`${w.app}/`, { headers: { ...PAGE, cookie: `${e.app}; ${e.gate}`, host } })
     assert.ok(!isEditor(a) || /Your changes/.test(a.text), host)
-    assert.ok(!SIGNS.test(a.text), host)
+    // The gate's own page, for someone signed in there, holds the button that opens the editor.
+    if (host !== w.gate.slice(7)) assert.ok(!SIGNS.test(a.text), host)
   }
 })
 

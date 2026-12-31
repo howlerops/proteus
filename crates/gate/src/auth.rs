@@ -66,6 +66,8 @@ impl Door {
 const HOURS: u64 = 8;
 const IDLE_MINUTES: u64 = 60;
 const INVITE_MINUTES: u64 = 15;
+/// How long the button on the gate's page works.
+const PASS_MINUTES: u64 = 10;
 
 pub struct Auth {
     key: [u8; 32],
@@ -280,7 +282,7 @@ impl Auth {
         let token = random();
         let mut all = self.passes.lock().expect("no panics while held");
         all.retain(|_, p| p.ends > now());
-        all.insert(digest(&token), Pass { who: who.clone(), epoch: self.epoch(&who.email), ends: now() + 30 });
+        all.insert(digest(&token), Pass { who: who.clone(), epoch: self.epoch(&who.email), ends: now() + PASS_MINUTES * 60 });
         token
     }
 
@@ -394,8 +396,9 @@ mod tests {
         assert!(a.use_pass(&p).is_none());
         assert!(a.invite("bob@example.com").is_err());
         let p = a.pass(&who);
+        assert!(a.passes.lock().unwrap().values().all(|p| p.ends <= now() + 10 * 60));
         a.passes.lock().unwrap().values_mut().for_each(|p| p.ends = now());
-        assert!(a.use_pass(&p).is_none(), "a pass is good for 30 seconds");
+        assert!(a.use_pass(&p).is_none(), "a pass is good for 10 minutes");
         let t = a.invite("ana@example.com").unwrap();
         let file = d.path().join("invites").join(digest(&t));
         let text = fs::read_to_string(&file).unwrap();

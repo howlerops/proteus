@@ -39,7 +39,7 @@ node examples/workshop/api/server.ts &
   --data .proteus --proxy /graphql=http://127.0.0.1:4401
 ```
 
-Then open the link it prints, press **Start editing**, and **Edit page**.
+Then open the link it prints, press **Sign in**, **Edit the site** and **Edit page**.
 
 To add it to your own app, see [Install](docs/install.md). For when the editor can appear, the attacks that were run, and what isn't covered, see [Safety](docs/safety.md).
 

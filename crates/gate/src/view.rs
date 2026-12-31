@@ -24,7 +24,7 @@ pub fn nothing() -> String {
 
 pub fn signin(who: &Person, token: &str) -> String {
     format!(
-        "<h1>Edit the site</h1><p>You're signing in as <strong>{}</strong>. If that isn't you, close this page.</p><p>You'll see the site as usual, with a small toolbar for changing words and looks. Nothing goes live until you send it and someone checks it.</p><form method=\"post\" action=\"/signin\"><input type=\"hidden\" name=\"token\" value=\"{}\"><button>Start editing</button></form>",
+        "<h1>Sign in</h1><p>You're signing in as <strong>{}</strong>. If that isn't you, close this page.</p><form method=\"post\" action=\"/signin\"><input type=\"hidden\" name=\"token\" value=\"{}\"><button>Sign in</button></form>",
         esc(&who.name),
         esc(token)
     )
@@ -75,7 +75,7 @@ pub fn sent(n: usize, url: Option<&str>, app: &str) -> String {
     )
 }
 
-pub fn home(who: &Person, list: &List, views: &[View]) -> String {
+pub fn home(who: &Person, list: &List, views: &[View], app: &str, pass: &str) -> String {
     let open = views.iter().filter(|v| v.sent.is_none()).count();
     let send = if open > 0 { format!(" <a href=\"/send\">Send {open}</a>") } else { String::new() };
     let sends: String = list
@@ -96,7 +96,9 @@ pub fn home(who: &Person, list: &List, views: &[View]) -> String {
         .collect();
     let sends = if sends.is_empty() { String::new() } else { format!("<h2>Sent before</h2><ul class=\"plain\">{sends}</ul>") };
     format!(
-        "<h1>Hello, {}</h1><form method=\"post\" action=\"/open\"><button>Edit the site</button>{send}</form>{sends}<form method=\"post\" action=\"/signout\"><h2>Finished?</h2><p>This ends editing on every device you've signed in on.</p><button class=\"plain\">Sign out</button></form>",
-        esc(&who.name)
+        "<h1>Hello, {}</h1><p>You'll see the site as usual, with a small toolbar for changing words and looks. Nothing goes live until you send it and someone checks it.</p><form method=\"post\" action=\"{}/__live/enter\"><input type=\"hidden\" name=\"pass\" value=\"{}\"><button>Edit the site</button>{send}</form>{sends}<form method=\"post\" action=\"/signout\"><h2>Finished?</h2><p>This ends editing on every device you've signed in on.</p><button class=\"plain\">Sign out</button></form>",
+        esc(&who.name),
+        esc(app),
+        esc(pass)
     )
 }

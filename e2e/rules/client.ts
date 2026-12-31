@@ -25,3 +25,15 @@ export const send: Send = (url, init = {}) => {
 }
 
 export const cookie = (a: Answer): string => (a.headers['set-cookie'] ?? []).map((c) => c.split(';')[0]).join('; ')
+
+const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
+/** Signs in the whole way, as a browser does: the link, the gate's own page, and the button on it. */
+export async function signIn(ask: Send, at: { app: string; gate: string }, link: string) {
+  const token = new URL(link).searchParams.get('token')!
+  const own = await ask(`${at.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: at.gate }, body: `token=${token}` })
+  const gate = cookie(own)
+  const pass = await freshPass(ask, at.gate, gate)
+  const into = await ask(`${at.app}/__live/enter`, { method: 'POST', headers: { ...FORM, origin: at.gate }, body: `pass=${pass}` })
+  return { token, pass, own, into, gate, app: cookie(into) }
+}
+export const freshPass = async (ask: Send, gate: string, c: string) => /name="pass" value="([^"]+)"/.exec((await ask(`${gate}/`, { headers: { accept: 'text/html', cookie: c } })).text)?.[1]

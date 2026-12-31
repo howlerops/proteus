@@ -53,7 +53,8 @@ export class Editor {
   }
   async signIn(person: string) {
     await this.page.goto(this.w.invite(person, 'Ana Ruiz'))
-    await this.page.getByRole('button', { name: 'Start editing' }).click()
+    await this.page.getByRole('button', { name: 'Sign in' }).click()
+    await this.page.getByRole('button', { name: 'Edit the site' }).click()
     await this.page.waitForURL(`${this.w.app}/`)
     await expect(this.ui.getByRole('button', { name: 'Edit page' })).toBeVisible()
   }

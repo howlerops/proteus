@@ -66,7 +66,7 @@ proteus-gate local --repo . --editor apps/web/dist-live-edit \
 - Add a `--proxy` for each path your dev server passes on. Point it at test data, never production.
 - It reads your working folder, so build again after you change code.
 
-Open the link, press **Start editing** and then **Edit page**, and tap around. **Changes** shows your numbers so far: labels found, and the middle and slowest time from pressing Change to seeing the new words. If a label is shown as a record by mistake, press **No, it's a label** so it counts as missed. **Copy results** copies numbers only, never words or names.
+Open the link, press **Sign in**, **Edit the site** and then **Edit page**, and tap around. **Changes** shows your numbers so far: labels found, and the middle and slowest time from pressing Change to seeing the new words. If a label is shown as a record by mistake, press **No, it's a label** so it counts as missed. **Copy results** copies numbers only, never words or names.
 
 ## 5. Choose the approved styles
 

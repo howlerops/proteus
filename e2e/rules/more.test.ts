@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { gateBinary, type World, world } from '../fixture.ts'
-import { type Answer, cookie, send } from './client.ts'
+import { type Answer, send, signIn } from './client.ts'
 
 const root = join(import.meta.dirname, '../..')
 const web = join(root, 'examples/workshop/apps/web')
@@ -69,10 +69,8 @@ let people = 0
 async function editor(where: keyof typeof at = 'https') {
   const s = at[where]()
   const email = `m${people++}@example.com`
-  const token = new URL(w.cli('invite', '--data', s.data, '--gate-origin', s.gate, '--name', 'Ana', email).out.trim()).searchParams.get('token')!
-  const own = await s.ask(`${s.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: s.gate }, body: `token=${token}` })
-  const into = await s.ask(own.headers.location!, { method: 'POST', headers: { ...FORM, origin: s.gate } })
-  return { email, own, into, gate: cookie(own), app: cookie(into) }
+  const link = w.cli('invite', '--data', s.data, '--gate-origin', s.gate, '--name', 'Ana', email).out.trim()
+  return { email, ...(await signIn(s.ask, s, link)) }
 }
 
 test('over https the cookies are locked down, and a browser that hides where a request comes from gets nothing', async () => {
@@ -103,7 +101,7 @@ test('a cookie from one gate opens no other, even on the same data folder', asyn
 
 test('every page on the gate’s own address runs nothing, can’t be framed and isn’t kept', async () => {
   const e = await editor()
-  for (const [method, path, c] of [['GET', '/', ''], ['GET', '/', e.gate], ['GET', '/signin', ''], ['GET', '/signin?token=x', ''], ['GET', '/send', e.gate], ['GET', '/send', ''], ['GET', '/nothing', ''], ['GET', '/open', e.gate], ['POST', '/send', e.gate], ['POST', '/open', '']] as const) {
+  for (const [method, path, c] of [['GET', '/', ''], ['GET', '/', e.gate], ['GET', '/signin', ''], ['GET', '/signin?token=x', ''], ['GET', '/send', e.gate], ['GET', '/send', ''], ['GET', '/nothing', ''], ['POST', '/send', e.gate], ['POST', '/signout', '']] as const) {
     const a = await ask(`${gate}${path}`, { method, headers: { ...PAGE, ...(c ? { cookie: c } : {}) } })
     const csp = String(a.headers['content-security-policy'])
     for (const rule of ["default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", `form-action 'self' ${app}`]) assert.ok(csp.includes(rule), `${method} ${path} ${rule}`)
@@ -274,11 +272,10 @@ test('local mode signs in too, and can’t send', async () => {
   await new Promise<void>((ok) => setTimeout(ok, 200))
   const [here, own] = ['http://localhost:4715', 'http://127.0.0.1:4715']
   assert.equal((await send(`${here}/`, { headers: PAGE })).status, 404)
-  const a = await send(`${own}/signin`, { method: 'POST', headers: { ...FORM, origin: own }, body: `token=${new URL(link).searchParams.get('token')}` })
-  const b = await send(a.headers.location!, { method: 'POST', headers: { ...FORM, origin: own } })
-  assert.match((await send(`${here}/`, { headers: { ...PAGE, cookie: cookie(b) } })).text, SIGNS)
+  const me = await signIn(send, { app: here, gate: own }, link)
+  assert.match((await send(`${here}/`, { headers: { ...PAGE, cookie: me.app } })).text, SIGNS)
   const id = JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')).id
-  const state = JSON.parse((await send(`${here}/__live/api/state`, { method: 'POST', headers: { cookie: cookie(b), origin: here, 'content-type': 'application/json' }, body: JSON.stringify({ build: id }) })).text).state
+  const state = JSON.parse((await send(`${here}/__live/api/state`, { method: 'POST', headers: { cookie: me.app, origin: here, 'content-type': 'application/json' }, body: JSON.stringify({ build: id }) })).text).state
   assert.deepEqual([state.local, state.send], [true, null])
   assert.notEqual(w.cli('remove', '--data', join(tmp, 'data'), 'you@localhost').code, 0)
   p.kill()

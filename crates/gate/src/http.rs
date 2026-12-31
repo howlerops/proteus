@@ -70,7 +70,6 @@ pub fn router(gate: G) -> Router {
         .route("/", get(home))
         .route("/signin", get(signin).post(signin_post))
         .route("/signout", post(signout))
-        .route("/open", post(open))
         .route("/send", get(send_page).post(send_post))
         .fallback(|| async { nothing() })
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], view::STYLE) }))
@@ -129,9 +128,14 @@ async fn app(g: G, editor: Router, req: Request) -> Reply {
     if live
         && req.method() == Method::POST
         && req.uri().path() == "/__live/enter"
-        && let Some(res) = enter(&g, &req)
+        && req.headers().get(header::ORIGIN).is_some_and(|o| o == g.gate_origin.as_str())
     {
-        return Ok(res);
+        let (parts, body) = req.into_parts();
+        let pass = tokio::time::timeout(BODY, to_bytes(body, 1024)).await.ok().and_then(Result::ok).unwrap_or_default();
+        if let Some(res) = enter(&g, &pass) {
+            return Ok(res);
+        }
+        return site(g, Request::from_parts(parts, Body::empty()), false).await;
     }
     site(g, req, who.is_some()).await
 }
@@ -397,13 +401,10 @@ fn sentence(s: &str) -> String {
     c.next().map_or_else(String::new, |f| format!("{}{}.", f.to_uppercase(), c.as_str()))
 }
 
-/// Opens the editor, for a form pressed on the gate's own page a moment ago. A link from anyone else
-/// doesn't count, or they could sign a visitor in as themselves. Any miss looks like a missing page.
-fn enter(g: &Gate, req: &Request) -> Option<Response> {
-    if req.headers().get(header::ORIGIN)? != g.gate_origin.as_str() {
-        return None;
-    }
-    let who = g.auth.use_pass(req.uri().query()?.strip_prefix("pass=")?)?;
+/// Opens the editor, for a form on the gate's own page. A link or form from anyone else doesn't count,
+/// or they could sign a visitor in as themselves. Any miss looks like a missing page.
+fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
+    let who = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
     let (value, life) = g.auth.session(&who, Door::App).ok()?;
     let mut res = Redirect::to("/").into_response();
     let h = res.headers_mut();
@@ -589,7 +590,7 @@ async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
     };
-    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1)).into_response())
+    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, &g.app_origin, &g.auth.pass(&who))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -611,21 +612,9 @@ async fn signin_post(State(g): State<G>, headers: HeaderMap, body: String) -> Re
     let token = body.strip_prefix("token=").unwrap_or("");
     let Some(who) = g.auth.accept(token) else { return Ok(nothing()) };
     let (value, life) = g.auth.session(&who, Door::Gate)?;
-    let mut res = to_app(&g, &who);
+    let mut res = Redirect::to("/").into_response();
     res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life))?);
     Ok(res)
-}
-
-/// Sends the form that was just pressed on to the app's address, as a form.
-fn to_app(g: &Gate, who: &Person) -> Response {
-    Redirect::temporary(&format!("{}/__live/enter?pass={}", g.app_origin, g.auth.pass(who))).into_response()
-}
-
-async fn open(State(g): State<G>, headers: HeaderMap) -> Response {
-    if !own_form(&g, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    g.who(&headers, Door::Gate).map_or_else(|| Redirect::to("/").into_response(), |who| to_app(&g, &who))
 }
 
 /// Signs out everywhere: this device, any other, and any copy of a cookie.

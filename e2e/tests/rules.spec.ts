@@ -70,13 +70,11 @@ test('a hostile script on the normal page can’t switch it on', async ({ page, 
 })
 
 test('an editor can’t sign a visitor in from a page of their own', async ({ editor: e, page, w, browser }) => {
-  // The editor gets a fresh pass, and stops their own browser from using it.
-  let pass = ''
+  // The editor takes the fresh pass from their own page instead of using it.
   await page.goto(`${w.gate}/`)
-  await page.route('**/__live/enter?*', (r) => ((pass = r.request().url()), r.abort()))
-  await page.getByRole('button', { name: 'Edit the site' }).click()
-  await expect.poll(() => pass).toContain('pass=')
-  const evil = await site(() => ({ type: 'text/html', body: `<form method="post" action="${pass}"><button>Win a bike</button></form>` }))
+  const pass = await page.locator('input[name=pass]').inputValue()
+  expect(pass).toHaveLength(43)
+  const evil = await site(() => ({ type: 'text/html', body: `<form method="post" action="${w.app}/__live/enter"><input type="hidden" name="pass" value="${pass}"><button>Win a bike</button></form>` }))
   const other = await browser.newContext()
   const p = await other.newPage()
   await p.goto(evil.at)
@@ -169,7 +167,8 @@ test('a site’s own worker can’t keep the editor for the next person', async 
   await expect(heading(page)).toHaveText('Todays jobs')
 
   await page.goto(w.invite(person, 'Ana Ruiz'))
-  await page.getByRole('button', { name: 'Start editing' }).click()
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('button', { name: 'Edit the site' }).click()
   await page.waitForURL(`${w.app}/`)
   const e = new Editor(page, w, info.project.name)
   await expect(e.ui.getByRole('button', { name: 'Edit page' })).toBeVisible()
