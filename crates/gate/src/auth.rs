@@ -30,6 +30,8 @@ struct Session {
     since: String,
     /// Changes when they sign out, which ends every session made before.
     epoch: String,
+    /// The app address it was made for, so a staging gate on the same folder opens nothing else.
+    app: String,
     door: String,
     /// Ends then, whatever happens.
     ends: u64,
@@ -68,8 +70,20 @@ const INVITE_MINUTES: u64 = 15;
 pub struct Auth {
     key: [u8; 32],
     dir: PathBuf,
+    app: String,
     /// One-time passes from the gate's address to the app's.
-    passes: Mutex<HashMap<String, (String, u64)>>,
+    passes: Mutex<HashMap<String, Pass>>,
+}
+
+struct Pass {
+    who: Person,
+    epoch: String,
+    ends: u64,
+}
+
+/// People type addresses in all sorts of ways. There is only one of each person.
+pub fn address(email: &str) -> String {
+    email.trim().to_lowercase()
 }
 
 pub fn now() -> u64 {
@@ -95,7 +109,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Auth {
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// `app` is the address sessions are good for. Commands that make none leave it empty.
+    pub fn open(dir: &Path, app: &str) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         for sub in ["invites", "sessions", "epochs"] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(sub))?;
@@ -107,7 +122,12 @@ impl Auth {
             write_private(&file, &b)?;
         }
         let key = fs::read(&file)?.try_into().ok().context("the key file is damaged")?;
-        Ok(Self { key, dir: dir.into(), passes: Mutex::default() })
+        Ok(Self { key, dir: dir.into(), app: app.into(), passes: Mutex::default() })
+    }
+    /// The same, for a folder a gate has already used. A mistyped folder must not look like an empty list.
+    pub fn existing(dir: &Path, app: &str) -> Result<Self> {
+        ensure!(dir.join("key").is_file(), "{} isn't a gate's data folder", dir.display());
+        Self::open(dir, app)
     }
 
     fn mac(&self, text: &str) -> Hmac<Sha256> {
@@ -128,25 +148,30 @@ impl Auth {
     }
 
     pub fn add_person(&self, email: &str, name: &str) -> Result<()> {
+        let email = &address(email);
         ensure!(email.contains('@') && !email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"".contains(c)), "that isn't an email address");
         ensure!(!name.trim().is_empty() && !name.chars().any(|c| c.is_control() || "<>".contains(c)), "that name can't be used");
         let _held = self.alone()?;
         let mut all = self.people();
-        let since = all.iter().find(|x| x.email == email).map_or_else(random, |x| x.since.clone());
-        all.retain(|x| x.email != email);
-        all.push(Person { email: email.into(), name: name.into(), since });
+        let since = all.iter().find(|x| x.email == *email).map_or_else(random, |x| x.since.clone());
+        all.retain(|x| x.email != *email);
+        all.push(Person { email: email.clone(), name: name.into(), since });
         write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)
     }
 
     pub fn remove_person(&self, email: &str) -> Result<()> {
+        let email = &address(email);
         let _held = self.alone()?;
         let mut all = self.people();
-        all.retain(|x| x.email != email);
+        let before = all.len();
+        all.retain(|x| x.email != *email);
+        ensure!(all.len() < before, "{email} isn't on the list, so nobody was removed");
         write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)?;
         self.sign_out(email)
     }
 
-    fn person(&self, email: &str) -> Option<Person> {
+    pub fn person(&self, email: &str) -> Option<Person> {
+        let email = address(email);
         self.people().into_iter().find(|p| p.email == email)
     }
 
@@ -163,6 +188,7 @@ impl Auth {
             email: who.email.clone(),
             since: who.since.clone(),
             epoch: self.epoch(&who.email),
+            app: self.app.clone(),
             door: door.tag().into(),
             ends: now() + life,
             idle: now() + IDLE_MINUTES * 60,
@@ -175,7 +201,7 @@ impl Auth {
     pub fn check(&self, cookie: &str, door: Door, used: bool) -> Option<Person> {
         let file = self.session_file(cookie);
         let mut s: Session = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;
-        if s.door != door.tag() || s.ends <= now() || s.idle <= now() {
+        if s.door != door.tag() || s.app != self.app || s.ends <= now() || s.idle <= now() {
             return None;
         }
         let who = self.person(&s.email).filter(|p| p.since == s.since && self.epoch(&p.email) == s.epoch)?;
@@ -204,8 +230,9 @@ impl Auth {
     }
     /// Ends every session someone has, on every device.
     pub fn sign_out(&self, email: &str) -> Result<()> {
+        let email = &address(email);
         write_private(&self.dir.join("epochs").join(digest(email)), random().as_bytes())?;
-        self.each_session(|s| s.email == email)
+        self.each_session(|s| s.email == *email)
     }
     fn sweep(&self) {
         let _ = self.each_session(|s| s.ends <= now() || s.idle <= now());
@@ -221,18 +248,22 @@ impl Auth {
 
     /// A sign-in link's secret. Only its hash is kept, and it works once.
     pub fn invite(&self, email: &str) -> Result<String> {
+        let email = &address(email);
         ensure!(self.person(email).is_some(), "add {email} first");
         let token = random();
         let since = self.person(email).map(|p| p.since).unwrap_or_default();
-        write_private(&self.dir.join("invites").join(digest(&token)), format!("{}\n{since}\n{email}", now() + INVITE_MINUTES * 60).as_bytes())?;
+        write_private(
+            &self.dir.join("invites").join(digest(&token)),
+            format!("{}\n{since}\n{}\n{email}", now() + INVITE_MINUTES * 60, self.epoch(email)).as_bytes(),
+        )?;
         Ok(token)
     }
 
     fn invited(&self, token: &str) -> Option<Person> {
         let text = fs::read_to_string(self.dir.join("invites").join(digest(token))).ok()?;
-        let mut parts = text.splitn(3, '\n');
-        let (ends, since, email) = (parts.next()?.parse::<u64>().ok()?, parts.next()?, parts.next()?);
-        (ends > now()).then(|| self.person(email))?.filter(|p| p.since == since)
+        let mut parts = text.splitn(4, '\n');
+        let (ends, since, epoch, email) = (parts.next()?.parse::<u64>().ok()?, parts.next()?, parts.next()?, parts.next()?);
+        (ends > now()).then(|| self.person(email))?.filter(|p| p.since == since && self.epoch(email) == epoch)
     }
     /// Who a link is for, without using it up.
     pub fn peek(&self, token: &str) -> Option<Person> {
@@ -245,17 +276,18 @@ impl Auth {
         who
     }
 
-    pub fn pass(&self, email: &str) -> String {
+    pub fn pass(&self, who: &Person) -> String {
         let token = random();
         let mut all = self.passes.lock().expect("no panics while held");
-        all.retain(|_, (_, ends)| *ends > now());
-        all.insert(digest(&token), (email.into(), now() + 30));
+        all.retain(|_, p| p.ends > now());
+        all.insert(digest(&token), Pass { who: who.clone(), epoch: self.epoch(&who.email), ends: now() + 30 });
         token
     }
 
     pub fn use_pass(&self, token: &str) -> Option<Person> {
-        let (email, ends) = self.passes.lock().expect("no panics while held").remove(&digest(token))?;
-        (ends > now()).then(|| self.person(&email))?
+        let p = self.passes.lock().expect("no panics while held").remove(&digest(token))?;
+        let still = p.ends > now() && self.epoch(&p.who.email) == p.epoch;
+        still.then(|| self.person(&p.who.email))?.filter(|x| x.since == p.who.since)
     }
 }
 
@@ -265,7 +297,7 @@ mod tests {
 
     fn auth() -> (tempfile::TempDir, Auth, Person) {
         let d = tempfile::tempdir().unwrap();
-        let a = Auth::open(d.path()).unwrap();
+        let a = Auth::open(d.path(), "https://app.example").unwrap();
         a.add_person("ana@example.com", "Ana").unwrap();
         let p = a.person("ana@example.com").unwrap();
         (d, a, p)
@@ -274,7 +306,7 @@ mod tests {
     #[test]
     fn nobody_can_edit_until_someone_is_added() {
         let d = tempfile::tempdir().unwrap();
-        let a = Auth::open(d.path()).unwrap();
+        let a = Auth::open(d.path(), "https://app.example").unwrap();
         assert!(a.people().is_empty());
         assert!(a.invite("ana@example.com").is_err());
         // A damaged list lets nobody in, rather than everybody.
@@ -350,23 +382,100 @@ mod tests {
     }
 
     #[test]
-    fn links_work_once() {
-        let (_d, a, _) = auth();
+    fn links_and_passes_work_once_and_not_for_long() {
+        let (d, a, who) = auth();
         let t = a.invite("ana@example.com").unwrap();
         assert!(a.accept("nope").is_none());
         assert_eq!(a.peek(&t).unwrap().name, "Ana");
         assert!(a.accept(&t).is_some());
         assert!(a.peek(&t).is_none() && a.accept(&t).is_none());
-        let p = a.pass("ana@example.com");
+        let p = a.pass(&who);
         assert!(a.use_pass(&p).is_some());
         assert!(a.use_pass(&p).is_none());
         assert!(a.invite("bob@example.com").is_err());
+        let p = a.pass(&who);
+        a.passes.lock().unwrap().values_mut().for_each(|p| p.ends = now());
+        assert!(a.use_pass(&p).is_none(), "a pass is good for 30 seconds");
+        let t = a.invite("ana@example.com").unwrap();
+        let file = d.path().join("invites").join(digest(&t));
+        let text = fs::read_to_string(&file).unwrap();
+        let (ends, rest) = text.split_once('\n').unwrap();
+        assert!(ends.parse::<u64>().unwrap() <= now() + 15 * 60);
+        fs::write(&file, format!("{}\n{rest}", now())).unwrap();
+        assert!(a.accept(&t).is_none(), "a link is good for 15 minutes");
+    }
+
+    #[test]
+    fn signing_out_or_removal_also_ends_what_was_on_its_way() {
+        let (_d, a, who) = auth();
+        let (p, t) = (a.pass(&who), a.invite("ana@example.com").unwrap());
+        a.sign_out("ana@example.com").unwrap();
+        assert!(a.use_pass(&p).is_none() && a.accept(&t).is_none());
+        let p = a.pass(&who);
+        a.remove_person("ana@example.com").unwrap();
+        a.add_person("ana@example.com", "Ana").unwrap();
+        assert!(a.use_pass(&p).is_none());
+    }
+
+    #[test]
+    fn one_person_however_the_address_is_typed() {
+        let (d, a, _) = auth();
+        a.add_person(" Ana@Example.com ", "Ana").unwrap();
+        assert_eq!(a.people().len(), 1);
+        assert!(a.remove_person("anna@example.com").unwrap_err().to_string().contains("nobody was removed"));
+        a.remove_person("ANA@example.com ").unwrap();
+        assert!(a.people().is_empty());
+        let typo = d.path().join("typo");
+        assert!(Auth::existing(&typo, "").is_err() && !typo.exists());
+    }
+
+    #[test]
+    fn a_session_is_for_one_address() {
+        let (d, a, p) = auth();
+        let (c, _) = a.session(&p, Door::App).unwrap();
+        assert!(Auth::open(d.path(), "https://staging.example").unwrap().check(&c, Door::App, true).is_none());
+    }
+
+    #[test]
+    fn only_this_user_can_read_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, a, p) = auth();
+        a.session(&p, Door::App).unwrap();
+        a.invite("ana@example.com").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for sub in ["sessions", "invites", "epochs"] {
+            assert_eq!(mode(&d.path().join(sub)), 0o700);
+            for f in fs::read_dir(d.path().join(sub)).unwrap() {
+                assert_eq!(mode(&f.unwrap().path()), 0o600);
+            }
+        }
+        assert_eq!((mode(&d.path().join("key")), mode(&d.path().join("people.json"))), (0o600, 0o600));
+    }
+
+    #[test]
+    fn commands_at_the_same_time_dont_undo_each_other() {
+        let (d, a, _) = auth();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let d = &d;
+                s.spawn(move || {
+                    let a = Auth::open(d.path(), "").unwrap();
+                    for n in 0..10 {
+                        a.add_person(&format!("p{i}-{n}@example.com"), "P").unwrap();
+                        if n % 2 == 0 {
+                            a.remove_person(&format!("p{i}-{n}@example.com")).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(a.people().len(), 1 + 8 * 5);
     }
 
     #[test]
     fn a_second_gate_on_the_same_data_agrees() {
         let (d, a, p) = auth();
         let (c, _) = a.session(&p, Door::Gate).unwrap();
-        assert!(Auth::open(d.path()).unwrap().check(&c, Door::Gate, true).is_some());
+        assert!(Auth::open(d.path(), "https://app.example").unwrap().check(&c, Door::Gate, true).is_some());
     }
 }

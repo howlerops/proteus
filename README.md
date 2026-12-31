@@ -17,7 +17,7 @@ Asking for bigger changes in plain words comes next. That code will only ever ru
 
 ## How it works
 
-1. `vite build --mode live-edit` makes a second build, with each element marked. Your normal `vite build` doesn't change by a single byte, and [a test](packages/vite/test/no-trace.test.ts) keeps it that way.
+1. `PROTEUS_EDITOR_BUILD=yes vite build --mode live-edit` makes a second build, with each element marked. Your normal `vite build` doesn't change by a single byte, and [a test](packages/vite/test/no-trace.test.ts) keeps it that way.
 2. The gate, a small Rust server, gives that build only to people who are signed in as editors.
 3. When someone changes some words, the gate finds the exact string in the deployed commit, changes it in memory, and compares the code before and after. If anything but plain words or an approved style changed, it refuses.
 4. It compiles only the function that changed and swaps it into the page with React's own refresh tool, so open panels and typed text stay as they were.
@@ -39,9 +39,9 @@ node examples/workshop/api/server.ts &
   --data .proteus --proxy /graphql=http://127.0.0.1:4401
 ```
 
-Then open http://localhost:4400 and press **Edit page**.
+Then open the link it prints, press **Start editing**, and **Edit page**.
 
-To add it to your own app, see [Install](docs/install.md). For what it protects against and what it doesn't, see [Safety](docs/safety.md).
+To add it to your own app, see [Install](docs/install.md). For when the editor can appear, the attacks that were run, and what isn't covered, see [Safety](docs/safety.md).
 
 ## What's here
 

@@ -31,3 +31,6 @@ small, .look { color: var(--muted); font-size: 13px; }
 .err { color: var(--err); }
 button.plain { background: transparent; color: var(--fg); border: 1px solid var(--border); }
 strong { color: var(--fg); font-weight: 600; }
+/* A page opened under someone's finger can't be pressed before they've seen it. */
+form button { animation: seen 0.8s; }
+@keyframes seen { from, 99% { visibility: hidden; } }

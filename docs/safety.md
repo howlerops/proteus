@@ -2,6 +2,45 @@
 
 What Proteus protects, how, and what it doesn't cover. It hasn't had an outside security review.
 
+## When the editor can appear
+
+Four rules. Each fails closed: a mistake gives no editor, never one too many.
+
+1. **Off unless asked for twice.** A normal build holds nothing of the editor. An editor build needs both `--mode live-edit` and `PROTEUS_EDITOR_BUILD=yes`. One alone, a misspelling, a second copy of the plugin, a source map or an output folder that could mix with the normal build stops it. Its pages are named so that no web server shows them, its scripts won't start without the gate, and `proteus-gate trace` fails a pipeline on any sign of it.
+2. **The gate decides, on every request.** Nothing in the page counts: no address, storage, script or plugin option. The build's own files, the person's changes and every edit need a session the gate issued, asked for by the page itself.
+3. **Named people only.** The list starts empty. A session lasts 8 hours at most and ends after one idle hour. `proteus-gate remove` works on the next request, stops a Send that is under way, and takes the toolbar off an open page within about a second.
+4. **Everyone else gets what a missing file gives:** the same status, headers and body. The gate's own address says "Nothing here" without a good link.
+
+### Attacks run
+
+By the author, and then by a separate reviewer who was given the code and the four rules. Everything here is a test that runs on each pull request, over plain HTTP (`e2e/rules`), in Chrome, Firefox and Safari's engine (`e2e/tests/rules.spec.ts`), or on the build itself (`packages/vite/test/switch.test.ts`).
+
+| Attack | Result |
+| --- | --- |
+| Cookies that are forged, cut, swapped between the two addresses, expired, idle, copied after sign-out, or made by a staging gate | No editor. Sessions are kept on the gate, so there's nothing to forge |
+| Sign-in links and passes used twice, late, after a removal, or from another site to sign a visitor in | Refused. *Got through at first:* an editor could sign a visitor in from a page of their own, and a pass outlived signing out |
+| Someone removed mid-session: open page, back button, held-open request, a Send under way | Ends at once. *Got through at first:* the held request, the Send, and a mistyped `remove` that said nothing |
+| A shared cache, a cache that ignores its rules, and a site's own service worker | Editor answers are never to be kept, workers are cleared out, and a visitor who is sent an editor's page gets no toolbar. `probe` catches a cache that breaks the rules. *Got through at first:* the probe itself filled such a cache |
+| The editor build put online, over the normal one, renamed, in part, or compressed | Not served, and found by `trace`. *Got through at first:* files written over the site while the gate ran, and compressed ones |
+| The plugin added twice, misconfigured, or with the bundler's own output settings | Stops. *Got through at first:* the bundler's folder and source map settings, and pages added by other plugins |
+| Guessed names, path tricks, odd methods and hosts, and timing | The same answer as for a missing file |
+| Another site, or another name under the same domain, using an editor's cookie in a script, frame or form | Refused |
+| A hostile script on the app's page switching the editor on, or pressing Send | Neither works. Send can't be framed, scripted, or pressed by a double click it was opened under |
+| Bad or stalled answers from the API behind the gate | A bare error. *Got through at first:* the wording gave the gate away, and a stalled API could take the site down |
+
+### What stays your job
+
+- **Your CDN or front server.** Proteus marks every editor answer `private, no-store`, and a CDN can be told to ignore that. Leave this site out of any "cache everything" rule, pass cookies and the `Host` and `Sec-Fetch-*` headers through, and run `proteus-gate probe` after each change there. If it fails, turn editing off and empty the cache.
+- **Your pipeline.** Run `proteus-gate trace dist` on every build before it goes online, and set `PROTEUS_EDITOR_BUILD` only in the job that makes the editor build.
+- **Two unrelated domains** for the app and the gate. The gate refuses to start with two names under one.
+- **The devices editors use.** Someone who copies a live session cookie off an editor's device can use it until it ends or they sign out.
+
+### Still open
+
+- Tested on real browser engines, on Linux. Not on a real phone, on Safari itself, or behind a real CDN.
+- A malicious *editor* who also has a hostile script on your site could give a visitor their own session, in browsers that don't yet know the `__Host-Http-` cookie prefix. The visitor would see that editor's private word changes and could not send anything.
+- Anyone who has been sent the editor's files has them. Taking someone off the list can't take back what their browser already loaded.
+
 ## Who is trusted
 
 - **Trusted:** the repo's main branch, the gate and the machine it runs on, and the people who review pull requests.
@@ -12,7 +51,7 @@ What Proteus protects, how, and what it doesn't cover. It hasn't had an outside 
 
 | Threat | What stops it |
 | --- | --- |
-| A visitor finds the editor | The normal build has no trace of it. The editor build, its scripts and its API answer only to a signed cookie, checked against the list of people on every request |
+| A visitor finds the editor | The normal build has no trace of it. The editor build, its scripts and its API answer only to a session kept on the gate, checked against the list of people on every request. See above |
 | Code hidden in a "typo fix" | The gate blanks every plain string and compares what's left, byte for byte, before and after. Links, handlers, conditions, imports and comments all count as code and are refused. It checks the finished branch again, from Git, before pushing |
 | Words that turn into code | New words are written as a string where the markup would read them otherwise |
 | Words that mislead a reviewer | Hidden and direction-changing characters are refused. In the pull request, people's words sit in code spans, so they can't tag anyone or draw links |
@@ -29,7 +68,7 @@ What Proteus protects, how, and what it doesn't cover. It hasn't had an outside 
 - **A wrong but harmless-looking change.** Someone can type something untrue. That's what review is for.
 - **Strings your code also compares against.** If a listed key such as `label` is used in logic, changing it changes behaviour. Keep such keys off the `words` list.
 - **The gate's own host.** Whoever controls it can push branches with its token. Give the token access to one repo, for contents and pull requests only.
-- **Signing in.** One-time links are only as private as the channel you send them through. Single sign-on isn't built yet.
+- **Signing in.** One-time links are only as private as the channel you send them through. The page shows whose link it is before it's used. Single sign-on isn't built yet.
 
 ## Reporting a problem
 

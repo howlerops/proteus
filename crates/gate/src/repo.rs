@@ -5,7 +5,11 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Result, bail, ensure};
@@ -28,7 +32,13 @@ impl Repo {
         if let Some(i) = input {
             child.stdin.take().expect("piped").write_all(i)?;
         }
-        let out = child.wait_with_output()?;
+        let done = Arc::new(AtomicBool::new(false));
+        if matches!(args.first(), Some(&"fetch" | &"push")) {
+            give_up(child.id(), done.clone());
+        }
+        let out = child.wait_with_output();
+        done.store(true, Ordering::Relaxed);
+        let out = out?;
         if !out.status.success() {
             bail!("git {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -90,6 +100,27 @@ impl Repo {
         self.run(&["push", "--quiet", &format!("--force-with-lease={to}:"), "--end-of-options", remote, &format!("{commit}:{to}")], None, &[])?;
         Ok(())
     }
+
+    /// Takes back a branch that was pushed a moment ago.
+    pub fn unpush(&self, remote: &str, branch: &str) -> Result<()> {
+        self.run(&["push", "--quiet", "--end-of-options", remote, &format!(":refs/heads/{branch}")], None, &[])?;
+        Ok(())
+    }
+}
+
+/// A remote that doesn't answer must not hold a person's list for good.
+fn give_up(pid: u32, done: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        for _ in 0..600 {
+            std::thread::sleep(Duration::from_millis(100));
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+        }
+    });
 }
 
 struct Temp(PathBuf);

@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import { extname, join } from 'node:path'
-import { expect, test } from '../helpers.ts'
+import { Editor, expect, test } from '../helpers.ts'
 
 const heading = (page: import('@playwright/test').Page) => page.getByRole('heading', { level: 1 })
 const built = join(import.meta.dirname, '../../examples/workshop/apps/web/dist-live-edit')
@@ -34,7 +34,7 @@ test('going back after signing out doesn’t bring the editor back', async ({ ed
   await e.change(heading(page), 'Only for me')
   await page.goto(`${w.gate}/`)
   await page.getByRole('button', { name: 'Sign out' }).click()
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Nothing here' })).toBeVisible()
   await page.goBack()
   await page.goBack().catch(() => {})
   await page.goto(w.app)
@@ -142,4 +142,90 @@ test('the editor build can’t leave a worker behind', async ({ editor: e, page,
   const got = await page.evaluate((u) => navigator.serviceWorker?.register(u).then(() => 'registered', () => 'refused') ?? 'refused', `${w.app}/assets/${js}`)
   expect(got).toBe('refused')
   e.attacked = true
+})
+
+test('going back after being taken off the list doesn’t bring the editor back', async ({ editor: e, page, w, person }) => {
+  e.attacked = true
+  await e.on()
+  await e.change(heading(page), 'Only for me')
+  await page.goto('about:blank')
+  w.cli('remove', '--data', w.data, person)
+  await page.goBack()
+  await expect(page.locator('live-edit')).toHaveCount(0, { timeout: 4000 })
+  await expect(heading(page)).toHaveText('Todays jobs')
+})
+
+test('a site’s own worker can’t keep the editor for the next person', async ({ page, w, person, context }, info) => {
+  // As a visitor first: the worker of the normal site keeps every page it sees.
+  await page.goto(w.app)
+  const has = await page.evaluate(async () => {
+    if (!navigator.serviceWorker) return false
+    await navigator.serviceWorker.register('/worker.js')
+    await navigator.serviceWorker.ready
+    return true
+  })
+  test.skip(!has, 'no workers in this browser')
+  await page.reload()
+  await expect(heading(page)).toHaveText('Todays jobs')
+
+  await page.goto(w.invite(person, 'Ana Ruiz'))
+  await page.getByRole('button', { name: 'Start editing' }).click()
+  await page.waitForURL(`${w.app}/`)
+  const e = new Editor(page, w, info.project.name)
+  await expect(e.ui.getByRole('button', { name: 'Edit page' })).toBeVisible()
+  const workers = () => page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length)
+  await expect.poll(() => workers().catch(() => -1)).toBe(0)
+  await expect(e.ui.getByRole('button', { name: 'Edit page' })).toBeVisible()
+  await e.on()
+  await e.change(heading(page), 'Only for me')
+  const kept = () =>
+    page.evaluate(async () => {
+      const out: string[] = []
+      for (const k of await caches.keys()) {
+        const c = await caches.open(k)
+        for (const q of await c.keys()) if (/__LE|__live|Only for me/.test(await (await c.match(q))!.text())) out.push(q.url)
+      }
+      return out
+    })
+  await expect.poll(() => kept().catch(() => ['busy'])).toEqual([])
+
+  w.cli('remove', '--data', w.data, person)
+  await expect(page.locator('live-edit')).toHaveCount(0, { timeout: 4000 })
+  await context.setOffline(true)
+  const p = await context.newPage()
+  await p.goto(w.app).catch(() => {})
+  await expect(p.locator('live-edit')).toHaveCount(0)
+  await expect(p.getByText('Only for me')).toHaveCount(0)
+  await context.setOffline(false)
+})
+
+test('the gate’s pages can’t be framed, opened under a finger, or steered', async ({ editor: e, page, w }) => {
+  e.attacked = true
+  await e.on()
+  await e.change(heading(page), 'Mine')
+  const before = w.pulls.length
+  const evil = await site(() => ({ type: 'text/html', body: `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button><iframe src="${w.gate}/send"></iframe>` }))
+  const p = await page.context().newPage()
+  await p.goto(evil.at)
+  // A frame that was let in would hold our heading. Being unreadable from outside proves nothing.
+  await p.waitForTimeout(500)
+  for (const f of p.frames().slice(1)) expect(await f.locator('h1').count().catch(() => 0)).toBe(0)
+
+  const [tab] = await Promise.all([page.context().waitForEvent('page'), p.locator('#go').click()])
+  // The second press of a double press, landing on Send the moment it is drawn.
+  await tab.waitForFunction(() => document.querySelector('form button'))
+  const box = await tab.evaluate(() => {
+    const r = document.querySelector('form button')!.getBoundingClientRect()
+    return [r.x + r.width / 2, r.y + r.height / 2] as const
+  })
+  await tab.mouse.click(...box)
+  await tab.waitForTimeout(200)
+  expect(w.pulls.length).toBe(before)
+  // The page that opened it has no hold on it.
+  expect(await p.evaluate(() => (window as unknown as { w: Window | null }).w?.closed ?? true)).toBe(true)
+  // And it works for someone who has seen it.
+  await expect(tab.getByRole('button', { name: 'Send' })).toBeVisible()
+  await tab.getByRole('button', { name: 'Send' }).click()
+  await expect(tab.getByRole('heading', { name: 'Sent' })).toBeVisible()
+  evil.close()
 })

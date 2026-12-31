@@ -18,8 +18,8 @@ pub fn page(title: &str, body: String) -> Html<String> {
     ))
 }
 
-pub fn signed_out() -> String {
-    "<h1>Sign in</h1><p>Open your sign-in link to start editing. If you don't have one, ask whoever looks after the site.</p>".into()
+pub fn nothing() -> String {
+    "<h1>Nothing here</h1><p>If someone sent you a link, open it again, or ask them for a new one. Links work once, for 15 minutes.</p>".into()
 }
 
 pub fn signin(who: &Person, token: &str) -> String {
@@ -28,10 +28,6 @@ pub fn signin(who: &Person, token: &str) -> String {
         esc(&who.name),
         esc(token)
     )
-}
-
-pub fn expired() -> String {
-    "<h1>This link has been used</h1><p>Sign-in links work once, for 15 minutes. Ask for a new one.</p>".into()
 }
 
 fn what(v: &View) -> String {

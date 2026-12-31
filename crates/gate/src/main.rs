@@ -2,6 +2,7 @@
 
 mod auth;
 mod http;
+mod origin;
 mod repo;
 mod send;
 mod store;
@@ -59,6 +60,11 @@ enum Cmd {
         data: PathBuf,
         email: String,
     },
+    /// Say who can edit.
+    People {
+        #[arg(long)]
+        data: PathBuf,
+    },
     /// Look for any sign of the editor in a folder that's about to go online. Fails if there is one.
     Trace { folder: PathBuf },
     /// Ask the live address for pages as an editor and then as a visitor, and fail if the visitor gets
@@ -68,8 +74,12 @@ enum Cmd {
         data: PathBuf,
         #[arg(long)]
         app_origin: String,
-        /// The editor to ask as. Ends that person's other sessions.
-        email: String,
+        /// Also try under this page, for a front server with rules of its own there.
+        #[arg(long)]
+        route: Vec<String>,
+        /// Ask this server instead of looking the address up, such as one CDN location.
+        #[arg(long)]
+        through: Option<String>,
     },
     /// Say what kind of change lies between two commits. Fails if it is more than words and styles.
     Check {
@@ -160,11 +170,16 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         Cmd::Serve(s) => serve(*s)?,
         Cmd::Local(l) => local(*l)?,
         Cmd::Invite { data, gate_origin, email, name } => {
-            let auth = Auth::open(&data)?;
+            let auth = Auth::open(&data, "")?;
             auth.add_person(&email, &name)?;
             println!("{}/signin?token={}", gate_origin.trim_end_matches('/'), auth.invite(&email)?);
         }
-        Cmd::Remove { data, email } => Auth::open(&data)?.remove_person(&email)?,
+        Cmd::Remove { data, email } => {
+            let auth = Auth::existing(&data, "")?;
+            auth.remove_person(&email)?;
+            println!("Removed. {}", left(&auth));
+        }
+        Cmd::People { data } => println!("{}", left(&Auth::existing(&data, "")?)),
         Cmd::Trace { folder } => {
             let found = trace::find(&folder)?;
             for f in &found {
@@ -175,7 +190,10 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
                 return Ok(ExitCode::from(2));
             }
         }
-        Cmd::Probe { data, app_origin, email } => trace::probe(&Auth::open(&data)?, app_origin.trim_end_matches('/'), &email)?,
+        Cmd::Probe { data, app_origin, route, through } => {
+            let origin = origin::read(&app_origin)?;
+            trace::probe(&Auth::existing(&data, &origin)?, &origin, through.as_deref(), &route)?;
+        }
         Cmd::Check { repo, base, head } => {
             let repo = Repo { dir: repo };
             let (base, head) = (repo.resolve(&base)?, repo.resolve(&head)?);
@@ -186,6 +204,11 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn left(auth: &Auth) -> String {
+    let all: Vec<String> = auth.people().into_iter().map(|p| p.email).collect();
+    if all.is_empty() { "Nobody can edit.".into() } else { format!("Can edit: {}", all.join(", ")) }
 }
 
 fn policy(text: Option<String>) -> Result<Policy> {
@@ -226,18 +249,17 @@ fn proxies(c: &Common) -> Result<Vec<(String, String)>> {
 
 fn serve(s: Serve) -> Result<()> {
     let l = load(&s.common, false)?;
+    for f in trace::files(&s.common.editor)? {
+        let name = f.to_string_lossy();
+        ensure!(!name.ends_with(".html") && !name.ends_with(".map"), "{} is in the editor build, where a web server would show it", f.display());
+    }
     if let Some(site) = &s.site {
-        ensure!(site.join("index.html").is_file(), "{} has no index.html", site.display());
         let found = trace::find(site)?;
         ensure!(found.is_empty(), "the editor is in {}, which everyone would get: {}", site.display(), found.join(", "));
     }
-    for o in [&s.app_origin, &s.gate_origin] {
-        let secure = o.starts_with("https://");
-        let local = o.starts_with("http://") && s.listen.ip().is_loopback();
-        ensure!(secure || local, "{o} must use https");
-        ensure!(!o[8..].contains('/'), "{o} must be an address with no path");
-    }
-    ensure!(s.app_origin != s.gate_origin, "the gate needs its own address, so the app's page can't press Send");
+    let (app_origin, gate_origin) = (origin::read(&s.app_origin)?, origin::read(&s.gate_origin)?);
+    ensure!(app_origin.starts_with("https://") || s.listen.ip().is_loopback(), "{app_origin} must use https");
+    origin::apart(&app_origin, &gate_origin)?;
     let host = match (s.github, s.github_token_file) {
         (Some(repo), Some(token)) => {
             ensure!(repo.split('/').count() == 2 && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)), "write --github as owner/name");
@@ -249,7 +271,7 @@ fn serve(s: Serve) -> Result<()> {
     start(
         s.listen,
         Gate {
-            auth: Auth::open(&s.common.data)?,
+            auth: Auth::open(&s.common.data, &app_origin)?,
             store: Store(s.common.data.clone()),
             overlay: fs::read_to_string(&s.common.overlay).context("reading the overlay")?,
             proxy: proxies(&s.common)?,
@@ -262,8 +284,8 @@ fn serve(s: Serve) -> Result<()> {
             allowed: l.allowed,
             target: Some(target),
             locks: Mutex::new(HashMap::new()),
-            app_origin: s.app_origin,
-            gate_origin: s.gate_origin,
+            app_origin,
+            gate_origin,
             local: false,
         },
     )
@@ -275,7 +297,7 @@ fn local(l: Local) -> Result<()> {
     let own = format!("http://127.0.0.1:{}", l.port);
     // Apart from any real list, so this person can never sign in there.
     let data = l.common.data.join("local");
-    let auth = Auth::open(&data)?;
+    let auth = Auth::open(&data, &origin)?;
     auth.add_person("you@localhost", "You")?;
     println!("Open {own}/signin?token={}\nOnly this machine can. The link works once, for 15 minutes.", auth.invite("you@localhost")?);
     start(

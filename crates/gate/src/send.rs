@@ -57,7 +57,7 @@ pub struct Deployed<'a> {
 impl Target {
     /// The branch starts from the newest code, so the changes are moved there first, and stop if
     /// someone has changed the same words.
-    pub fn send(&self, live: &Deployed, list: &List, pick: &[u32], views: &[View], who: &Person) -> Result<Done> {
+    pub fn send(&self, live: &Deployed, list: &List, pick: &[u32], views: &[View], who: &Person, still: &dyn Fn() -> bool) -> Result<Done> {
         let mut set = list.set.clone();
         set.changes.retain(|c| pick.contains(&c.id) && c.sent.is_none());
         ensure!(!set.changes.is_empty(), Stop("Pick at least one change to send.".into()));
@@ -91,7 +91,13 @@ impl Target {
 
         let id = random().chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>().to_lowercase();
         let branch = format!("proteus/{id}");
+        // Fetching can take a while. Someone removed in the meantime sends nothing.
+        ensure!(still(), "{} may no longer send", who.email);
         self.repo.push(&self.remote, &parent, &branch).context("the branch couldn't be pushed")?;
+        if !still() {
+            self.repo.unpush(&self.remote, &branch)?;
+            bail!("{} was removed while sending", who.email);
+        }
         let picked: Vec<&View> = views.iter().filter(|v| done.contains(&v.id)).collect();
         let url = match &self.host {
             Host::None => None,

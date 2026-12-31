@@ -5,13 +5,14 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::Result;
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{Form, Query, Request, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -19,14 +20,16 @@ use axum::{
 use proteus_core::{Build, Desk, Edit, Policy, Tapped};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Digest;
 use tower::ServiceExt;
 
 use crate::{
     auth::{Auth, Door, Person, now},
+    origin,
     repo::Snapshot,
     send::{Deployed, Stop, Target},
     store::{List, Sent, Store},
-    view,
+    trace, view,
 };
 
 pub struct Gate {
@@ -54,10 +57,6 @@ pub struct Gate {
 }
 type G = Arc<Gate>;
 
-fn host_of(origin: &str) -> &str {
-    origin.split_once("://").map_or(origin, |x| x.1)
-}
-
 pub fn router(gate: G) -> Router {
     // Only reached by someone who is editing. Everyone else falls through to the site.
     let editor = Router::new()
@@ -73,15 +72,16 @@ pub fn router(gate: G) -> Router {
         .route("/signout", post(signout))
         .route("/open", post(open))
         .route("/send", get(send_page).post(send_post))
+        .fallback(|| async { nothing() })
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], view::STYLE) }))
         .with_state(gate.clone());
     Router::new().fallback(move |req: Request| {
         let (gate, editor, own) = (gate.clone(), editor.clone(), own.clone());
         async move {
             let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-            if host == host_of(&gate.app_origin) {
+            if origin::is(&gate.app_origin, host) {
                 app(gate, editor, req).await.into_response()
-            } else if host == host_of(&gate.gate_origin) {
+            } else if origin::is(&gate.gate_origin, host) {
                 let mut res = own.oneshot(req).await.into_response();
                 let h = res.headers_mut();
                 let app = &gate.app_origin;
@@ -95,11 +95,17 @@ pub fn router(gate: G) -> Router {
                 private(h);
                 res
             } else {
-                StatusCode::MISDIRECTED_REQUEST.into_response()
+                StatusCode::NOT_FOUND.into_response()
             }
         }
     })
 }
+
+/// How long a request may take to arrive.
+const BODY: Duration = Duration::from_secs(10);
+/// How many requests may wait on servers behind this one, and how long each may take.
+static BEHIND: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+const ANSWER: Duration = Duration::from_secs(30);
 
 /// Never kept by the browser or by anything in between, whatever its usual rules are.
 fn private(h: &mut HeaderMap) {
@@ -258,8 +264,13 @@ async fn start_js(State(g): State<G>, Query(q): Query<Start>, headers: HeaderMap
     }
     let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     let code = blocking(move || g.with_list(&who, |l| g.desk().script(&l.set, &BTreeMap::new(), None).map(|r| r.0).map_err(anyhow::Error::msg))).await?;
-    Ok(script(code))
+    Ok(script(format!("{WORKERS}{code}")))
 }
+
+/// A service worker from the normal build could keep an editor's page and show it to whoever uses this
+/// browser next. So it goes, and so does everything it kept that was marked as not to be kept.
+const WORKERS: &str = r"(async()=>{const r=(await navigator.serviceWorker?.getRegistrations())??[];await Promise.all(r.map((x)=>x.unregister()));if('caches' in self)for(const k of await caches.keys()){const c=await caches.open(k);for(const q of await c.keys())if(/no-store/.test((await c.match(q,{ignoreVary:true}))?.headers.get('cache-control')??''))await c.delete(q,{ignoreVary:true})}if(r.length)location.reload()})().catch(()=>{});
+";
 
 #[derive(Deserialize)]
 struct PatchQuery {
@@ -288,7 +299,7 @@ async fn alive(State(g): State<G>, headers: HeaderMap) -> StatusCode {
         if g.auth.check(&cookie, Door::App, false).is_none() {
             return StatusCode::NOT_FOUND;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     StatusCode::NO_CONTENT
 }
@@ -309,14 +320,18 @@ struct One {
 type Step = Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>;
 
 async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<String>, headers: HeaderMap, body: Body) -> Reply {
-    let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     // Only the app's own page may ask, and only in a way a plain form can't.
     let same = headers.get(header::ORIGIN).is_some_and(|o| o == g.app_origin.as_str());
     let json = headers.get(header::CONTENT_TYPE).is_some_and(|c| c.as_bytes().starts_with(b"application/json"));
     if !same || !json {
         return Ok(refuse(StatusCode::FORBIDDEN, "That request didn't come from this page."));
     }
-    let Ok(body) = to_bytes(body, 64 * 1024).await else { return Ok(refuse(StatusCode::PAYLOAD_TOO_LARGE, "That's too much at once.")) };
+    let Ok(Ok(body)) = tokio::time::timeout(BODY, to_bytes(body, 64 * 1024)).await else {
+        return Ok(refuse(StatusCode::PAYLOAD_TOO_LARGE, "That's too much at once."));
+    };
+    // Checked again now that all of it is here, and once more when it's this request's turn.
+    let Some(cookie) = g.cookie(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+    let Some(who) = g.auth.check(&cookie, Door::App, true) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     let bad = || Ok(refuse(StatusCode::BAD_REQUEST, "That request didn't make sense."));
     #[derive(Deserialize)]
     struct Page {
@@ -329,6 +344,9 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     let run = move |f: Step| async move {
         blocking(move || {
             g.with_list(&who, |l| {
+                if g.auth.check(&cookie, Door::App, false).is_none() {
+                    return Ok(Err(String::new()));
+                }
                 Ok(match f(&g, l)? {
                     Ok(mut v) => {
                         v["state"] = g.state(&who, l);
@@ -369,6 +387,7 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     };
     Ok(match out {
         Ok(v) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(v)).into_response(),
+        Err(e) if e.is_empty() => StatusCode::NOT_FOUND.into_response(),
         Err(e) => refuse(StatusCode::CONFLICT, &e),
     })
 }
@@ -398,7 +417,7 @@ fn enter(g: &Gate, req: &Request) -> Option<Response> {
 async fn site(g: G, req: Request, editing: bool) -> Reply {
     let path = req.uri().path().to_string();
     if let Some((_, to)) = g.proxy.iter().find(|(p, _)| path == *p || path.starts_with(&format!("{p}/"))) {
-        return proxy(to.clone(), req).await;
+        return Ok(proxy(to.clone(), req).await);
     }
     let get = req.method() == Method::GET || req.method() == Method::HEAD;
     // A service worker from the editor build would stay in this browser after signing out.
@@ -432,6 +451,24 @@ async fn site(g: G, req: Request, editing: bool) -> Reply {
 /// The editor build's pages have a name no web server would serve as a page by mistake.
 pub const PAGE: &str = ".editor";
 
+/// Whether a file from the normal build is free of the editor. Looks once at each version of a file.
+fn clean(path: &Path, name: &str, bytes: &[u8]) -> bool {
+    type Seen = HashMap<PathBuf, ([u8; 32], bool)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_default();
+    if let Some((_, ok)) = seen.get(path).filter(|s| s.0 == digest) {
+        return *ok;
+    }
+    let why = trace::why(name, bytes);
+    if !why.is_empty() {
+        eprintln!("NOT SERVED: {} belongs to an editor build ({}). The site folder was written over", path.display(), why.join(", "));
+    }
+    seen.insert(path.into(), (digest, why.is_empty()));
+    why.is_empty()
+}
+
 async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
     let mut full = root.to_path_buf();
     let rel = url.trim_start_matches('/');
@@ -443,7 +480,11 @@ async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
         }
     }
     let on_disk = if editor && rel.ends_with(".html") { root.join(format!("{rel}{PAGE}")) } else { full.clone() };
-    let bytes = tokio::fs::read(on_disk).await.ok()?;
+    let bytes = tokio::fs::read(&on_disk).await.ok()?;
+    // The folder was searched at the start, but a deploy may have written over it since.
+    if !editor && !clean(&on_disk, rel, &bytes) {
+        return None;
+    }
     let kind = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
@@ -462,33 +503,68 @@ async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
     Some(([(header::CONTENT_TYPE, kind), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response())
 }
 
-/// For trying things out on one machine. A real site keeps its own front door.
-async fn proxy(to: String, req: Request) -> Reply {
+/// Passes a request on to the app's API, for a site with nothing else in front. Whatever goes wrong,
+/// the answer is a bare status, because anyone can cause one.
+async fn proxy(to: String, req: Request) -> Response {
+    let Ok(_turn) = tokio::time::timeout(Duration::from_secs(2), BEHIND.acquire()).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let (parts, body) = req.into_parts();
-    let body = to_bytes(body, 16 * 1024 * 1024).await?;
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    // Only what's under the path that was opened.
+    let climbs = |p: &str| {
+        p.contains('\\')
+            || p.split('/').any(|s| matches!(s.to_lowercase().replace("%2e", ".").as_str(), "." | ".."))
+            || p.to_lowercase().contains("%2f")
+            || p.to_lowercase().contains("%5c")
+    };
+    if climbs(parts.uri.path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let body = match tokio::time::timeout(BODY, to_bytes(body, 16 * 1024 * 1024)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let hop = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "keep-alive", "te", "trailer", "accept-encoding"];
+    // A visitor can write these themselves, and the API may believe them.
+    let claims = |k: &str| k.starts_with("x-forwarded-") || ["forwarded", "x-real-ip", "via", "x-original-url", "x-rewrite-url"].contains(&k);
     let mut out = axum::http::Request::builder().method(parts.method).uri(format!("{to}{path}"));
-    for (k, v) in parts.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str())) {
+    for (k, v) in parts.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str()) && !claims(k.as_str())) {
         // The app's API has no business seeing the editor's cookie.
-        let v = if k == header::COOKIE { HeaderValue::from_str(&without_ours(v.to_str().unwrap_or("")))? } else { v.clone() };
+        let v = if k == header::COOKIE {
+            HeaderValue::from_str(&without_ours(&String::from_utf8_lossy(v.as_bytes()))).unwrap_or(HeaderValue::from_static(""))
+        } else {
+            v.clone()
+        };
         if !v.is_empty() {
             out = out.header(k, v);
         }
     }
-    let out = out.body(body.to_vec())?;
-    let (head, bytes) = blocking(move || {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).allow_non_standard_methods(true).build().into();
+    let Ok(out) = out.body(body.to_vec()) else { return StatusCode::BAD_REQUEST.into_response() };
+    let answer = blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .allow_non_standard_methods(true)
+            .timeout_global(Some(ANSWER))
+            .build()
+            .into();
         let (head, mut body) = agent.run(out)?.into_parts();
         Ok((head, body.with_config().limit(64 * 1024 * 1024).read_to_vec()?))
     })
-    .await?;
+    .await;
+    let (head, bytes) = match answer {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("passing on a request failed: {e:#}");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
     let mut res = Response::new(Body::from(bytes));
     *res.status_mut() = head.status;
     for (k, v) in head.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str()) && *k != header::CONTENT_ENCODING) {
         res.headers_mut().append(k, v.clone());
     }
-    Ok(res)
+    res
 }
 
 fn without_ours(cookies: &str) -> String {
@@ -502,8 +578,13 @@ fn without_ours(cookies: &str) -> String {
 
 // ---- the gate's own address ----
 
+/// What anyone sees here without a good link. It doesn't say what this address is for.
+fn nothing() -> Response {
+    (StatusCode::NOT_FOUND, view::page("Nothing here", view::nothing())).into_response()
+}
+
 async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
-    let Some(who) = g.who(&headers, Door::Gate) else { return Ok((StatusCode::UNAUTHORIZED, view::page("Sign in", view::signed_out())).into_response()) };
+    let Some(who) = g.who(&headers, Door::Gate) else { return Ok(nothing()) };
     let list = {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
@@ -513,20 +594,22 @@ async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
 
 #[derive(Deserialize)]
 struct Token {
+    #[serde(default)]
     token: String,
 }
 /// Opening the link doesn't use it up, because mail scanners open links too. Pressing the button does.
 async fn signin(State(g): State<G>, Query(q): Query<Token>) -> Response {
     match g.auth.peek(&q.token) {
         Some(who) => view::page("Sign in", view::signin(&who, &q.token)).into_response(),
-        None => (StatusCode::GONE, view::page("Link expired", view::expired())).into_response(),
+        None => nothing(),
     }
 }
-async fn signin_post(State(g): State<G>, headers: HeaderMap, Form(q): Form<Token>) -> Reply {
+async fn signin_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
     if !own_form(&g, &headers) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
-    let Some(who) = g.auth.accept(&q.token) else { return Ok((StatusCode::GONE, view::page("Link expired", view::expired())).into_response()) };
+    let token = body.strip_prefix("token=").unwrap_or("");
+    let Some(who) = g.auth.accept(token) else { return Ok(nothing()) };
     let (value, life) = g.auth.session(&who, Door::Gate)?;
     let mut res = to_app(&g, &who);
     res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life))?);
@@ -535,7 +618,7 @@ async fn signin_post(State(g): State<G>, headers: HeaderMap, Form(q): Form<Token
 
 /// Sends the form that was just pressed on to the app's address, as a form.
 fn to_app(g: &Gate, who: &Person) -> Response {
-    Redirect::temporary(&format!("{}/__live/enter?pass={}", g.app_origin, g.auth.pass(&who.email))).into_response()
+    Redirect::temporary(&format!("{}/__live/enter?pass={}", g.app_origin, g.auth.pass(who))).into_response()
 }
 
 async fn open(State(g): State<G>, headers: HeaderMap) -> Response {
@@ -602,7 +685,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
     if !g.auth.check_form(&cookie, &token) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
-    let (g2, who2, pick2) = (g.clone(), who.clone(), pick.clone());
+    let (g2, who2, pick2, cookie2) = (g.clone(), who.clone(), pick.clone(), cookie.clone());
     let out = blocking(move || {
         let (g, who, pick) = (g2, who2, pick2);
         g.with_list(&who, |l| {
@@ -612,7 +695,8 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
             }
             let Some(target) = &g.target else { return Ok(Err(Stop("Sending isn't set up here.".into()))) };
             let views = g.desk().views(&l.set);
-            match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, l, &pick, &views, &who) {
+            let still = || g.auth.check(&cookie2, Door::Gate, false).is_some();
+            match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, l, &pick, &views, &who, &still) {
                 Ok(done) => {
                     for c in l.set.changes.iter_mut().filter(|c| pick.contains(&c.id) && c.sent.is_none()) {
                         c.sent = Some(done.id.clone());
@@ -633,6 +717,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
     .await;
     match out {
         Ok(Ok((n, url))) => Ok(view::page("Sent", view::sent(n, url.as_deref(), &g.app_origin)).into_response()),
+        _ if g.auth.check(&cookie, Door::Gate, false).is_none() => Ok(nothing()),
         Ok(Err(stop)) => review(g, who, cookie, Some(pick), Some(stop.0)).await,
         Err(e) => {
             eprintln!("send failed: {e:#}");

@@ -27,6 +27,8 @@ export interface World {
   invite(email: string, name: string): string
   cli(...args: string[]): { code: number; out: string; err: string }
   git(...args: string[]): string
+  /** Makes the gate's next fetches take this long, until the answer is called. */
+  slowFetch(ms: number): () => void
   /** Edits a file on main, as a developer would. */
   develop(path: string, change: (text: string) => string): string
   /** Serves a new release made from a commit. */
@@ -51,6 +53,17 @@ export async function world(options: { port: number }): Promise<World> {
   run(dir, 'clone', '-q', '--bare', work, remote)
   run(work, 'remote', 'add', 'origin', remote)
   run(dir, 'clone', '-q', remote, 'clone')
+
+  // The normal build, with the kind of service worker some sites have.
+  const site = join(dir, 'site')
+  cpSync(join(root, web, 'dist'), site, { recursive: true })
+  writeFileSync(join(site, 'worker.js'), `self.addEventListener('install', () => self.skipWaiting())
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()))
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return
+  e.respondWith(fetch(e.request).then(async (r) => { await (await caches.open('all')).put(e.request, r.clone()); return r }).catch(() => caches.match(e.request)))
+})
+`)
 
   const api = await serve(0)
   const pulls: World['pulls'] = []
@@ -78,7 +91,7 @@ export async function world(options: { port: number }): Promise<World> {
     const manifest = JSON.parse(readFileSync(join(root, web, 'dist-live-edit.manifest.json'), 'utf8'))
     writeFileSync(`${editor}.manifest.json`, JSON.stringify({ ...manifest, commit, dirty: false }))
     child = spawn(gateBinary, [
-      'serve', '--repo', join(dir, 'clone'), '--editor', editor, '--site', join(root, web, 'dist'), '--overlay', join(root, 'packages/overlay/dist/overlay.js'),
+      'serve', '--repo', join(dir, 'clone'), '--editor', editor, '--site', site, '--overlay', join(root, 'packages/overlay/dist/overlay.js'),
       '--data', data, '--listen', `127.0.0.1:${options.port}`, '--app-origin', app, '--gate-origin', gate, '--proxy', `/graphql=http://127.0.0.1:${api.port}`,
       '--app-csp', CSP, '--github', 'workshop/app', '--github-token-file', join(dir, 'token'), '--github-api', `http://127.0.0.1:${githubPort}`,
     ], { stdio: ['ignore', 'ignore', 'pipe'] })
@@ -109,6 +122,12 @@ export async function world(options: { port: number }): Promise<World> {
     api, pulls, cli,
     invite: (email, name) => cli('invite', '--data', data, '--gate-origin', gate, '--name', name, email).out.trim(),
     git: (...args) => run(remote, ...args),
+    slowFetch(ms) {
+      const pack = join(dir, 'upload-pack')
+      writeFileSync(pack, `#!/bin/sh\nsleep ${ms / 1000}\nexec git-upload-pack "$@"\n`, { mode: 0o755 })
+      run(join(dir, 'clone'), 'config', 'remote.origin.uploadpack', pack)
+      return () => void run(join(dir, 'clone'), 'config', '--unset', 'remote.origin.uploadpack')
+    },
     develop(path, change) {
       run(work, 'pull', '-q', 'origin', 'main')
       const file = join(work, path)

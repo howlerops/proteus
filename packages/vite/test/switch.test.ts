@@ -2,9 +2,9 @@
 // give the normal build, byte for byte, or stop.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { after, test } from 'node:test'
 import { build, type InlineConfig, loadConfigFromFile, type Plugin, type PluginOption } from 'vite'
 import { live } from '../src/index.ts'
@@ -81,11 +81,71 @@ test('a config that could mix the two builds is refused', async () => {
   const change = (config: InlineConfig): Plugin => ({ name: 'other', enforce: 'post', config: () => config })
   await refused({ ...on, last: [change({ build: { sourcemap: true } })] }, /source maps/)
   await refused({ ...on, last: [change({ build: { outDir: join(tmp, 'live') } })] }, /where the normal build may go/)
+  // The bundler has settings of its own for the same things.
+  for (const [output, why] of [[{ dir: join(tmp, 'x') }, /output\.dir/], [{ sourcemap: true }, /source maps/], [{ sourcemap: 'inline' }, /source maps/], [[{ format: 'es' }, { dir: join(tmp, 'y') }], /output\.dir/]] as const) {
+    await refused({ ...on, extra: { build: { rolldownOptions: { output: output as object } } } }, why)
+    await refused({ ...on, extra: { build: { rollupOptions: { output: output as object } } } }, why)
+  }
+  await refused({ ...on, extra: { build: { watch: {} } } }, /built once/)
+  await refused({ ...on, extra: { build: { lib: { entry: 'src/main.tsx', formats: ['es'] } } } }, /runs in the browser/)
+})
+
+test('a page that another plugin leaves in the editor build stops it', async () => {
+  const spa: Plugin = { name: 'spa', apply: 'build', closeBundle: { order: 'pre', sequential: true, handler() {
+    const out = join(tmp, String(n - 1), 'dist-live-edit')
+    writeFileSync(join(out, '404.html'), readFileSync(join(out, 'index.html.editor')))
+  } } }
+  const at = String(n)
+  await assert.rejects(run({ ...on, last: [spa] }), /something wrote 404\.html/)
+  assert.deepEqual(readdirSync(join(tmp, at)), [])
+})
+
+test('the editor build is never inside the folder that goes online', async () => {
+  const plugin = live()[0]!
+  const at = (outDir: string) => {
+    process.env[SWITCH] = 'yes'
+    const c = (plugin.config as (u: object, e: object) => { build: { outDir: string } })({ root, build: { outDir } }, { command: 'build', mode: 'live-edit' })
+    delete process.env[SWITCH]
+    return relative(repo, c.build.outDir)
+  }
+  const repo = join(import.meta.dirname, '../../..')
+  assert.equal(at('dist'), 'examples/workshop/apps/web/dist-live-edit')
+  assert.equal(at('dist/'), 'examples/workshop/apps/web/dist-live-edit')
+  assert.equal(at('dist/client'), 'examples/workshop/apps/web/dist-live-edit/client')
+  assert.equal(at('../../../../dist/apps/web'), 'dist-live-edit/apps/web')
+  assert.equal(at(join(root, 'dist/client')), 'examples/workshop/apps/web/dist-live-edit/client')
+})
+
+test('the dev server never has it', () => {
+  for (const p of live()) {
+    const apply = p.apply as (c: object, e: object) => boolean
+    assert.equal(apply({}, { command: 'serve', mode: 'live-edit' }), false)
+    assert.equal(apply({}, { command: 'build', mode: 'live-edit' }), true)
+  }
+})
+
+test('two builds of different code never share an id', async () => {
+  const swap: Plugin = { name: 'swap', enforce: 'pre', transform: (code, id) => (id.endsWith('job-row.tsx') ? `${code}\n// changed\n` : undefined) }
+  const make = async (more: PluginOption[]) => {
+    // Ahead of ours, as if the file itself had changed.
+    await run({ ...on, first: [...more, live()] })
+    return JSON.parse(readFileSync(join(tmp, String(n - 1), 'dist-live-edit.manifest.json'), 'utf8')) as { id: string; files: string[] }
+  }
+  const one = await make([])
+  assert.match(one.id, /^[0-9a-f]{16}$/)
+  // Files are numbered as they arrive, which can differ by itself. Look for a build where it doesn't.
+  for (let i = 0; i < 6; i++) {
+    const two = await make([swap])
+    assert.notEqual(two.id, one.id)
+    if (two.files.join() === one.files.join()) break
+  }
 })
 
 test('the editor build goes elsewhere, has no page a web server would show, and lists its files outside', async () => {
   const { files, folders } = await run(on)
   assert.deepEqual(folders.sort(), ['dist-live-edit', 'dist-live-edit.manifest.json'])
   assert.ok(files.has('dist-live-edit/index.html.editor'))
+  const kept = join(tmp, String(n - 1), 'dist-live-edit')
+  for (const f of files.keys()) if (/\.(js|css)$/.test(f)) assert.match(readFileSync(join(kept, '..', f), 'utf8'), /__LE__/, f)
   assert.ok(![...files.keys()].some((f) => /\.(html|map)$|manifest/.test(f) && f.startsWith('dist-live-edit/')))
 })

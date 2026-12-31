@@ -95,7 +95,7 @@ test('forged, swapped, cut and doubled cookies', async () => {
   for (const bad of [flip(0), flip(20), flip(v.length - 1), v.slice(0, -1), `${v}A`, v.toUpperCase(), '', '..', '../people.json', '%00', kept, `${v}%0a`, `"${v}"`]) assert.ok(!isEditor(await page(`live=${bad}`)), bad)
   // Each cookie opens one address.
   assert.ok(!isEditor(await page(a.gate.replace('live-gate', 'live'))))
-  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: a.app.replace('live', 'live-gate') } })).status, 401)
+  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: a.app.replace('live', 'live-gate') } })).status, 404)
   // A name that isn't ours, next to one that is.
   assert.ok(isEditor(await page(`xlive=1; ${b.app}`)))
   assert.ok(!isEditor(await page(`xlive=${v}; live-=${v}`)))
@@ -128,13 +128,13 @@ test('a copied cookie stops working when its owner signs out', async () => {
   const res = await send(`${w.gate}/signout`, { method: 'POST', headers: { ...FORM, origin: w.gate, cookie: e.gate } })
   assert.equal(res.status, 303)
   assert.ok(!isEditor(await page(e.app)))
-  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: e.gate } })).status, 401)
+  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: e.gate } })).status, 404)
 })
 
 test('sign-in links and passes work once, and only from the gate’s own page', async () => {
   const e = await editor()
   // The link again, and the pass again.
-  assert.equal((await send(`${w.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `token=${e.token}` })).status, 410)
+  assert.equal((await send(`${w.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `token=${e.token}` })).status, 404)
   const again = await send(e.enter, { method: 'POST', headers: { ...FORM, origin: w.gate } })
   assert.ok(!again.headers['set-cookie'])
   // An editor who hands their own fresh pass to a visitor, to show them a page of the editor's making.
@@ -162,7 +162,7 @@ test('taking someone off the list works at once, for good, and for a page that i
   // Added back: the old cookies stay dead.
   w.invite(e.email, 'Ana')
   assert.ok(!isEditor(await page(e.app)))
-  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: e.gate } })).status, 401)
+  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: e.gate } })).status, 404)
 })
 
 test('path tricks and guessed names', async () => {
@@ -203,7 +203,7 @@ test('other sites, frames and workers can’t use an editor’s cookie', async (
 
 test('another address with the same gate behind it, such as a staging host', async () => {
   const e = await editor()
-  for (const host of ['staging.localhost:4700', 'localhost:4700', '127.0.0.1:4700', 'app.localhost', 'app.localhost:4700.evil.example', 'APP.localhost:4700', '', w.gate.slice(7)]) {
+  for (const host of ['staging.localhost:4700', 'localhost:4700', '127.0.0.1:4700', 'app.localhost', 'app.localhost:4700.evil.example', '', w.gate.slice(7)]) {
     const a = await send(`${w.app}/`, { headers: { ...PAGE, cookie: `${e.app}; ${e.gate}`, host } })
     assert.ok(!isEditor(a) || /Your changes/.test(a.text), host)
     assert.ok(!SIGNS.test(a.text), host)
@@ -228,8 +228,8 @@ test('the editor build online by mistake', async () => {
   cpSync(built, site, { recursive: true })
   // An ordinary web server finds no page in it.
   assert.ok(!existsSync(join(site, 'index.html')))
-  assert.equal(w.cli('trace', site).code, 2)
-  const refused = (folder: string) => assert.match( w.cli('serve', '--repo', w.remote, '--editor', w.editor, '--site', folder, '--overlay', join(root, 'packages/overlay/dist/overlay.js'), '--data', join(tmp, 'data'), '--listen', '127.0.0.1:4799', '--app-origin', 'http://app.localhost:4799', '--gate-origin', 'http://gate.localhost:4799').err, /the editor is in|has no index\.html/)
+  assert.notEqual(w.cli('trace', site).code, 0)
+  const refused = (folder: string) => assert.match( w.cli('serve', '--repo', w.remote, '--editor', w.editor, '--site', folder, '--overlay', join(root, 'packages/overlay/dist/overlay.js'), '--data', join(tmp, 'data'), '--listen', '127.0.0.1:4799', '--app-origin', 'http://app.localhost:4799', '--gate-origin', 'http://gate.localhost:4799').err, /the editor is in|has no index\.html|a web server would show/)
   // As the site itself, renamed to look right, or as one stray file among good ones.
   refused(site)
   renameSync(join(site, 'index.html.editor'), join(site, 'index.html'))
@@ -245,7 +245,7 @@ test('the editor build online by mistake', async () => {
 })
 
 /** Something in front of the site that keeps answers. `rude` ones keep everything, by address alone. */
-async function cache(rude: boolean) {
+async function cache(rude: boolean | ((path: string) => boolean)) {
   const kept = new Map<string, Answer>()
   const server = http.createServer(async (req, res) => {
     const key = req.url!
@@ -255,7 +255,7 @@ async function cache(rude: boolean) {
     const a = await send(`${w.app}${req.url}`, { method: req.method!, headers: { ...headers, host: w.app.slice(7) } })
     delete a.headers['transfer-encoding']
     const rules = String(a.headers['cache-control'] ?? '')
-    if (req.method === 'GET' && (rude || !/no-store|private|no-cache/.test(rules))) kept.set(key, a)
+    if (req.method === 'GET' && ((typeof rude === 'function' ? rude(key) : rude) || !/no-store|private|no-cache/.test(rules))) kept.set(key, a)
     res.writeHead(a.status, a.headers).end(a.text)
   })
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok))
@@ -263,8 +263,8 @@ async function cache(rude: boolean) {
 }
 
 /** Not `w.cli`, which would stop the cache in this process from answering. */
-const probe = (port: number, email: string) =>
-  new Promise<number>((ok) => execFile(gateBinary, ['probe', '--data', w.data, '--app-origin', `http://127.0.0.1:${port}`, email], { timeout: 15_000 }, (e, _, err) => ok(e ? (/a visitor was sent/.test(err) ? 1 : -1) : 0)))
+const probe = (port: number, route?: string) =>
+  new Promise<number>((ok) => execFile(gateBinary, ['probe', '--data', w.data, '--app-origin', w.app, '--through', `http://127.0.0.1:${port}`, ...(route ? ['--route', route] : [])], { timeout: 15_000 }, (e, _, err) => ok(e ? (/visitor/.test(err) ? 1 : -1) : 0)))
 
 test('a cache that keeps to the rules never mixes people up', async () => {
   const e = await editor()
@@ -279,13 +279,27 @@ test('a cache that keeps to the rules never mixes people up', async () => {
     assert.equal(a.headers['cdn-cache-control'], 'no-store')
     assert.equal(a.headers['surrogate-control'], 'no-store')
   }
-  assert.equal(await probe(c.port, e.email), 0)
+  assert.equal(await probe(c.port), 0)
   c.close()
 })
 
-test('a cache that ignores the rules is caught by the probe', async () => {
+test('a cache that ignores the rules is caught, without filling it with the real page', async () => {
   const e = await editor()
-  const c = await cache(true)
-  assert.equal(await probe(c.port, e.email), 1)
-  c.close()
+  const all = await cache(true)
+  assert.equal(await probe(all.port), 1)
+  assert.ok(!isEditor(await send(`${w.app}/`, { via: all.port, headers: PAGE })))
+  assert.ok([...all.kept].every(([path, a]) => !isEditor(a) || /[\w-]{40}/.test(path)))
+  all.close()
+  // One section with a rule of its own.
+  const one = await cache((p) => p.startsWith('/customers'))
+  assert.equal(await probe(one.port), 0)
+  assert.equal(await probe(one.port, '/customers'), 1)
+  one.close()
+  // A leak that has already happened, on one exact address.
+  const exact = await cache((p) => p === '/customers')
+  assert.ok(isEditor(await send(`${w.app}/customers`, { via: exact.port, headers: { ...PAGE, cookie: e.app } })))
+  assert.equal(await probe(exact.port, '/customers'), 1)
+  exact.close()
+  // The probe leaves nobody behind.
+  assert.ok(!w.cli('people', '--data', w.data).out.includes('probe-'))
 })

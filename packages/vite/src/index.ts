@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Plugin, ResolvedConfig } from 'vite'
 import { loadCore } from './core.ts'
@@ -47,10 +47,15 @@ const slash = (p: string) => (sep === '/' ? p : p.split(sep).join('/'))
 export function live(options: Options = {}): Plugin[] {
   const apply: Plugin['apply'] = (_, env) => env.command === 'build' && env.mode === MODE
   const files = new Map<string, number>()
+  /** What each file held when its marks were made. */
+  const held = new Map<string, string>()
   let config: ResolvedConfig
   let repo: string
 
-  const id = () => createHash('sha256').update(JSON.stringify([...files.keys()])).digest('hex').slice(0, 16)
+  const stop = (why: string): never => {
+    throw new Error(`proteus: ${why}. No editor build was made.`)
+  }
+  const id = () => createHash('sha256').update(JSON.stringify([...files].map(([path]) => [path, held.get(path)]))).digest('hex').slice(0, 16)
 
   /** The repo path of a source file we may edit, or nothing for dependencies and generated modules. */
   const own = (id: string): string | undefined => {
@@ -71,9 +76,6 @@ export function live(options: Options = {}): Plugin[] {
       enforce: 'pre',
       apply,
       config(user, env) {
-        const stop = (why: string): never => {
-          throw new Error(`proteus: ${why}. No editor build was made.`)
-        }
         if (process.env[SWITCH] !== 'yes') stop(`mode "${MODE}" makes the editor build, which only signed-in editors may be sent. If you meant that, set ${SWITCH}=yes as well`)
         if (env.isSsrBuild || user.build?.ssr || user.build?.lib || user.build?.watch) stop('the editor build only works for an app that runs in the browser, built once')
         const unknown = Object.keys(options).find((k) => k !== 'sources')
@@ -81,7 +83,7 @@ export function live(options: Options = {}): Plugin[] {
         const root = resolve(user.root ?? process.cwd())
         repo = findRepo(root)
         return {
-          build: { outDir: user.build?.outDir ? `${user.build.outDir.replace(/[\\/]+$/, '')}-${MODE}` : `dist-${MODE}`, sourcemap: false },
+          build: { outDir: beside(root, repo, resolve(root, user.build?.outDir ?? 'dist')), sourcemap: false },
           resolve: {
             alias: Object.entries(options.sources ?? {}).map(([name, path]) => ({ find: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`), replacement: join(repo, path) })),
           },
@@ -89,13 +91,18 @@ export function live(options: Options = {}): Plugin[] {
       },
       configResolved(resolved) {
         config = resolved
-        const stop = (why: string): never => {
-          throw new Error(`proteus: ${why}. No editor build was made.`)
-        }
         if (config.plugins.filter((p) => p.name === 'proteus:mark').length !== 1) stop('the plugin is in the config more than once')
         // Another plugin can still change these after us.
-        if (!config.build.outDir.endsWith(`-${MODE}`)) stop(`it would be written to ${config.build.outDir}, where the normal build may go`)
-        if (config.build.sourcemap) stop('source maps would show your source to anyone who has the files')
+        const builds = [config.build, ...Object.values(config.environments ?? {}).map((e) => e.build)]
+        for (const b of builds) {
+          const out = b.outDir
+          if (!resolve(config.root, out).split(sep).some((part) => part.endsWith(`-${MODE}`))) stop(`it would be written to ${out}, where the normal build may go`)
+          if (b.sourcemap) stop('source maps would show your source to anyone who has the files')
+          for (const o of [b.rolldownOptions?.output, b.rollupOptions?.output].flat()) {
+            if (o && ('dir' in o || 'file' in o) && (o.dir ?? (o as { file?: string }).file)) stop('`output.dir` or `output.file` would write it where the normal build may go')
+            if (o?.sourcemap) stop('source maps would show your source to anyone who has the files')
+          }
+        }
         if (config.command !== 'build' || config.mode !== MODE) stop('the mode changed while the config was being read')
       },
       resolveId: {
@@ -112,6 +119,7 @@ export function live(options: Options = {}): Plugin[] {
           if (REACT.test(id)) return react(code, id)
           if (/\.css$/.test(id.split('?', 1)[0]!)) return styles(code)
           const path = own(id)
+          if (path) held.set(path, createHash('sha256').update(code).digest('base64'))
           if (!path || !/\.[jt]sx$/.test(path) || !code.includes('<')) return
           return { code: loadCore().mark(code, path, number(path)), map: null }
         },
@@ -139,7 +147,12 @@ export function live(options: Options = {}): Plugin[] {
         },
       },
       generateBundle(_, bundle) {
-        for (const out of Object.values(bundle)) if (out.fileName.endsWith('.html')) out.fileName += PAGE
+        for (const out of Object.values(bundle)) {
+          if (/\.html?$/.test(out.fileName)) out.fileName += PAGE
+          // Every file says what it is, so a check on the normal build can find even one of them.
+          if (out.type === 'chunk') out.code = `/*__LE__*/${out.code}`
+          else if (/\.(css|m?js)$/.test(out.fileName)) out.source = `/*__LE__*/${typeof out.source === 'string' ? out.source : Buffer.from(out.source).toString('utf8')}`
+        }
         const near: number[][] = [...files].map(() => [])
         for (const id of this.getModuleIds()) {
           const path = own(id)
@@ -171,6 +184,19 @@ export function live(options: Options = {}): Plugin[] {
         mkdirSync(dirname(out), { recursive: true })
         writeFileSync(out, JSON.stringify(manifest))
       },
+      closeBundle: {
+        order: 'post',
+        // The last look, at what is really on disk. Other plugins may have written files of their own.
+        handler() {
+          const out = resolve(config.root, config.build.outDir)
+          if (!existsSync(out)) return
+          const bad = readdirSync(out, { recursive: true, encoding: 'utf8' }).find((f) => /\.(html?|map)$/.test(f))
+          if (!bad) return
+          rmSync(out, { recursive: true })
+          rmSync(`${out}.manifest.json`, { force: true })
+          stop(`something wrote ${bad} into it, which a web server would show. Leave that step out when the mode is "${MODE}"`)
+        },
+      },
     },
   ]
 
@@ -192,6 +218,15 @@ export function live(options: Options = {}): Plugin[] {
     const classes = policy.looks.flatMap((l) => l.options.map((o) => o.class))
     return { code: `${code}\n@source inline(${JSON.stringify(classes.join(' '))});\n`, map: null }
   }
+}
+
+/** Next to the folder that goes online, never inside it: `dist/client` becomes `dist-live-edit/client`. */
+function beside(root: string, repo: string, out: string): string {
+  for (const from of [root, repo]) {
+    const [first, ...rest] = relative(from, out).split(sep)
+    if (first && first !== '..' && !isAbsolute(first)) return join(from, `${first}-${MODE}`, ...rest)
+  }
+  return `${out}-${MODE}`
 }
 
 function findRepo(from: string): string {
