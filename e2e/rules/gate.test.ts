@@ -24,7 +24,7 @@ let people = 0
 /** Signs a new person in the whole way and gives back both cookies. */
 async function editor(email = `r${people++}@example.com`) {
   const e = await signIn(send, w, w.invite(email, 'Ana'))
-  assert.deepEqual([e.own.status, e.into.status], [303, 303])
+  assert.deepEqual([e.own.status, e.into.status], [303, 200])
   return { email, ...e }
 }
 const build = () => JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')).id as string

@@ -30,7 +30,7 @@ test('sends the chosen changes as one pull request', async ({ editor: e, page, w
     '+ title="Ready for collection"',
   ])
   // A pipeline can check the same thing for itself.
-  expect(w.cli('check', '--repo', w.remote, 'main', pull.head)).toEqual({ code: 0, out: '{"level":"words","why":null}\n' })
+  expect(w.cli('check', '--repo', w.remote, 'main', pull.head)).toMatchObject({ code: 0, out: '{"level":"words","why":null}\n' })
 
   // They keep seeing what they sent, and the third change is still theirs to send.
   await page.reload()

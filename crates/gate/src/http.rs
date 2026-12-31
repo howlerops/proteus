@@ -401,12 +401,22 @@ fn sentence(s: &str) -> String {
     c.next().map_or_else(String::new, |f| format!("{}{}.", f.to_uppercase(), c.as_str()))
 }
 
+/// A page of ours on the app's address. Nothing runs on it.
+fn script_free(html: String, csp: &'static str) -> Response {
+    let mut res = axum::response::Html(html).into_response();
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
+    res
+}
+
 /// Opens the editor, for a form on the gate's own page. A link or form from anyone else doesn't count,
 /// or they could sign a visitor in as themselves. Any miss looks like a missing page.
 fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
     let who = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
     let (value, life) = g.auth.session(&who, Door::App).ok()?;
-    let mut res = Redirect::to("/").into_response();
+    // A page that moves on by itself, not a redirect: the browser would still count the gate as the
+    // one asking for the next page, and a site's own service worker can't pass such a request on as ours.
+    let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Opening the site</title><link rel=\"icon\" href=\"data:,\"><p><a href=\"/\">Open the site</a></p></html>";
+    let mut res = script_free(html.into(), "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'");
     let h = res.headers_mut();
     private(h);
     h.insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::App, &value, life)).ok()?);
