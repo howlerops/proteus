@@ -207,13 +207,15 @@ test('the gate’s pages can’t be framed, opened under a finger, or steered', 
   // opener, so there it's a link.
   const hold = browserName !== 'firefox'
   const lure = hold ? `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button>` : `<a id="go" href="${w.gate}/send" target="_blank">Win a bike</a>`
-  const evil = await site(() => ({ type: 'text/html', body: `${lure}<iframe src="${w.gate}/send"></iframe>` }))
+  const evil = await site((path) => ({ type: 'text/html', body: path === '/framed' ? `<iframe src="${w.gate}/send"></iframe>` : lure }))
   const p = await page.context().newPage()
-  await p.goto(evil.at)
+  await p.goto(`${evil.at}/framed`)
   // A frame that was let in would hold our heading. Being unreadable from outside proves nothing.
   await p.waitForTimeout(500)
   for (const f of p.frames().slice(1)) expect(await f.locator('h1').count().catch(() => 0)).toBe(0)
 
+  // On a page of its own: Firefox's test driver can't click beside a frame that was refused.
+  await p.goto(evil.at)
   const [tab] = await Promise.all([page.context().waitForEvent('page'), p.locator('#go').click()])
   // The second press of a double press, landing on Send the moment it is drawn.
   await tab.waitForFunction(() => document.querySelector('form button'))
