@@ -18,6 +18,10 @@ test('fixes a typo on the live page, and it stays', async ({ editor: e, page }) 
 
   // Open panels and typed text are still there.
   await expect(page.getByPlaceholder('Anything they should know')).toHaveValue('Bring the old chain')
+  // Also after changing a list that several parts draw from.
+  await e.change(page.getByRole('link', { name: 'Custmers' }), 'Customers')
+  await expect(page.getByRole('link', { name: 'Customers', exact: true })).toBeVisible()
+  await expect(page.getByPlaceholder('Anything they should know')).toHaveValue('Bring the old chain')
 
   // A redraw keeps it.
   await e.off()

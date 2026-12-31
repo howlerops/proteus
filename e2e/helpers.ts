@@ -18,7 +18,7 @@ export const test = base.extend<{ editor: Editor; person: string }, { w: World }
     const e = new Editor(page, w, info.project.name)
     await e.signIn(person)
     await use(e)
-    expect(e.errors, 'errors on the page').toEqual([])
+    if (!e.attacked) expect(e.errors, 'errors on the page').toEqual([])
   },
 })
 
@@ -27,6 +27,8 @@ export class Editor {
   readonly w: World
   readonly project: string
   readonly errors: string[] = []
+  /** Set by tests that attack the page: the browser reporting what it stopped is the point there. */
+  attacked = false
   constructor(page: Page, w: World, project: string) {
     this.page = page
     this.w = w

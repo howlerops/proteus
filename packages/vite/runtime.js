@@ -6,7 +6,6 @@ if (!globalThis.__LE__) {
   RR.injectIntoGlobalHook(globalThis)
   const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__
   const renderers = new Map()
-  const roots = new Map()
   const inject = hook.inject
   hook.inject = function (renderer) {
     const id = inject.apply(this, arguments)
@@ -14,18 +13,13 @@ if (!globalThis.__LE__) {
     renderers.set(id, renderer)
     return id
   }
-  const commit = hook.onCommitFiberRoot
-  hook.onCommitFiberRoot = function (id, root) {
-    if (root.current.memoizedState?.element == null) roots.delete(root)
-    else roots.set(root, id)
-    return commit?.apply(this, arguments)
-  }
 
   const scopes = new Map() // file -> every copy of its scope. A route file can be split into several.
   const patches = new Map() // file -> [names, data, factory]
   const swapped = new Map() // file -> names that differ from the build
   const owners = new WeakMap() // props -> mark
-  const types = new Set()
+  const types = new Map() // name -> the component as written
+  const signatures = new WeakMap() // component -> what its hooks look like
   let version = 0
   let queued = false
 
@@ -42,15 +36,25 @@ if (!globalThis.__LE__) {
     for (const name of names) for (const s of all) if (Object.getOwnPropertyDescriptor(s, name)?.set) s[name] = out[name]
     swapped.set(file, new Set([...(swapped.get(file) ?? []), ...names]))
   }
-  const redraw = (all) => {
-    RR.performReactRefresh()
-    // React only redraws parts whose own code changed. A changed value can show up anywhere.
-    const families = new Set(all ? [...types].map(RR.getFamilyByType).filter(Boolean) : [])
-    for (const [root, id] of roots) {
-      const r = renderers.get(id)
-      r.setRefreshHandler(RR.getFamilyByType)
-      if (all) r.scheduleRefresh(root, { updatedFamilies: families, staleFamilies: new Set() })
+  /** The same component as a new function. React drops what an unchanged one draws, even when a value it uses has changed. */
+  const fresh = (type) => {
+    if (typeof type === 'function') {
+      if (type.prototype?.isReactComponent) return type
+      const copy = function () {
+        return type.apply(this, arguments)
+      }
+      const signature = signatures.get(type)
+      if (signature) RR.setSignature(copy, ...signature)
+      return copy
     }
+    if (type?.render) return { ...type, render: fresh(type.render) }
+    if (type?.type) return { ...type, type: fresh(type.type) }
+    return type
+  }
+  const redraw = (all) => {
+    if (all) for (const [id, type] of types) RR.register(fresh(type), id)
+    RR.performReactRefresh()
+    for (const r of renderers.values()) r.setRefreshHandler?.(RR.getFamilyByType)
   }
 
   globalThis.__LE__ = {
@@ -62,9 +66,15 @@ if (!globalThis.__LE__) {
     },
     r(type, id) {
       RR.register(type, id)
-      if (typeof type === 'function' || typeof type === 'object') types.add(type)
+      if (type && (typeof type === 'function' || typeof type === 'object')) types.set(id, type)
     },
-    s: RR.createSignatureFunctionForTransform,
+    s() {
+      const sign = RR.createSignatureFunctionForTransform()
+      return function (type, ...signature) {
+        if (typeof type === 'function' && signature.length) signatures.set(type, signature)
+        return sign.apply(this, arguments)
+      }
+    },
     /** A module finished loading. */
     m(file, scope) {
       if (!scopes.has(file)) scopes.set(file, new Set())

@@ -71,6 +71,7 @@ test('a new release drops what landed and flags what clashes', async ({ editor: 
 
 for (const policy of ['with', 'without']) {
   test(`the app's page can't press Send, ${policy} a policy of its own`, async ({ editor: e, page, w }) => {
+    e.attacked = true
     if (policy === 'without') {
       // Most sites have no strict policy. The gate has to hold by itself.
       await page.route(`${w.app}/`, async (r) => {
@@ -118,8 +119,6 @@ for (const policy of ['with', 'without']) {
     const res = await answer
     if (policy === 'without') expect(res?.status()).toBe(403)
     expect(w.pulls.length).toBe(before)
-    // The browser reports what it stopped. That is the point here.
-    e.errors.length = 0
   })
 }
 

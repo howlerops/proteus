@@ -513,6 +513,9 @@ async fn review(g: G, who: Person, cookie: String, pick: Option<Vec<u32>>, note:
 }
 
 async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
+    if !own_form(&g, &headers) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let Some(who) = g.who(&headers, Door::Gate) else { return Ok(Redirect::to("/").into_response()) };
     let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
     let mut pick = vec![];
@@ -525,7 +528,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
             _ => {}
         }
     }
-    if !own_form(&g, &headers) || !g.auth.check_form(&cookie, &token) {
+    if !g.auth.check_form(&cookie, &token) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
     let (g2, who2, pick2) = (g.clone(), who.clone(), pick.clone());
