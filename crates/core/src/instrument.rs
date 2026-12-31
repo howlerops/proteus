@@ -11,10 +11,10 @@ use crate::{
     scan::parse,
 };
 
-/// Runs on plain JavaScript, after every other plugin. `path` is the source file, without any query.
+/// Runs on plain JavaScript, after every other plugin. The page knows the module only by its file number.
 ///
 /// Imports in other modules are live, so replacing a name here reaches everyone who uses it.
-pub fn instrument(js: &str, path: &str, runtime: &str) -> Result<String, ParseError> {
+pub fn instrument(js: &str, path: &str, file: u32, runtime: &str) -> Result<String, ParseError> {
     let alloc = Allocator::default();
     let mut program = parse(&alloc, js, SourceType::mjs())?;
     let names = top_level(&program);
@@ -33,7 +33,6 @@ pub fn instrument(js: &str, path: &str, runtime: &str) -> Result<String, ParseEr
     }
     transform(&alloc, &mut program, path, Step::Refresh)?;
     let body = print(&program);
-    let id = serde_json::to_string(path).expect("a string");
     let mut scope = String::new();
     for (n, import) in names {
         scope.push_str(&format!("get {n}(){{return {n}}},"));
@@ -43,7 +42,7 @@ pub fn instrument(js: &str, path: &str, runtime: &str) -> Result<String, ParseEr
     }
     let runtime = serde_json::to_string(runtime).expect("a string");
     Ok(format!(
-        "import {runtime};\nconst $RefreshReg$=(t,n)=>__LE__.r(t,{id}+\" \"+n),$RefreshSig$=__LE__.s;\n{body}\n__LE__.m({id},{{{scope}}});\n"
+        "import {runtime};\nconst $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\n__LE__.m({file},{{{scope}}});\n"
     ))
 }
 
@@ -62,10 +61,11 @@ mod tests {
 
     #[test]
     fn opens_the_module() {
-        let out = instrument("import { useState } from 'react';\nexport const a = 1;\nexport function Card() { const [x] = useState(0); return x }\n", "src/a.tsx", "rt").unwrap();
+        let out = instrument("import { useState } from 'react';\nexport const a = 1;\nexport function Card() { const [x] = useState(0); return x }\n", "src/a.tsx", 4, "rt").unwrap();
         assert!(out.contains("export let a = 1"), "{out}");
         assert!(out.contains("get Card(){return Card},set Card(v){Card=v}"), "{out}");
         assert!(out.contains("get useState(){return useState},}") || out.contains("get useState(){return useState},"), "{out}");
+        assert!(out.contains("__LE__.m(4,") && !out.contains("src/a.tsx"), "{out}");
         assert!(!out.contains("set useState"), "{out}");
         assert!(out.contains("$RefreshReg$(_c, \"Card\")"), "{out}");
     }

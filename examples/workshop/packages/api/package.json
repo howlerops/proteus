@@ -1,0 +1,14 @@
+{
+  "name": "@workshop/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts", "./schema.graphql": "./schema.graphql" },
+  "scripts": { "codegen": "graphql-codegen --config codegen.json", "check": "tsc --noEmit -p ." },
+  "dependencies": { "@graphql-typed-document-node/core": "^3.2.0" },
+  "devDependencies": {
+    "@graphql-codegen/cli": "^8.0.1",
+    "@graphql-codegen/client-preset": "^7.0.1",
+    "graphql": "^17.2.0"
+  }
+}

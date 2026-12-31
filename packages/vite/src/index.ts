@@ -24,6 +24,7 @@ export interface Manifest {
 }
 
 const RUNTIME = 'virtual:proteus/runtime'
+const RUNTIME_FILE = fileURLToPath(new URL('../runtime.js', import.meta.url))
 const REACT = /[\\/]node_modules[\\/](?:react|react-dom|scheduler|react-refresh)[\\/]/
 const slash = (p: string) => (sep === '/' ? p : p.split(sep).join('/'))
 
@@ -43,7 +44,7 @@ export function live(options: Options = {}): Plugin[] {
   /** The repo path of a source file we may edit, or nothing for dependencies and generated modules. */
   const own = (id: string): string | undefined => {
     const file = id.split('?', 1)[0]!
-    if (id.startsWith('\0') || !/\.[cm]?[jt]sx?$/.test(file) || /[\\/]node_modules[\\/]/.test(file)) return
+    if (id.startsWith('\0') || file === RUNTIME_FILE || !/\.[cm]?[jt]sx?$/.test(file) || /[\\/]node_modules[\\/]/.test(file)) return
     const path = slash(relative(repo, file))
     return path.startsWith('../') || /\.gen\.[jt]sx?$/.test(path) ? undefined : path
   }
@@ -74,7 +75,7 @@ export function live(options: Options = {}): Plugin[] {
       resolveId: {
         order: 'pre',
         handler(id) {
-          if (id === RUNTIME) return fileURLToPath(new URL('../runtime.js', import.meta.url))
+          if (id === RUNTIME) return RUNTIME_FILE
         },
       },
       transform: {
@@ -88,7 +89,8 @@ export function live(options: Options = {}): Plugin[] {
         },
       },
       transformIndexHtml: {
-        order: 'pre',
+        // After Vite has bundled the page's own scripts: these two come from the gate.
+        order: 'post',
         // Before the app, so a person's changes are in place the first time each part draws.
         handler: () => [
           { tag: 'script', attrs: { src: `${config.base}__live/start.js` }, injectTo: 'head-prepend' },
@@ -105,8 +107,7 @@ export function live(options: Options = {}): Plugin[] {
         handler(code, id) {
           const path = own(id)
           if (!path) return
-          number(path)
-          return { code: loadCore().instrument(code, path, RUNTIME), map: null }
+          return { code: loadCore().instrument(code, path, number(path), RUNTIME), map: null }
         },
       },
       generateBundle() {

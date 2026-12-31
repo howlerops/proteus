@@ -1,0 +1,5 @@
+{
+  "schema": "schema.graphql",
+  "documents": ["src/queries.ts"],
+  "generates": { "src/gen/": { "preset": "client", "presetConfig": { "fragmentMasking": false }, "config": { "documentMode": "string", "useTypeImports": true, "enumsAsTypes": true } } }
+}

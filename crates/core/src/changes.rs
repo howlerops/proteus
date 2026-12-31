@@ -64,6 +64,9 @@ pub struct Change {
     /// The page it was made on.
     pub route: String,
     pub status: Status,
+    /// Set once it is in a pull request. It keeps showing to the person until the release has it.
+    #[serde(default)]
+    pub sent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,8 +174,12 @@ impl ChangeSet {
         }
         apply(&src, &edit, policy)?;
 
+        let twin = self.changes.iter().position(|c| c.status == Status::Ready && c.edit.same_target(&edit));
+        if twin.is_some_and(|i| self.changes[i].sent.is_some()) {
+            return Err(EditError::OnItsWay);
+        }
         self.version += 1;
-        if let Some(i) = self.changes.iter().position(|c| c.status == Status::Ready && c.edit.same_target(&edit)) {
+        if let Some(i) = twin {
             let back = match (&mut self.changes[i].edit, edit) {
                 (Edit::Words { from, to, .. }, Edit::Words { to: new, .. }) => {
                     *to = new;
@@ -195,7 +202,7 @@ impl ChangeSet {
         }
         let id = self.next.max(1);
         self.next = id + 1;
-        self.changes.push(Change { id, edit, route: route.into(), status: Status::Ready });
+        self.changes.push(Change { id, edit, route: route.into(), status: Status::Ready, sent: None });
         Ok(Some(id))
     }
 
@@ -216,13 +223,14 @@ impl ChangeSet {
         self.base = base.into();
         self.version += 1;
         self.changes.retain_mut(|c| {
+            let sent = c.sent.is_some();
             let path = c.edit.at().path.clone();
             let src = new.read(&path);
             let s = src.as_deref().and_then(|t| scan(t, &path, policy).ok());
             let was = old.read(&path).and_then(|t| scan(&t, &path, policy).ok());
             let Some(s) = s else {
                 c.status = Status::Clash { now: None };
-                return true;
+                return !sent;
             };
             match &mut c.edit {
                 Edit::Words { at, from, to } => {
@@ -249,7 +257,7 @@ impl ChangeSet {
                     let shape = was.as_ref().is_some_and(|w| w.elements.iter().map(|e| &e.name).eq(s.elements.iter().map(|e| &e.name)));
                     if !same || !shape {
                         c.status = Status::Clash { now: None };
-                        return true;
+                        return !sent;
                     }
                     let on: Vec<&str> = s.sites.iter().filter(|x| x.ord == at.ord && x.place == Place::Class).flat_map(|x| x.value.split_whitespace()).collect();
                     let now = policy.look(look).and_then(|l| l.options.iter().rev().find(|o| on.contains(&o.class.as_str()))).map(|o| o.class.clone());
@@ -259,7 +267,8 @@ impl ChangeSet {
                     c.status = if now == *from { Status::Ready } else { Status::Clash { now } };
                 }
             }
-            true
+            // A reviewer may merge other words than the ones sent. Theirs are the last word.
+            !(sent && c.status != Status::Ready)
         });
     }
 

@@ -89,11 +89,10 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
         print(&p)
     };
     let body = into_scope(&refreshed, &known)?;
-    let id = serde_json::to_string(path).expect("a string");
     // Anything new that the page's copy has no name for stays local to the patch.
     out.names.retain(|n| known.contains(n));
     out.code = format!(
-        "{}const $RefreshReg$=(t,n)=>__LE__.r(t,{id}+\" \"+n),$RefreshSig$=__LE__.s;\n{body}\nreturn {{{}}}",
+        "{}const $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\nreturn {{{}}}",
         lowered.jsx,
         out.names.join(",")
     );

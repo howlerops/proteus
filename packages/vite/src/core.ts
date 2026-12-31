@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 /** The Rust core, compiled to WebAssembly so the plugin needs no install step on any platform. */
 export interface Core {
   mark(source: string, path: string, file: number): string
-  instrument(source: string, path: string, runtime: string): string
+  instrument(source: string, path: string, file: number, runtime: string): string
   policy(json: string): Policy
 }
 export interface Policy {
@@ -23,7 +23,14 @@ let core: Core | undefined
 export function loadCore(): Core {
   if (core) return core
   const module = new WebAssembly.Module(readFileSync(new URL('../core.wasm', import.meta.url)))
-  const wasm = new WebAssembly.Instance(module, {}).exports as unknown as Exports
+  // A dependency of the compiler declares a few browser imports it never calls on this path.
+  const imports: Record<string, Record<string, () => never>> = {}
+  for (const i of WebAssembly.Module.imports(module)) {
+    ;(imports[i.module] ??= {})[i.name] = () => {
+      throw new Error(`proteus core: unexpected call to ${i.name}`)
+    }
+  }
+  const wasm = new WebAssembly.Instance(module, imports).exports as unknown as Exports
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
   const call = (op: object): unknown => {
@@ -39,7 +46,7 @@ export function loadCore(): Core {
   }
   core = {
     mark: (source, path, file) => call({ op: 'mark', source, path, file }) as string,
-    instrument: (source, path, runtime) => call({ op: 'instrument', source, path, runtime }) as string,
+    instrument: (source, path, file, runtime) => call({ op: 'instrument', source, path, file, runtime }) as string,
     policy: (json) => call({ op: 'policy', json }) as Policy,
   }
   return core

@@ -26,14 +26,14 @@ thread_local! {
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Op {
     Mark { source: String, path: String, file: u32 },
-    Instrument { source: String, path: String, runtime: String },
+    Instrument { source: String, path: String, file: u32, runtime: String },
     Policy { json: String },
     Open { demo: Box<Demo> },
     Inspect { tap: Tapped },
     Add { edit: Edit, route: String },
     Undo { id: u32 },
     State,
-    Script { have: BTreeMap<String, Vec<String>>, without: Option<u32> },
+    Script { have: BTreeMap<u32, Vec<String>>, without: Option<u32> },
     Files { pick: Option<Vec<u32>> },
 }
 
@@ -41,7 +41,7 @@ fn run(op: Op) -> Result<Value, String> {
     let s = |e: &dyn std::fmt::Display| e.to_string();
     let op = match op {
         Op::Mark { source, path, file } => return mark(&source, &path, file).map(Value::from).map_err(|e| s(&e)),
-        Op::Instrument { source, path, runtime } => return instrument(&source, &path, &runtime).map(Value::from).map_err(|e| s(&e)),
+        Op::Instrument { source, path, file, runtime } => return instrument(&source, &path, file, &runtime).map(Value::from).map_err(|e| s(&e)),
         Op::Policy { json } => return serde_json::from_str::<Policy>(&json).map(|p| json!(p)).map_err(|e| s(&e)),
         Op::Open { demo } => {
             DEMO.set(Some(*demo));

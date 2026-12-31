@@ -11,6 +11,8 @@ pub enum EditError {
     Gone,
     /// The style is worked out by code, or isn't on the approved list.
     NotAllowed,
+    /// The same text is already in a pull request.
+    OnItsWay,
 }
 
 impl From<ParseError> for EditError {
@@ -25,6 +27,7 @@ impl std::fmt::Display for EditError {
             Self::BadWords(w) => f.write_str(w),
             Self::Gone => f.write_str("that part of the page has changed since"),
             Self::NotAllowed => f.write_str("that style isn't on the approved list"),
+            Self::OnItsWay => f.write_str("you've already sent a change to this, and it isn't live yet"),
         }
     }
 }
