@@ -174,7 +174,7 @@ test('it opens only for its owner, only in the frame, and only where it can be l
   await p.goto(w.invite('someone-else@example.com', 'Bo'))
   await p.getByRole('button', { name: 'Sign in' }).click()
   await p.getByRole('button', { name: 'Edit the site' }).click()
-  await p.waitForURL(`${w.app}/`)
+  await expect(p.locator('live-edit').getByRole('button', { name: 'Edit page' })).toBeVisible()
   expect((await p.goto(at))!.status()).toBe(404)
   await other.close()
   e.attacked = true
