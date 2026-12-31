@@ -198,13 +198,12 @@ test('a site’s own worker can’t keep the editor for the next person', async 
   await context.setOffline(false)
 })
 
-test('the gate’s pages can’t be framed, opened under a finger, or steered', async ({ editor: e, page, w, browserName }) => {
+test('the gate’s pages can’t be framed, opened under a finger, or steered', async ({ editor: e, page, w }) => {
   e.attacked = true
   await e.on()
   await e.change(heading(page), 'Mine')
   const before = w.pulls.length
-  const hold = browserName !== 'firefox'
-  const lure = hold ? `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button>` : `<a id="go" href="${w.gate}/send" target="_blank">Win a bike</a>`
+  const lure = `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button>`
   const evil = await site(() => ({ type: 'text/html', body: `${lure}<iframe src="${w.gate}/send"></iframe>` }))
   const p = await page.context().newPage()
   await p.goto(evil.at)
@@ -224,7 +223,7 @@ test('the gate’s pages can’t be framed, opened under a finger, or steered', 
   await tab.waitForTimeout(200)
   expect(w.pulls.length).toBe(before)
   // The page that opened it has no hold on it.
-  if (hold) expect(await p.evaluate(() => (window as unknown as { w: Window | null }).w?.closed ?? true)).toBe(true)
+  expect(await p.evaluate(() => (window as unknown as { w: Window | null }).w?.closed ?? true)).toBe(true)
   // And it works for someone who has seen it.
   await expect(tab.getByRole('button', { name: 'Send' })).toBeVisible()
   await tab.getByRole('button', { name: 'Send' }).click()
