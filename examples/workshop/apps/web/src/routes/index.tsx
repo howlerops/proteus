@@ -14,7 +14,7 @@ function JobsPage() {
   const list = jobs.data?.jobs ?? []
   return (
     <>
-      <h1 className="text-3xl font-bold">Todays jobs</h1>
+      <h1 className="text-3xl font-bold">Today's jobs</h1>
       <p className="mb-4 text-muted-foreground">Bikes in the workshop, and who is waiting for them.</p>
       <Card>
         <CardHeader
