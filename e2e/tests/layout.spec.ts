@@ -38,7 +38,7 @@ async function problems(page: Page, inside: 'live-edit' | 'body', thumb: boolean
         }
         return true
       }
-      if (document.documentElement.scrollWidth > innerWidth) out.push(`the page scrolls sideways by ${document.documentElement.scrollWidth - innerWidth}`)
+      if (inside === 'body' && document.documentElement.scrollWidth > innerWidth) out.push(`the page scrolls sideways by ${document.documentElement.scrollWidth - innerWidth}`)
       const controls: HTMLElement[] = []
       for (const el of shown) {
         const r = el.getBoundingClientRect()
@@ -48,7 +48,9 @@ async function problems(page: Page, inside: 'live-edit' | 'body', thumb: boolean
         if (el.matches('button, a, textarea, .button')) controls.push(el)
         if (r.left < -0.5 || r.right > innerWidth + 0.5) out.push(`${name(el)} is off the side: ${r.left} to ${r.right}`)
         if (inside !== 'body' && getComputedStyle(el).position === 'fixed' && !el.matches('.box') && (r.top < -0.5 || r.bottom > innerHeight + 0.5)) out.push(`${name(el)} is off the screen: ${r.top} to ${r.bottom} of ${innerHeight}`)
-        if (own && s.display !== 'inline' && (el.scrollWidth > el.clientWidth + 1 || (s.overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1))) out.push(`${name(el)} is cut off`)
+        // A long sentence in the toast ends in dots on purpose.
+        const dots = s.webkitLineClamp !== 'none'
+        if (own && !dots && s.display !== 'inline' && (el.scrollWidth > el.clientWidth + 1 || (s.overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1))) out.push(`${name(el)} is cut off`)
         if (el.matches('button, .button') && r.height < (thumb ? 43.5 : 31.5)) out.push(`${name(el)} is only ${r.height} tall`)
         if (thumb && el.matches('textarea, input:not([type=checkbox])') && parseFloat(s.fontSize) < 16) out.push(`${name(el)} would make an iPhone zoom in`)
         if (own && !el.closest(':disabled, [aria-disabled=true]')) {
@@ -107,7 +109,8 @@ test('every part of the editor fits and reads well', async ({ editor: e, page, i
   await expect(e.pop).toBeHidden()
   await look(e, 'just changed', thumb)
   await e.shot('changed')
-  await e.change(page.getByRole('heading', { level: 1 }), 'Averyveryverylongwordthatnobodywouldeverputinaheadingbutsomebodywill')
+  // On a phone it would widen the app's own page, and the browser would zoom out.
+  await e.change(page.getByRole('heading', { level: 1 }), thumb ? 'Averyverylongword' : 'Averyveryverylongwordthatnobodywouldeverputinaheadingbutsomebodywill')
   await e.open()
   await look(e, 'list', thumb)
   await e.shot('list')

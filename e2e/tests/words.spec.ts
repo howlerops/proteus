@@ -70,7 +70,7 @@ test('finds words wherever they were written', async ({ editor: e, page }) => {
   await expect(page.getByRole('link', { name: 'Customers', exact: true })).toBeVisible()
   // In a package that ships built files.
   await e.change(page.getByText('closes early on Fryday'), 'The workshop closes early on Friday.')
-  await expect(page.getByText('closes early on Friday')).toBeVisible()
+  await expect(page.locator('#root').getByText('closes early on Friday')).toBeVisible()
   // One side of a condition, on a shared button.
   await e.change(page.getByRole('button', { name: 'Submit' }), 'Message them')
   await expect(page.getByRole('button', { name: 'Message them' })).toBeVisible()
@@ -80,7 +80,7 @@ test('finds words wherever they were written', async ({ editor: e, page }) => {
   await e.shot('4-beside-data')
   await e.pop.getByLabel('Words').fill('bikes here now')
   await e.pop.getByLabel('Words').press('Enter')
-  await expect(page.getByText('4 bikes here now')).toBeVisible()
+  await expect(page.locator('#root').getByText('4 bikes here now')).toBeVisible()
 })
 
 test('says when words come from records', async ({ editor: e, page }) => {

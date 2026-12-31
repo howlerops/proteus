@@ -19,7 +19,7 @@ button:hover{background:var(--muted)}button:disabled,.button[aria-disabled=true]
 .bar i{width:1px;height:20px;background:var(--border);margin:0 4px}
 .count{min-width:20px;height:20px;padding:0 5px;border-radius:999px;background:var(--primary);color:var(--on-primary);font-size:12px;display:inline-grid;place-items:center}
 .toast{left:50%;bottom:calc(max(20px,env(safe-area-inset-bottom)) + 56px);transform:translateX(-50%);display:flex;align-items:center;gap:2px;padding:5px 5px 5px 14px;min-height:44px;z-index:2;max-width:calc(100vw - 24px);width:max-content}
-.toast span{margin-right:9px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.toast button{flex:none}.toast span{margin-right:9px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .pop{width:320px;padding:14px;z-index:3;max-height:min(480px,calc(100vh - 24px));overflow:auto;overscroll-behavior:contain}
 .pop p{color:var(--dim);margin-top:4px}
 .top{display:flex;align-items:center;justify-content:space-between;margin:-6px -6px 6px 0}
