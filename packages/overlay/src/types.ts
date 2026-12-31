@@ -49,6 +49,8 @@ export interface Transport {
   keep(id: number): Promise<State>
   /** Brings the page in line with the list, or shows it without one change. */
   patch(without?: number): Promise<void>
+  /** Settles once this person may no longer edit. */
+  gone?(): Promise<void>
   /** Called in place of opening `state.send`, when there is no gate to open. */
   send?(ids: number[]): void
 }
@@ -57,4 +59,6 @@ export interface Runtime {
   trace(el: Element): string[]
   have(): Record<string, string[]>
   version(): number
+  /** Which build the marks on this page belong to. */
+  build(): string
 }

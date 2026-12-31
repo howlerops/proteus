@@ -15,13 +15,17 @@ const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-sr
 export interface World {
   app: string
   gate: string
+  /** Where the gate keeps lists, sessions and people. */
+  data: string
+  /** The editor build it is serving now. */
+  editor: string
   /** Bare repo standing in for the code host. */
   remote: string
   api: Awaited<ReturnType<typeof serve>>
   /** What was asked of the stand-in for GitHub. */
   pulls: { title: string; body: string; head: string; base: string }[]
   invite(email: string, name: string): string
-  cli(...args: string[]): { code: number; out: string }
+  cli(...args: string[]): { code: number; out: string; err: string }
   git(...args: string[]): string
   /** Edits a file on main, as a developer would. */
   develop(path: string, change: (text: string) => string): string
@@ -65,10 +69,11 @@ export async function world(options: { port: number }): Promise<World> {
   const gate = `http://gate.localhost:${options.port}`
   const data = join(dir, 'data')
   let child: ChildProcess | undefined
+  let serving = ''
   const start = async (commit: string) => {
     child?.kill()
     if (child) await new Promise((ok) => child!.once('exit', ok))
-    const editor = join(dir, `editor-${commit}`)
+    const editor = (serving = join(dir, `editor-${commit}`))
     if (!existsSync(editor)) cpSync(join(root, web, 'dist-live-edit'), editor, { recursive: true })
     const manifest = JSON.parse(readFileSync(join(root, web, 'dist-live-edit.manifest.json'), 'utf8'))
     writeFileSync(`${editor}.manifest.json`, JSON.stringify({ ...manifest, commit, dirty: false }))
@@ -90,14 +95,18 @@ export async function world(options: { port: number }): Promise<World> {
 
   const cli = (...args: string[]) => {
     try {
-      return { code: 0, out: execFileSync(gateBinary, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) }
+      return { code: 0, out: execFileSync(gateBinary, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 }), err: '' }
     } catch (e) {
-      const x = e as { status: number; stdout: string }
-      return { code: x.status, out: x.stdout }
+      const x = e as { status: number; stdout: string; stderr: string }
+      return { code: x.status, out: x.stdout, err: x.stderr }
     }
   }
   return {
-    app, gate, remote, api, pulls, cli,
+    app, gate, data, remote,
+    get editor() {
+      return serving
+    },
+    api, pulls, cli,
     invite: (email, name) => cli('invite', '--data', data, '--gate-origin', gate, '--name', name, email).out.trim(),
     git: (...args) => run(remote, ...args),
     develop(path, change) {

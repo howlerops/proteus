@@ -5,6 +5,7 @@ mod http;
 mod repo;
 mod send;
 mod store;
+mod trace;
 mod view;
 
 use std::{
@@ -22,7 +23,7 @@ use proteus_core::{Build, Level, Policy};
 use serde::Deserialize;
 
 use crate::{
-    auth::{Auth, Person},
+    auth::Auth,
     http::Gate,
     repo::{Repo, Snapshot},
     send::{Host, Target},
@@ -56,6 +57,18 @@ enum Cmd {
     Remove {
         #[arg(long)]
         data: PathBuf,
+        email: String,
+    },
+    /// Look for any sign of the editor in a folder that's about to go online. Fails if there is one.
+    Trace { folder: PathBuf },
+    /// Ask the live address for pages as an editor and then as a visitor, and fail if the visitor gets
+    /// anything meant for the editor. Run it after every change to a CDN or front server.
+    Probe {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        app_origin: String,
+        /// The editor to ask as. Ends that person's other sessions.
         email: String,
     },
     /// Say what kind of change lies between two commits. Fails if it is more than words and styles.
@@ -148,10 +161,21 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         Cmd::Local(l) => local(*l)?,
         Cmd::Invite { data, gate_origin, email, name } => {
             let auth = Auth::open(&data)?;
-            auth.add_person(Person { email: email.clone(), name })?;
+            auth.add_person(&email, &name)?;
             println!("{}/signin?token={}", gate_origin.trim_end_matches('/'), auth.invite(&email)?);
         }
         Cmd::Remove { data, email } => Auth::open(&data)?.remove_person(&email)?,
+        Cmd::Trace { folder } => {
+            let found = trace::find(&folder)?;
+            for f in &found {
+                println!("{f}");
+            }
+            if !found.is_empty() {
+                eprintln!("the editor is in {}. Don't put this folder online", folder.display());
+                return Ok(ExitCode::from(2));
+            }
+        }
+        Cmd::Probe { data, app_origin, email } => trace::probe(&Auth::open(&data)?, app_origin.trim_end_matches('/'), &email)?,
         Cmd::Check { repo, base, head } => {
             let repo = Repo { dir: repo };
             let (base, head) = (repo.resolve(&base)?, repo.resolve(&head)?);
@@ -179,7 +203,8 @@ fn load(c: &Common, working: bool) -> Result<Loaded> {
     let mut path = c.editor.clone().into_os_string();
     path.push(".manifest.json");
     let m: Manifest = serde_json::from_slice(&fs::read(&path).with_context(|| format!("reading {}", Path::new(&path).display()))?)?;
-    ensure!(m.version == 1, "this editor build needs a different version of the gate");
+    ensure!(m.version == 1 && !m.build.id.is_empty(), "this editor build needs a different version of the gate");
+    ensure!(c.editor.join(format!("index.html{}", http::PAGE)).is_file(), "{} isn't an editor build", c.editor.display());
     let repo = Repo { dir: c.repo.clone() };
     let commit = if working {
         String::new()
@@ -201,6 +226,11 @@ fn proxies(c: &Common) -> Result<Vec<(String, String)>> {
 
 fn serve(s: Serve) -> Result<()> {
     let l = load(&s.common, false)?;
+    if let Some(site) = &s.site {
+        ensure!(site.join("index.html").is_file(), "{} has no index.html", site.display());
+        let found = trace::find(site)?;
+        ensure!(found.is_empty(), "the editor is in {}, which everyone would get: {}", site.display(), found.join(", "));
+    }
     for o in [&s.app_origin, &s.gate_origin] {
         let secure = o.starts_with("https://");
         let local = o.starts_with("http://") && s.listen.ip().is_loopback();
@@ -234,7 +264,7 @@ fn serve(s: Serve) -> Result<()> {
             locks: Mutex::new(HashMap::new()),
             app_origin: s.app_origin,
             gate_origin: s.gate_origin,
-            local: None,
+            local: false,
         },
     )
 }
@@ -242,12 +272,17 @@ fn serve(s: Serve) -> Result<()> {
 fn local(l: Local) -> Result<()> {
     let loaded = load(&l.common, true)?;
     let origin = format!("http://localhost:{}", l.port);
-    println!("Open {origin}. Only this machine can.");
+    let own = format!("http://127.0.0.1:{}", l.port);
+    // Apart from any real list, so this person can never sign in there.
+    let data = l.common.data.join("local");
+    let auth = Auth::open(&data)?;
+    auth.add_person("you@localhost", "You")?;
+    println!("Open {own}/signin?token={}\nOnly this machine can. The link works once, for 15 minutes.", auth.invite("you@localhost")?);
     start(
         SocketAddr::from(([127, 0, 0, 1], l.port)),
         Gate {
-            auth: Auth::open(&l.common.data)?,
-            store: Store(l.common.data.clone()),
+            auth,
+            store: Store(data),
             overlay: fs::read_to_string(&l.common.overlay).context("reading the overlay")?,
             proxy: proxies(&l.common)?,
             app_csp: l.common.app_csp,
@@ -260,14 +295,14 @@ fn local(l: Local) -> Result<()> {
             target: None,
             locks: Mutex::new(HashMap::new()),
             app_origin: origin,
-            gate_origin: format!("http://127.0.0.1:{}", l.port),
-            local: Some(Person { email: "you@localhost".into(), name: "You".into() }),
+            gate_origin: own,
+            local: true,
         },
     )
 }
 
 fn start(listen: SocketAddr, gate: Gate) -> Result<()> {
-    if gate.local.is_some() && !listen.ip().is_loopback() {
+    if gate.local && !listen.ip().is_loopback() {
         bail!("local mode only listens on this machine");
     }
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {

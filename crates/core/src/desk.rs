@@ -12,6 +12,9 @@ use crate::*;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Build {
+    /// Differs between any two builds whose marks could mean different things.
+    #[serde(default)]
+    pub id: String,
     pub commit: String,
     /// The app's folder in the repo. Files outside it are shared with other apps.
     pub app: String,
@@ -138,6 +141,6 @@ impl<F: Files> Desk<'_, F> {
                 list.push_str(&format!("[{i},{},{},(S)=>{{{}\n}}],\n", json!(p.names), p.data, p.code));
             }
         }
-        Ok((format!("(globalThis.__LEQ__??=[]).push([{},[{list}]]);globalThis.__LE__?.drain();\n", set.version), cold))
+        Ok((format!("(globalThis.__LEQ__??=[]).push([{},[{list}],{}]);globalThis.__LE__?.drain();\n", set.version, json!(self.build.id)), cold))
     }
 }

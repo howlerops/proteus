@@ -2,6 +2,9 @@
 import * as jsx from 'react/jsx-runtime'
 import RR from 'react-refresh/runtime'
 
+// The gate puts this on the page first. Without it these files were put somewhere they shouldn't be.
+if (!globalThis.__LEQ__) throw new Error('This build only runs behind its gate.')
+
 if (!globalThis.__LE__) {
   RR.injectIntoGlobalHook(globalThis)
   const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__
@@ -21,6 +24,7 @@ if (!globalThis.__LE__) {
   const types = new Map() // name -> the component as written
   const signatures = new WeakMap() // component -> what its hooks look like
   let version = 0
+  let build
   let queued = false
 
   const view = (file) =>
@@ -95,7 +99,10 @@ if (!globalThis.__LE__) {
       const queue = globalThis.__LEQ__ ?? []
       let data = false
       let any = false
-      for (const [v, list] of queue.splice(0)) {
+      for (const [v, list, from] of queue.splice(0)) {
+        build ??= from
+        // From a newer release than this page. Its numbers would point at the wrong files.
+        if (from !== build) continue
         version = v
         patches.clear()
         for (const [file, ...patch] of list) {
@@ -110,6 +117,7 @@ if (!globalThis.__LE__) {
     /** What the page now shows that differs from the build, for putting edits back. */
     have: () => Object.fromEntries([...swapped].map(([f, n]) => [f, [...n]])),
     version: () => version,
+    build: () => build,
     /** Marks from a DOM element outwards. */
     trace(el) {
       const out = []

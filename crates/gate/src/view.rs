@@ -22,9 +22,10 @@ pub fn signed_out() -> String {
     "<h1>Sign in</h1><p>Open your sign-in link to start editing. If you don't have one, ask whoever looks after the site.</p>".into()
 }
 
-pub fn signin(token: &str) -> String {
+pub fn signin(who: &Person, token: &str) -> String {
     format!(
-        "<h1>Edit the site</h1><p>You'll see the site as usual, with a small toolbar for changing words and looks. Nothing goes live until you send it and someone checks it.</p><form method=\"post\" action=\"/signin\"><input type=\"hidden\" name=\"token\" value=\"{}\"><button>Start editing</button></form>",
+        "<h1>Edit the site</h1><p>You're signing in as <strong>{}</strong>. If that isn't you, close this page.</p><p>You'll see the site as usual, with a small toolbar for changing words and looks. Nothing goes live until you send it and someone checks it.</p><form method=\"post\" action=\"/signin\"><input type=\"hidden\" name=\"token\" value=\"{}\"><button>Start editing</button></form>",
+        esc(&who.name),
         esc(token)
     )
 }
@@ -70,7 +71,7 @@ pub fn send(views: &[View], pick: Option<&[u32]>, version: u64, token: &str, app
 }
 
 pub fn sent(n: usize, url: Option<&str>, app: &str) -> String {
-    let link = url.map(|u| format!(" <a href=\"{}\" rel=\"noopener\">See the request</a>.", esc(u))).unwrap_or_default();
+    let link = url.map(|u| format!(" <a href=\"{}\" rel=\"noopener noreferrer\">See the request</a>.", esc(u))).unwrap_or_default();
     format!(
         "<h1>Sent</h1><p>{} with a developer now.{link}</p><p>You'll keep seeing your version until it's live for everyone.</p><p><a class=\"button\" href=\"{}\">Back to the site</a></p>",
         if n == 1 { "Your change is".into() } else { format!("Your {n} changes are") },
@@ -88,7 +89,7 @@ pub fn home(who: &Person, list: &List, views: &[View]) -> String {
         .take(20)
         .map(|s| {
             let live = !views.iter().any(|v| v.sent.as_deref() == Some(&s.id));
-            let link = s.url.as_ref().map(|u| format!(" <a href=\"{}\" rel=\"noopener\">See the request</a>", esc(u))).unwrap_or_default();
+            let link = s.url.as_ref().map(|u| format!(" <a href=\"{}\" rel=\"noopener noreferrer\">See the request</a>", esc(u))).unwrap_or_default();
             format!(
                 "<li>{} {}, {}.{link}</li>",
                 s.changes.len(),
@@ -98,5 +99,8 @@ pub fn home(who: &Person, list: &List, views: &[View]) -> String {
         })
         .collect();
     let sends = if sends.is_empty() { String::new() } else { format!("<h2>Sent before</h2><ul class=\"plain\">{sends}</ul>") };
-    format!("<h1>Hello, {}</h1><p><a class=\"button\" href=\"/open\">Edit the site</a>{send}</p>{sends}", esc(&who.name))
+    format!(
+        "<h1>Hello, {}</h1><form method=\"post\" action=\"/open\"><button>Edit the site</button>{send}</form>{sends}<form method=\"post\" action=\"/signout\"><h2>Finished?</h2><p>This ends editing on every device you've signed in on.</p><button class=\"plain\">Sign out</button></form>",
+        esc(&who.name)
+    )
 }

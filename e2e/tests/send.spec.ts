@@ -142,7 +142,7 @@ test('signed-out visitors get the normal site and no editor', async ({ page, w }
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Todays jobs')
   await expect(page.locator('live-edit')).toHaveCount(0)
   for (const path of ['start.js', 'patch.js', 'overlay.js', 'anything']) expect((await page.request.get(`${w.app}/__live/${path}`)).status()).toBe(404)
-  expect((await page.request.get(`${w.app}/__live/api/state`)).status()).toBe(401)
+  expect((await page.request.post(`${w.app}/__live/api/state`)).status()).toBe(404)
 })
 
 test('both builds ask the API for the same things', async ({ editor: e, page, browser, w }) => {

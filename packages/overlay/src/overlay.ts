@@ -1,4 +1,5 @@
 import { h, icon } from './dom.ts'
+import { Gone } from './http.ts'
 import { css } from './style.ts'
 import { Tally } from './tally.ts'
 import type { Change, Edit, Inspect, Runtime, State, Transport } from './types.ts'
@@ -55,7 +56,19 @@ export function start(runtime: Runtime, gate: Transport): void {
   const waiting = () => state.changes.filter((c) => !c.sent)
   const find = (id?: number) => state.changes.find((c) => c.id === id)
   const say = (c: Change) => (c.look ? `${c.look}: ${c.from} is now ${c.to}` : `“${c.from}” is now “${c.to}”`)
-  const failed = (e: unknown) => (e instanceof Error && e.name === 'Error' && e.message ? e.message : 'Something went wrong, and nothing changed.')
+  /** Back to the page everyone gets. Once only: a cache that ignores the rules could send this one again. */
+  const leave = () => {
+    host.remove()
+    on = false
+    try {
+      if (sessionStorage.getItem('live-edit-left')) return
+      sessionStorage.setItem('live-edit-left', '1')
+    } catch {
+      return
+    }
+    location.reload()
+  }
+  const failed = (e: unknown) => (e instanceof Gone && leave(), e instanceof Error && e.name === 'Error' && e.message ? e.message : 'Something went wrong, and nothing changed.')
 
   // ---- taps on the page ----
 
@@ -383,7 +396,7 @@ export function start(runtime: Runtime, gate: Transport): void {
   // Sent, undone or answered in another window.
   const refresh = async () => {
     if (busy) return
-    const next = await gate.state().catch(() => undefined)
+    const next = await gate.state().catch((e) => void (e instanceof Gone && leave()))
     if (!next) return
     state = next
     if (applied !== state.version && without === undefined) await patch().catch(() => {})
@@ -396,9 +409,13 @@ export function start(runtime: Runtime, gate: Transport): void {
     (s) => {
       state = s
       applied = runtime.version()
+      try {
+        sessionStorage.removeItem('live-edit-left')
+      } catch {}
       draw()
+      void gate.gone?.().then(leave)
     },
-    () => host.remove(),
+    (e) => (e instanceof Gone ? leave() : host.remove()),
   )
 }
 

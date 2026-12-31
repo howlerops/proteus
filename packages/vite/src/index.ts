@@ -1,13 +1,21 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Plugin, ResolvedConfig } from 'vite'
 import { loadCore } from './core.ts'
 
+/**
+ * An editor build needs both of these, said on purpose: `vite build --mode live-edit`, with
+ * `PROTEUS_EDITOR_BUILD=yes` around it. Neither can be renamed or set from the config.
+ */
+const MODE = 'live-edit'
+const SWITCH = 'PROTEUS_EDITOR_BUILD'
+/** Added to the name of every page, so no web server shows one if these files are put online by mistake. */
+const PAGE = '.editor'
+
 export interface Options {
-  /** Vite mode that makes the editor build. Any other mode leaves the app untouched. */
-  mode?: string
   /** Packages that ship built files, and the source to use for them in the editor build. Paths are from the repo root. */
   sources?: Record<string, string>
 }
@@ -15,6 +23,8 @@ export interface Options {
 /** The list of files behind an editor build. Written beside the build, never served. */
 export interface Manifest {
   version: 1
+  /** Differs between any two builds whose marks could mean different things. */
+  id: string
   commit: string
   /** True when the working tree had changes, so the commit alone doesn't describe the build. */
   dirty: boolean
@@ -31,15 +41,16 @@ const slash = (p: string) => (sep === '/' ? p : p.split(sep).join('/'))
 /**
  * Adds an editor build to a Vite and React app. Put it first in `plugins`.
  *
- * `vite build` is unchanged. `vite build --mode live-edit` makes a second build that only
- * signed-in editors should be served.
+ * Every other build and the dev server are left exactly as they are. A mistake in how this is set
+ * up stops the editor build. It never adds the editor to anything else.
  */
 export function live(options: Options = {}): Plugin[] {
-  const mode = options.mode ?? 'live-edit'
-  const apply: Plugin['apply'] = (_, env) => env.command === 'build' && env.mode === mode
+  const apply: Plugin['apply'] = (_, env) => env.command === 'build' && env.mode === MODE
   const files = new Map<string, number>()
   let config: ResolvedConfig
   let repo: string
+
+  const id = () => createHash('sha256').update(JSON.stringify([...files.keys()])).digest('hex').slice(0, 16)
 
   /** The repo path of a source file we may edit, or nothing for dependencies and generated modules. */
   const own = (id: string): string | undefined => {
@@ -59,11 +70,18 @@ export function live(options: Options = {}): Plugin[] {
       name: 'proteus:mark',
       enforce: 'pre',
       apply,
-      config(user) {
+      config(user, env) {
+        const stop = (why: string): never => {
+          throw new Error(`proteus: ${why}. No editor build was made.`)
+        }
+        if (process.env[SWITCH] !== 'yes') stop(`mode "${MODE}" makes the editor build, which only signed-in editors may be sent. If you meant that, set ${SWITCH}=yes as well`)
+        if (env.isSsrBuild || user.build?.ssr || user.build?.lib || user.build?.watch) stop('the editor build only works for an app that runs in the browser, built once')
+        const unknown = Object.keys(options).find((k) => k !== 'sources')
+        if (unknown) stop(`there is no option called "${unknown}"`)
         const root = resolve(user.root ?? process.cwd())
         repo = findRepo(root)
         return {
-          build: { outDir: user.build?.outDir ? `${user.build.outDir}-${mode}` : `dist-${mode}`, sourcemap: false },
+          build: { outDir: user.build?.outDir ? `${user.build.outDir.replace(/[\\/]+$/, '')}-${MODE}` : `dist-${MODE}`, sourcemap: false },
           resolve: {
             alias: Object.entries(options.sources ?? {}).map(([name, path]) => ({ find: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`), replacement: join(repo, path) })),
           },
@@ -71,6 +89,14 @@ export function live(options: Options = {}): Plugin[] {
       },
       configResolved(resolved) {
         config = resolved
+        const stop = (why: string): never => {
+          throw new Error(`proteus: ${why}. No editor build was made.`)
+        }
+        if (config.plugins.filter((p) => p.name === 'proteus:mark').length !== 1) stop('the plugin is in the config more than once')
+        // Another plugin can still change these after us.
+        if (!config.build.outDir.endsWith(`-${MODE}`)) stop(`it would be written to ${config.build.outDir}, where the normal build may go`)
+        if (config.build.sourcemap) stop('source maps would show your source to anyone who has the files')
+        if (config.command !== 'build' || config.mode !== MODE) stop('the mode changed while the config was being read')
       },
       resolveId: {
         order: 'pre',
@@ -95,7 +121,7 @@ export function live(options: Options = {}): Plugin[] {
         order: 'post',
         // Before the app, so a person's changes are in place the first time each part draws.
         handler: () => [
-          { tag: 'script', attrs: { src: `${config.base}__live/start.js` }, injectTo: 'head-prepend' },
+          { tag: 'script', attrs: { src: `${config.base}__live/start.js?build=${id()}` }, injectTo: 'head-prepend' },
           { tag: 'script', attrs: { type: 'module', src: `${config.base}__live/overlay.js` }, injectTo: 'body' },
         ],
       },
@@ -112,7 +138,8 @@ export function live(options: Options = {}): Plugin[] {
           return { code: loadCore().instrument(code, path, number(path), RUNTIME), map: null }
         },
       },
-      generateBundle() {
+      generateBundle(_, bundle) {
+        for (const out of Object.values(bundle)) if (out.fileName.endsWith('.html')) out.fileName += PAGE
         const near: number[][] = [...files].map(() => [])
         for (const id of this.getModuleIds()) {
           const path = own(id)
@@ -133,6 +160,7 @@ export function live(options: Options = {}): Plugin[] {
         }
         const manifest: Manifest = {
           version: 1,
+          id: id(),
           commit: git('rev-parse', 'HEAD'),
           dirty: git('status', '--porcelain', '--untracked-files=no') !== '',
           app: slash(relative(repo, config.root)),

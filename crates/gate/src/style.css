@@ -29,3 +29,5 @@ small, .look { color: var(--muted); font-size: 13px; }
 .plain li { padding: 12px 16px; }
 .note { color: var(--fg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
 .err { color: var(--err); }
+button.plain { background: transparent; color: var(--fg); border: 1px solid var(--border); }
+strong { color: var(--fg); font-weight: 600; }

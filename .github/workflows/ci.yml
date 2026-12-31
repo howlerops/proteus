@@ -50,6 +50,10 @@ jobs:
       - run: pnpm check
       - run: pnpm test
       - run: cargo build --locked -p proteus-gate
+      - name: The normal build holds none of the editor
+        run: target/debug/proteus-gate trace examples/workshop/apps/web/dist
+      - name: Who can ever see the editor, over plain HTTP
+        run: pnpm --filter @howlerops/proteus-e2e rules
       - run: pnpm --filter @howlerops/proteus-e2e exec playwright install --with-deps chromium firefox webkit
       - run: echo '127.0.0.1 app.localhost gate.localhost preview.localhost' | sudo tee -a /etc/hosts
       - run: pnpm --filter @howlerops/proteus-e2e test

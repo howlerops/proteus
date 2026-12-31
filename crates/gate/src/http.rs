@@ -12,7 +12,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{Form, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -49,8 +49,8 @@ pub struct Gate {
     pub proxy: Vec<(String, String)>,
     /// Extra header on app pages, for trying the editor under a site's own policy.
     pub app_csp: Option<String>,
-    /// Local mode: this person is always signed in. Only ever set on a loopback address.
-    pub local: Option<Person>,
+    /// Local mode: reads the working folder, and can't send. Only ever set on a loopback address.
+    pub local: bool,
 }
 type G = Arc<Gate>;
 
@@ -59,48 +59,75 @@ fn host_of(origin: &str) -> &str {
 }
 
 pub fn router(gate: G) -> Router {
-    let app = Router::new()
+    // Only reached by someone who is editing. Everyone else falls through to the site.
+    let editor = Router::new()
         .route("/__live/start.js", get(start_js))
         .route("/__live/patch.js", get(patch_js))
         .route("/__live/overlay.js", get(overlay_js))
-        .route("/__live/edit", get(edit))
-        .route("/__live/enter", get(enter))
-        .route("/__live/leave", get(leave))
-        .route("/__live/api/state", get(state))
+        .route("/__live/api/alive", post(alive))
         .route("/__live/api/{op}", post(api))
-        .route("/__live/{*rest}", get(|| async { StatusCode::NOT_FOUND }))
-        .fallback(site)
         .with_state(gate.clone());
     let own = Router::new()
         .route("/", get(home))
         .route("/signin", get(signin).post(signin_post))
-        .route("/open", get(open))
+        .route("/signout", post(signout))
+        .route("/open", post(open))
         .route("/send", get(send_page).post(send_post))
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], view::STYLE) }))
         .with_state(gate.clone());
     Router::new().fallback(move |req: Request| {
-        let (gate, app, own) = (gate.clone(), app.clone(), own.clone());
+        let (gate, editor, own) = (gate.clone(), editor.clone(), own.clone());
         async move {
             let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
             if host == host_of(&gate.app_origin) {
-                app.oneshot(req).await.into_response()
+                app(gate, editor, req).await.into_response()
             } else if host == host_of(&gate.gate_origin) {
                 let mut res = own.oneshot(req).await.into_response();
                 let h = res.headers_mut();
                 let app = &gate.app_origin;
-                // Nothing runs here, nothing frames it, and its forms only post back to it.
+                // Nothing runs here, nothing frames it, and its forms only post back to it or open the app.
                 let csp = format!("default-src 'none'; style-src 'self'; img-src data:; form-action 'self' {app}; base-uri 'none'; frame-ancestors 'none'");
                 h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).expect("plain text"));
                 h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
-                h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
+                // The app checks that this address opened it, so the address has to be sent along.
+                h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
                 h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                private(h);
                 res
             } else {
                 StatusCode::MISDIRECTED_REQUEST.into_response()
             }
         }
     })
+}
+
+/// Never kept by the browser or by anything in between, whatever its usual rules are.
+fn private(h: &mut HeaderMap) {
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    for k in ["cdn-cache-control", "surrogate-control"] {
+        h.insert(k, HeaderValue::from_static("no-store"));
+    }
+    h.insert(header::VARY, HeaderValue::from_static("cookie"));
+}
+
+/// The app's address. Whether the editor is there is decided here, for every request, and nowhere else.
+async fn app(g: G, editor: Router, req: Request) -> Reply {
+    let live = req.uri().path().starts_with("/__live/");
+    let who = g.editing(&req);
+    if live && who.is_some() {
+        let mut res = editor.oneshot(req).await.into_response();
+        private(res.headers_mut());
+        res.headers_mut().insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+        return Ok(res);
+    }
+    if live
+        && req.method() == Method::POST
+        && req.uri().path() == "/__live/enter"
+        && let Some(res) = enter(&g, &req)
+    {
+        return Ok(res);
+    }
+    site(g, req, who.is_some()).await
 }
 
 impl Gate {
@@ -117,7 +144,22 @@ impl Gate {
             .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('=').map(String::from))
     }
     fn who(&self, headers: &HeaderMap, door: Door) -> Option<Person> {
-        self.local.clone().or_else(|| self.auth.check(&self.cookie(headers, door)?, door))
+        self.auth.check(&self.cookie(headers, door)?, door, true)
+    }
+    /// The person editing, if this request comes from their own page. Another site, even one under
+    /// the same domain, can't use their cookie to load the editor or their changes.
+    fn editing(&self, req: &Request) -> Option<Person> {
+        let get = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok());
+        let own = match (get("sec-fetch-site"), get("sec-fetch-dest")) {
+            (Some("same-origin" | "none"), _) => true,
+            // Following a link here, though never into a frame.
+            (Some(_), Some("document")) => !req.uri().path().starts_with("/__live/"),
+            (Some(_), _) => false,
+            // Every browser we support sends these over https.
+            (None, _) => !self.secure(),
+        };
+        let watching = req.uri().path() == "/__live/api/alive";
+        own.then(|| self.auth.check(&self.cookie(req.headers(), Door::App)?, Door::App, !watching))?
     }
     fn set_cookie(&self, door: Door, value: &str, life: u64) -> String {
         let secure = if self.secure() { "; Secure" } else { "" };
@@ -172,7 +214,7 @@ impl Gate {
             "sends": sends,
             "looks": self.policy.looks,
             "send": self.target.as_ref().map(|_| format!("{}/send", self.gate_origin)),
-            "local": self.local.is_some(),
+            "local": self.local,
         })
     }
 }
@@ -204,7 +246,16 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 // ---- the app's address ----
 
-async fn start_js(State(g): State<G>, headers: HeaderMap) -> Reply {
+#[derive(Deserialize)]
+struct Start {
+    #[serde(default)]
+    build: String,
+}
+async fn start_js(State(g): State<G>, Query(q): Query<Start>, headers: HeaderMap) -> Reply {
+    // The page is from another release. It won't start, and a reload gets the right one.
+    if q.build != g.build.id {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
     let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     let code = blocking(move || g.with_list(&who, |l| g.desk().script(&l.set, &BTreeMap::new(), None).map(|r| r.0).map_err(anyhow::Error::msg))).await?;
     Ok(script(code))
@@ -225,17 +276,21 @@ async fn patch_js(State(g): State<G>, Query(q): Query<PatchQuery>, headers: Head
     Ok(script(code))
 }
 
-async fn overlay_js(State(g): State<G>, headers: HeaderMap) -> Response {
-    if g.who(&headers, Door::App).is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+async fn overlay_js(State(g): State<G>) -> Response {
     script(g.overlay.clone())
 }
 
-async fn state(State(g): State<G>, headers: HeaderMap) -> Reply {
-    let Some(who) = g.who(&headers, Door::App) else { return Ok(refuse(StatusCode::UNAUTHORIZED, "Sign in again to keep editing.")) };
-    let v = blocking(move || g.with_list(&who, |l| Ok(g.state(&who, l)))).await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(v)).into_response())
+/// Answers when someone stops being an editor, or after a while if they still are. An open page keeps
+/// asking, so the toolbar goes within a second of their access.
+async fn alive(State(g): State<G>, headers: HeaderMap) -> StatusCode {
+    let Some(cookie) = g.cookie(&headers, Door::App) else { return StatusCode::NOT_FOUND };
+    for _ in 0..25 {
+        if g.auth.check(&cookie, Door::App, false).is_none() {
+            return StatusCode::NOT_FOUND;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
@@ -254,7 +309,7 @@ struct One {
 type Step = Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>;
 
 async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<String>, headers: HeaderMap, body: Body) -> Reply {
-    let Some(who) = g.who(&headers, Door::App) else { return Ok(refuse(StatusCode::UNAUTHORIZED, "Sign in again to keep editing.")) };
+    let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     // Only the app's own page may ask, and only in a way a plain form can't.
     let same = headers.get(header::ORIGIN).is_some_and(|o| o == g.app_origin.as_str());
     let json = headers.get(header::CONTENT_TYPE).is_some_and(|c| c.as_bytes().starts_with(b"application/json"));
@@ -263,6 +318,14 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     }
     let Ok(body) = to_bytes(body, 64 * 1024).await else { return Ok(refuse(StatusCode::PAYLOAD_TOO_LARGE, "That's too much at once.")) };
     let bad = || Ok(refuse(StatusCode::BAD_REQUEST, "That request didn't make sense."));
+    #[derive(Deserialize)]
+    struct Page {
+        build: String,
+    }
+    // Marks only mean something to the build they came from.
+    if !serde_json::from_slice::<Page>(&body).is_ok_and(|p| p.build == g.build.id) {
+        return Ok(refuse(StatusCode::CONFLICT, "The site was updated. Reload the page to keep editing. Your changes are safe."));
+    }
     let run = move |f: Step| async move {
         blocking(move || {
             g.with_list(&who, |l| {
@@ -278,6 +341,7 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
         .await
     };
     let out = match op.as_str() {
+        "state" => run(Box::new(|_, _| Ok(Ok(json!({}))))).await?,
         "inspect" => {
             let Ok(tap) = serde_json::from_slice::<Tapped>(&body) else { return bad() };
             run(Box::new(move |g, l| Ok(g.desk().inspect(&l.set, &tap)))).await?
@@ -314,73 +378,61 @@ fn sentence(s: &str) -> String {
     c.next().map_or_else(String::new, |f| format!("{}{}.", f.to_uppercase(), c.as_str()))
 }
 
-#[derive(Deserialize)]
-struct To {
-    #[serde(default)]
-    to: String,
-}
-/// A path on the app, or its front page.
-fn safe_path(p: &str) -> &str {
-    let ok = p.starts_with('/') && !p.starts_with("//") && !p.contains('\\') && !p.starts_with("/__live") && !p.chars().any(char::is_control);
-    if ok { p } else { "/" }
-}
-fn query(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-/// The one address an editor needs to remember.
-async fn edit(State(g): State<G>, Query(q): Query<To>) -> Redirect {
-    Redirect::to(&format!("{}/open?to={}", g.gate_origin, query(safe_path(&q.to))))
-}
-
-#[derive(Deserialize)]
-struct Pass {
-    pass: String,
-    #[serde(default)]
-    to: String,
-}
-async fn enter(State(g): State<G>, Query(q): Query<Pass>) -> Response {
-    let Some(who) = g.auth.use_pass(&q.pass) else { return Redirect::to(&format!("{}/", g.gate_origin)).into_response() };
-    let (value, life) = g.auth.session(&who.email, Door::App);
-    let mut res = Redirect::to(safe_path(&q.to)).into_response();
+/// Opens the editor, for a form pressed on the gate's own page a moment ago. A link from anyone else
+/// doesn't count, or they could sign a visitor in as themselves. Any miss looks like a missing page.
+fn enter(g: &Gate, req: &Request) -> Option<Response> {
+    if req.headers().get(header::ORIGIN)? != g.gate_origin.as_str() {
+        return None;
+    }
+    let who = g.auth.use_pass(req.uri().query()?.strip_prefix("pass=")?)?;
+    let (value, life) = g.auth.session(&who, Door::App).ok()?;
+    let mut res = Redirect::to("/").into_response();
     let h = res.headers_mut();
-    h.insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::App, &value, life)).expect("plain text"));
+    private(h);
+    h.insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::App, &value, life)).ok()?);
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    res
-}
-
-async fn leave(State(g): State<G>, Query(q): Query<To>) -> Response {
-    let mut res = Redirect::to(safe_path(&q.to)).into_response();
-    res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::App, "", 0)).expect("plain text"));
-    res
+    Some(res)
 }
 
 /// Everyone gets the normal site. Someone who is editing gets the editor build at the same address.
-async fn site(State(g): State<G>, req: Request) -> Reply {
+async fn site(g: G, req: Request, editing: bool) -> Reply {
     let path = req.uri().path().to_string();
     if let Some((_, to)) = g.proxy.iter().find(|(p, _)| path == *p || path.starts_with(&format!("{p}/"))) {
         return proxy(to.clone(), req).await;
     }
-    let editing = g.who(req.headers(), Door::App).is_some();
-    let Some(root) = (if editing { Some(&g.editor) } else { g.site.as_ref() }) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let mut res = match file(root, &path).await {
-        Some(r) => r,
-        // A page address the router handles. A missing script must stay missing.
-        None if req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html")) => {
-            file(root, "/index.html").await.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
-        }
-        None => StatusCode::NOT_FOUND.into_response(),
-    };
+    let get = req.method() == Method::GET || req.method() == Method::HEAD;
+    // A service worker from the editor build would stay in this browser after signing out.
+    let worker = editing && req.headers().contains_key("service-worker");
+    let root = if editing { Some(&g.editor) } else { g.site.as_ref() }.filter(|_| get && !worker);
+    let page = req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+    let mut res = match root {
+        None => None,
+        Some(root) => match file(root, &path, editing).await {
+            Some(r) => Some(r),
+            // A page address the router handles. A missing script must stay missing.
+            None if page => file(root, "/", editing).await,
+            None => None,
+        },
+    }
+    .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(if editing { "private, no-store" } else { "no-cache" }));
-    h.insert(header::VARY, HeaderValue::from_static("cookie"));
+    if editing {
+        private(h);
+        h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    } else {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     if let Some(csp) = &g.app_csp {
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(csp)?);
     }
     Ok(res)
 }
 
-pub async fn file(root: &Path, url: &str) -> Option<Response> {
+/// The editor build's pages have a name no web server would serve as a page by mistake.
+pub const PAGE: &str = ".editor";
+
+async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
     let mut full = root.to_path_buf();
     let rel = url.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -390,7 +442,8 @@ pub async fn file(root: &Path, url: &str) -> Option<Response> {
             _ => return None,
         }
     }
-    let bytes = tokio::fs::read(&full).await.ok()?;
+    let on_disk = if editor && rel.ends_with(".html") { root.join(format!("{rel}{PAGE}")) } else { full.clone() };
+    let bytes = tokio::fs::read(on_disk).await.ok()?;
     let kind = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
@@ -442,7 +495,7 @@ fn without_ours(cookies: &str) -> String {
     cookies
         .split(';')
         .map(str::trim)
-        .filter(|c| !["live=", "live-gate=", "__Host-live=", "__Host-live-gate="].iter().any(|n| c.starts_with(n)))
+        .filter(|c| !["live=", "live-gate=", "__Host-Http-live=", "__Host-Http-live-gate="].iter().any(|n| c.starts_with(n)))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -463,26 +516,44 @@ struct Token {
     token: String,
 }
 /// Opening the link doesn't use it up, because mail scanners open links too. Pressing the button does.
-async fn signin(Query(q): Query<Token>) -> Response {
-    view::page("Sign in", view::signin(&q.token)).into_response()
+async fn signin(State(g): State<G>, Query(q): Query<Token>) -> Response {
+    match g.auth.peek(&q.token) {
+        Some(who) => view::page("Sign in", view::signin(&who, &q.token)).into_response(),
+        None => (StatusCode::GONE, view::page("Link expired", view::expired())).into_response(),
+    }
 }
-async fn signin_post(State(g): State<G>, headers: HeaderMap, Form(q): Form<Token>) -> Response {
+async fn signin_post(State(g): State<G>, headers: HeaderMap, Form(q): Form<Token>) -> Reply {
+    if !own_form(&g, &headers) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let Some(who) = g.auth.accept(&q.token) else { return Ok((StatusCode::GONE, view::page("Link expired", view::expired())).into_response()) };
+    let (value, life) = g.auth.session(&who, Door::Gate)?;
+    let mut res = to_app(&g, &who);
+    res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life))?);
+    Ok(res)
+}
+
+/// Sends the form that was just pressed on to the app's address, as a form.
+fn to_app(g: &Gate, who: &Person) -> Response {
+    Redirect::temporary(&format!("{}/__live/enter?pass={}", g.app_origin, g.auth.pass(&who.email))).into_response()
+}
+
+async fn open(State(g): State<G>, headers: HeaderMap) -> Response {
     if !own_form(&g, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(who) = g.auth.accept(&q.token) else { return (StatusCode::GONE, view::page("Link expired", view::expired())).into_response() };
-    let (value, life) = g.auth.session(&who.email, Door::Gate);
-    let mut res = Redirect::to("/open").into_response();
-    res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life)).expect("plain text"));
-    res
+    g.who(&headers, Door::Gate).map_or_else(|| Redirect::to("/").into_response(), |who| to_app(&g, &who))
 }
 
-async fn open(State(g): State<G>, Query(q): Query<To>, headers: HeaderMap) -> Response {
-    let Some(who) = g.who(&headers, Door::Gate) else { return Redirect::to("/").into_response() };
-    if g.local.is_some() {
-        return Redirect::to(&format!("{}{}", g.app_origin, safe_path(&q.to))).into_response();
+/// Signs out everywhere: this device, any other, and any copy of a cookie.
+async fn signout(State(g): State<G>, headers: HeaderMap) -> Reply {
+    if !own_form(&g, &headers) {
+        return Ok(StatusCode::FORBIDDEN.into_response());
     }
-    Redirect::to(&format!("{}/__live/enter?pass={}&to={}", g.app_origin, g.auth.pass(&who.email), query(safe_path(&q.to)))).into_response()
+    if let Some(who) = g.who(&headers, Door::Gate) {
+        g.auth.sign_out(&who.email)?;
+    }
+    Ok(Redirect::to("/").into_response())
 }
 
 fn own_form(g: &Gate, headers: &HeaderMap) -> bool {

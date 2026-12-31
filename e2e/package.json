@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "playwright test",
+    "rules": "node --test 'rules/*.test.ts'",
     "check": "tsc -p ."
   },
   "devDependencies": {

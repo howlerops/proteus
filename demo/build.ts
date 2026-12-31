@@ -19,6 +19,7 @@ const inMemory: Plugin = {
     return code.replace('createRouter, ', 'createMemoryHistory, createRouter, ').replace('createRouter({ ', 'createRouter({ history: createMemoryHistory(), ')
   },
 }
+process.env.PROTEUS_EDITOR_BUILD = 'yes'
 await build({ root: web, mode: 'live-edit', base: './', logLevel: 'warn', plugins: [inMemory], build: { outDir: join(web, 'dist-demo'), emptyOutDir: true, modulePreload: false, chunkSizeWarningLimit: 2000 } })
 const built = join(web, 'dist-demo-live-edit')
 const { commit: _, dirty: __, version: ___, ...manifest } = JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')) as { commit: string; dirty: boolean; version: number; app: string; files: string[]; near: number[][] }
@@ -34,7 +35,7 @@ await build({
   logLevel: 'warn',
   build: { outDir: out, emptyOutDir: false, target: ['chrome120', 'safari17', 'firefox121'], lib: { entry: join(import.meta.dirname, 'page.ts'), formats: ['es'], fileName: () => 'demo.js' } },
 })
-const html = readFileSync(join(built, 'index.html'), 'utf8')
+const html = readFileSync(join(built, 'index.html.editor'), 'utf8')
 const entry = html.match(/assets\/index-[^"]+\.js/)![0]
 const style = html.match(/assets\/index-[^"]+\.css/)![0]
 writeFileSync(join(out, 'index.html'), readFileSync(join(import.meta.dirname, 'index.html'), 'utf8').replace('%STYLE%', style).replace('%ENTRY%', entry))
