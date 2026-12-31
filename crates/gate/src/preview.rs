@@ -81,7 +81,8 @@ pub async fn frame(State(g): State<G>, Path(id): Path<String>, headers: HeaderMa
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Preview</title><link rel=\"icon\" href=\"data:,\"><link rel=\"stylesheet\" href=\"/__live/frame.css\"><p>Locked preview. Nothing saves here.</p><iframe title=\"Preview\" sandbox=\"allow-scripts allow-same-origin allow-forms\" allow=\"\" referrerpolicy=\"no-referrer\" src=\"{}/__enter?pass={pass}\"></iframe></html>",
         p.origin
     );
-    let csp = format!("default-src 'none'; style-src 'self'; img-src data:; frame-src {}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", p.origin);
+    let csp =
+        format!("default-src 'none'; style-src 'self'; img-src data:; frame-src {}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", p.origin);
     script_free(html, &csp)
 }
 

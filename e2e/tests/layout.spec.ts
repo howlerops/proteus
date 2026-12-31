@@ -95,6 +95,7 @@ async function look(e: Editor, name: string, thumb: boolean, page = e.page, insi
 }
 
 test('every part of the editor fits and reads well', async ({ editor: e, page, isMobile: thumb }) => {
+  test.setTimeout(60_000)
   await look(e, 'closed', thumb)
   await e.on()
   await look(e, 'on', thumb)
@@ -110,6 +111,12 @@ test('every part of the editor fits and reads well', async ({ editor: e, page, i
   await look(e, 'just changed', thumb)
   await e.shot('changed')
   // On a phone it would widen the app's own page, and the browser would zoom out.
+  await e.ui.getByRole('button', { name: 'Ask', exact: true }).click()
+  await look(e, 'asking', thumb)
+  await e.pop.getByLabel('What would you like?').fill('show how late')
+  await e.pop.getByRole('button', { name: 'Ask', exact: true }).click()
+  await expect(e.toast).toContainText('Ready to look at', { timeout: 30_000 })
+  await look(e, 'ready', thumb)
   await e.change(page.getByRole('heading', { level: 1 }), thumb ? 'Averyverylongword' : 'Averyveryverylongwordthatnobodywouldeverputinaheadingbutsomebodywill')
   await e.open()
   await look(e, 'list', thumb)

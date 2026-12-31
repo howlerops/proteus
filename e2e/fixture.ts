@@ -1,5 +1,5 @@
 // A whole setup on one machine: the sample app's API, a Git remote, and a gate in front of both builds.
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
@@ -24,6 +24,8 @@ export interface World {
   api: Awaited<ReturnType<typeof serve>>
   /** What was asked of the stand-in for GitHub. */
   pulls: { title: string; body: string; head: string; base: string }[]
+  /** Everything that got out from an agent, its build or its code. */
+  outside: string[]
   /** Makes a build openable in the locked preview, and gives its address on the app. */
   preview(owner: string, dir: string): string
   /** The preview's own address. */
@@ -39,6 +41,9 @@ export interface World {
   release(commit: string): Promise<void>
   close(): void
 }
+
+/** Whether this kernel can hold a program to its folders and ports. Every machine that runs these for real can. */
+export const confines = spawnSync(gateBinary, ['confined', '--', 'true']).status === 0
 
 export async function world(options: { port: number }): Promise<World> {
   for (const need of [gateBinary, join(root, web, 'dist-live-edit'), join(root, web, 'dist'), join(root, 'packages/overlay/dist/overlay.js')]) {
@@ -83,6 +88,23 @@ self.addEventListener('fetch', (e) => {
   writeFileSync(join(dir, 'token'), 'sample-github-token\n')
   writeFileSync(join(dir, 'preview-token'), 'sample-token\n')
 
+  // Hears anything the agent, its build or its code manages to send out.
+  const outside: string[] = []
+  const listener = http.createServer((req, res) => (outside.push(req.url!), res.end()))
+  listener.on('connection', () => outside.push('connection'))
+  await new Promise<void>((ok) => listener.listen(0, '127.0.0.1', ok))
+  writeFileSync(join(dir, 'ask.json'), JSON.stringify({
+    agent: [process.execPath, join(root, 'e2e/agent/agent.ts')],
+    setup: [process.execPath, join(root, 'e2e/agent/setup.ts')],
+    build: [process.execPath, join(root, web, 'node_modules/vite/bin/vite.js'), 'build', web, '--logLevel', 'error'],
+    out: `${web}/dist`,
+    read: [root, join(process.execPath, '../..')],
+    env: { TARGETS: JSON.stringify({ data: join(dir, 'data'), port: (listener.address() as { port: number }).port, repo: remote }) },
+    ports: [],
+    confine: confines,
+    minutes: 2,
+  }))
+
   const app = `http://app.localhost:${options.port}`
   const gate = `http://gate.localhost:${options.port}`
   const locked = `http://preview.localhost:${options.port}`
@@ -100,7 +122,7 @@ self.addEventListener('fetch', (e) => {
       'serve', '--repo', join(dir, 'clone'), '--editor', editor, '--site', site, '--overlay', join(root, 'packages/overlay/dist/overlay.js'),
       '--data', data, '--listen', `127.0.0.1:${options.port}`, '--app-origin', app, '--gate-origin', gate, '--proxy', `/graphql=http://127.0.0.1:${api.port}`,
       '--app-csp', CSP, '--github', 'workshop/app', '--github-token-file', join(dir, 'token'), '--github-api', `http://127.0.0.1:${githubPort}`,
-      '--preview-origin', locked, '--preview-api', `http://127.0.0.1:${api.port}/graphql`, '--preview-token-file', join(dir, 'preview-token'),
+      '--preview-origin', locked, '--preview-api', `http://127.0.0.1:${api.port}/graphql`, '--preview-token-file', join(dir, 'preview-token'), '--ask', join(dir, 'ask.json'),
     ], { stdio: ['ignore', 'ignore', 'pipe'] })
     await new Promise<void>((ok, fail) => {
       child!.stderr!.on('data', (d: Buffer) => {
@@ -126,7 +148,7 @@ self.addEventListener('fetch', (e) => {
     get editor() {
       return serving
     },
-    api, pulls, cli,
+    api, pulls, outside, cli,
     preview: (owner, from) => `${app}/__live/preview/${cli('preview', '--data', data, '--owner', owner, from).out.trim()}`,
     invite: (email, name) => cli('invite', '--data', data, '--gate-origin', gate, '--name', name, email).out.trim(),
     git: (...args) => run(remote, ...args),
@@ -154,6 +176,8 @@ self.addEventListener('fetch', (e) => {
       child?.kill()
       api.close()
       github.close()
+      listener.closeAllConnections()
+      listener.close()
       rmSync(dir, { recursive: true, force: true })
     },
   }

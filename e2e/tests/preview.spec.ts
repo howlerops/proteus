@@ -9,7 +9,10 @@ import { expect, test } from '../helpers.ts'
 
 const dir = join(import.meta.dirname, '../attack')
 type Attacks = { attacks: Record<string, (to: string) => unknown>; readParent(): Record<string, string>; ask(path: string, body: unknown, type?: string): Promise<{ status: number; body: string; headers: string[] }>; worker(app: string): Promise<string[]> }
-const win = () => window as unknown as Attacks
+declare const attacks: Attacks['attacks']
+declare const readParent: Attacks['readParent']
+declare const ask: Attacks['ask']
+declare const worker: Attacks['worker']
 
 /** Hears anything at all sent its way: connections with no request, requests, sockets and packets. */
 async function catcher() {
@@ -54,14 +57,14 @@ test.describe('locked preview', () => {
     const [c, open] = [await catcher(), await unlocked()]
     const locked = w.preview(person, dir)
     await page.goto(open.at)
-    const names = await (await inner(page)).evaluate(() => Object.keys(win().attacks))
+    const names = await (await inner(page)).evaluate(() => Object.keys(attacks))
     const report: Record<string, { open: string[]; locked: string[]; result: string }> = {}
     const run = async (at: string, name: string) => {
       const tab = await page.context().newPage()
       await tab.goto(at)
       const f = await inner(tab)
       c.heard.length = 0
-      await f.evaluate(([n, to]) => void win().attacks[n!]!(to!), [name, c.at]).catch(() => {})
+      await f.evaluate(([n, to]) => void attacks[n!]!(to!), [name, c.at]).catch(() => {})
       if (name.startsWith('5')) await f.locator('#go').click()
       await tab.waitForTimeout(2500)
       const heard = [...new Set(c.heard)]
@@ -92,7 +95,7 @@ test.describe('locked preview', () => {
     // The live page can read its own planted values, so a miss below means something.
     expect(await page.evaluate(() => [localStorage.getItem('planted'), document.cookie.includes('CANARY')])).toEqual(['CANARY', true])
     const f = await inner(page)
-    const got = await f.evaluate(() => win().readParent())
+    const got = await f.evaluate(() => readParent())
     expect(JSON.stringify(got)).not.toContain('CANARY')
     expect(got.document).toContain('blocked')
     // Its own cookie is out of reach of scripts too.
@@ -103,7 +106,7 @@ test.describe('locked preview', () => {
     await page.waitForTimeout(300)
     expect(await page.content()).toBe(before)
     const seen = w.api.seen.length
-    const [sw, read] = await f.evaluate((app) => win().worker(app), w.app)
+    const [sw, read] = await f.evaluate((app) => worker(app), w.app)
     expect(sw).toContain('error')
     expect(read).toContain('error')
     expect(w.api.seen.length).toBe(seen)
@@ -113,9 +116,9 @@ test.describe('locked preview', () => {
   test('it can read through the gate, and cannot write', async ({ editor: e, page, w, person }) => {
     await page.goto(w.preview(person, dir))
     const f = await inner(page)
-    const ask = (body: unknown, type?: string) => f.evaluate(([b, t]) => win().ask('/graphql', b, t as string | undefined), [body, type] as const)
+    const tell = (body: unknown, type?: string) => f.evaluate(([b, t]) => ask('/graphql', b, t as string | undefined), [body, type] as const)
     const from = w.api.seen.length
-    const ok = await ask({ query: '{ jobs { bike } }' })
+    const ok = await tell({ query: '{ jobs { bike } }' })
     expect(ok.status).toBe(200)
     expect(ok.body).toContain('Touring bike')
     // The gate used its own token, not the page's, and didn't show it.
@@ -127,8 +130,8 @@ test.describe('locked preview', () => {
       [{ query: '{ jobs { id } }' }, { query: 'mutation CANARY { deleteCustomer(id: "c1") }' }],
       { query: 'query A { jobs { id } } mutation B { deleteCustomer(id: "c1") }', operationName: 'B' },
       { query: '{ __schema { types { name } } }' },
-    ]) expect((await ask(body)).status, JSON.stringify(body)).toBe(403)
-    expect((await ask({ query: '{ jobs { id } }' }, 'text/plain')).status).toBe(405)
+    ]) expect((await tell(body)).status, JSON.stringify(body)).toBe(403)
+    expect((await tell({ query: '{ jobs { id } }' }, 'text/plain')).status).toBe(405)
     expect(w.api.seen.length).toBe(reached)
     expect(reached).toBe(from + 1)
     expect(w.api.deleted).toEqual([])

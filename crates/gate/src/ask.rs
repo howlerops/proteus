@@ -381,6 +381,14 @@ fn brief(r: &Request, marks: &[Spot], seen: &[Spot], roots: &BTreeSet<String>) -
     t
 }
 
+struct End<'a>(&'a AtomicBool, &'a std::thread::Thread);
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        self.1.unpark();
+    }
+}
+
 struct Slot<'a>(&'a Asks);
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
@@ -421,7 +429,20 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
         let asks = g.asks.as_ref().expect("checked above");
         let key = (who.email.clone(), id);
         let stop = asks.running.lock().expect("no panics while held")[&key].clone();
-        let done = work(&g, asks, &who, id, &start, &r, &stop);
+        let over = AtomicBool::new(false);
+        let done = std::thread::scope(|s| {
+            // Nothing keeps working for someone who was taken off the list.
+            let watch = s.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    if g.auth.person(&who.email).is_none_or(|p| p.since != who.since) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::park_timeout(Duration::from_secs(1));
+                }
+            });
+            let _end = End(&over, watch.thread());
+            work(&g, asks, &who, id, &start, &r, &stop)
+        });
         let saved = g.with_list(&who, |l| {
             if let Some(a) = l.asks.iter_mut().find(|a| a.id == id) {
                 match done {
