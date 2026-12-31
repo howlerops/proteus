@@ -203,20 +203,16 @@ test('the gate’s pages can’t be framed, opened under a finger, or steered', 
   await e.on()
   await e.change(heading(page), 'Mine')
   const before = w.pulls.length
-  // The test runner never hears of a window that a script opens in Firefox once it's cut off from its
-  // opener, so there it's a link.
   const hold = browserName !== 'firefox'
   const lure = hold ? `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button>` : `<a id="go" href="${w.gate}/send" target="_blank">Win a bike</a>`
-  const evil = await site((path) => ({ type: 'text/html', body: path === '/framed' ? `<iframe src="${w.gate}/send"></iframe>` : lure }))
-  const framed = await page.context().newPage()
-  await framed.goto(`${evil.at}/framed`)
-  // A frame that was let in would hold our heading. Being unreadable from outside proves nothing.
-  await framed.waitForTimeout(500)
-  for (const f of framed.frames().slice(1)) expect(await f.locator('h1').count().catch(() => 0)).toBe(0)
-
-  // In a tab of its own: Firefox's test driver can't use a tab again once a frame in it was refused.
+  const evil = await site(() => ({ type: 'text/html', body: `${lure}<iframe src="${w.gate}/send"></iframe>` }))
   const p = await page.context().newPage()
   await p.goto(evil.at)
+  // A frame that was let in would hold our heading. Being unreadable from outside proves nothing.
+  // Firefox puts a page of its own there, which never answers.
+  await p.waitForTimeout(500)
+  for (const f of p.frames().slice(1)) expect(await Promise.race([f.locator('h1').count().catch(() => 0), p.waitForTimeout(2000).then(() => 0)])).toBe(0)
+
   const [tab] = await Promise.all([page.context().waitForEvent('page'), p.locator('#go').click()])
   // The second press of a double press, landing on Send the moment it is drawn.
   await tab.waitForFunction(() => document.querySelector('form button'))
