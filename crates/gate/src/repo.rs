@@ -1,9 +1,9 @@
-//! The gate's own copy of the repo. It never checks files out and never runs anything in it.
+//! The gate's own copy of the repo. Nothing in it is ever run from here.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, RwLock,
@@ -75,8 +75,36 @@ impl Repo {
         Ok(out)
     }
 
-    /// A commit on top of `parent` that replaces the content of existing files and nothing else.
-    pub fn commit(&self, parent: &str, files: &BTreeMap<String, String>, message: &str, who: (&str, &str)) -> Result<String> {
+    /// Writes every file of a commit into an empty folder.
+    pub fn write_out(&self, commit: &str, to: &Path) -> Result<()> {
+        let tmp = tempdir()?;
+        let (index, to) = (tmp.0.join("index"), to.to_string_lossy());
+        let index = index.to_string_lossy();
+        self.run(&["read-tree", commit], None, &[("GIT_INDEX_FILE", index.as_ref())])?;
+        self.run(
+            &["checkout-index", "--all", "--force", &format!("--prefix={to}/")],
+            None,
+            &[("GIT_INDEX_FILE", index.as_ref()), ("GIT_WORK_TREE", to.as_ref())],
+        )?;
+        Ok(())
+    }
+
+    /// Combines two versions of a text that both started from `base`. Nothing if they touch the same lines.
+    pub fn merge(a: &str, base: &str, b: &str) -> Result<Option<String>> {
+        let tmp = tempdir()?;
+        for (name, text) in [("a", a), ("base", base), ("b", b)] {
+            std::fs::write(tmp.0.join(name), text)?;
+        }
+        let out = Command::new("git").args(["merge-file", "-p", "a", "base", "b"]).current_dir(&tmp.0).output()?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8(out.stdout)?)),
+            Some(n) if n < 128 => Ok(None),
+            _ => bail!("git merge-file: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        }
+    }
+
+    /// A commit on top of `parent`. Files with no text are removed. Only plain files can be touched.
+    pub fn commit(&self, parent: &str, files: &BTreeMap<String, Option<String>>, message: &str, who: (&str, &str)) -> Result<String> {
         let tmp = tempdir()?;
         let index = tmp.0.join("index");
         let index = index.to_string_lossy();
@@ -84,10 +112,14 @@ impl Repo {
         self.run(&["read-tree", parent], None, &env)?;
         for (path, text) in files {
             let entry = self.text(&["ls-tree", parent, "--", path])?;
-            let mode = entry.split(' ').next().unwrap_or("");
+            let mode = entry.split(' ').next().filter(|m| !m.is_empty()).unwrap_or("100644");
             ensure!(mode == "100644" || mode == "100755", "{path} isn't a plain file");
+            let Some(text) = text else {
+                self.run(&["update-index", "--force-remove", "--", path], None, &env)?;
+                continue;
+            };
             let blob = String::from_utf8(self.run(&["hash-object", "-w", "--stdin"], Some(text.as_bytes()), &[])?)?;
-            self.run(&["update-index", "--cacheinfo", &format!("{mode},{},{path}", blob.trim())], None, &env)?;
+            self.run(&["update-index", "--add", "--cacheinfo", &format!("{mode},{},{path}", blob.trim())], None, &env)?;
         }
         let tree = String::from_utf8(self.run(&["write-tree"], None, &env)?)?;
         let id = [("GIT_AUTHOR_NAME", who.0), ("GIT_AUTHOR_EMAIL", who.1), ("GIT_COMMITTER_NAME", "Proteus"), ("GIT_COMMITTER_EMAIL", "proteus@localhost")];
@@ -137,7 +169,7 @@ fn tempdir() -> Result<Temp> {
 
 /// The files of one commit, limited to those the editor build was made from.
 pub struct Snapshot {
-    repo: Repo,
+    pub repo: Repo,
     /// Empty when reading the working folder, which only local mode does.
     pub commit: String,
     allowed: Arc<HashSet<String>>,

@@ -71,10 +71,12 @@ const PASS_MINUTES: u64 = 10;
 
 pub struct Auth {
     key: [u8; 32],
-    dir: PathBuf,
+    pub dir: PathBuf,
     app: String,
     /// One-time passes from the gate's address to the app's.
     passes: Mutex<HashMap<String, Pass>>,
+    /// The same for a preview's address, by preview.
+    tickets: Mutex<HashMap<String, (String, u64)>>,
 }
 
 struct Pass {
@@ -124,7 +126,7 @@ impl Auth {
             write_private(&file, &b)?;
         }
         let key = fs::read(&file)?.try_into().ok().context("the key file is damaged")?;
-        Ok(Self { key, dir: dir.into(), app: app.into(), passes: Mutex::default() })
+        Ok(Self { key, dir: dir.into(), app: app.into(), passes: Mutex::default(), tickets: Mutex::default() })
     }
     /// The same, for a folder a gate has already used. A mistyped folder must not look like an empty list.
     pub fn existing(dir: &Path, app: &str) -> Result<Self> {
@@ -136,6 +138,17 @@ impl Auth {
         let mut m = Hmac::<Sha256>::new_from_slice(&self.key).expect("any length works");
         m.update(text.as_bytes());
         m
+    }
+
+    pub fn sign(&self, text: &str) -> String {
+        format!("{}.{}", B64.encode(text), B64.encode(self.mac(text).finalize().into_bytes()))
+    }
+
+    pub fn unsign(&self, token: &str) -> Option<String> {
+        let (text, mac) = token.split_once('.')?;
+        let text = String::from_utf8(B64.decode(text).ok()?).ok()?;
+        self.mac(&text).verify_slice(&B64.decode(mac).ok()?).ok()?;
+        Some(text)
     }
 
     pub fn people(&self) -> Vec<Person> {
@@ -216,7 +229,7 @@ impl Auth {
         Some(who)
     }
 
-    fn epoch(&self, email: &str) -> String {
+    pub fn epoch(&self, email: &str) -> String {
         fs::read_to_string(self.dir.join("epochs").join(digest(email))).unwrap_or_default()
     }
 
@@ -284,6 +297,19 @@ impl Auth {
         all.retain(|_, p| p.ends > now());
         all.insert(digest(&token), Pass { who: who.clone(), epoch: self.epoch(&who.email), ends: now() + PASS_MINUTES * 60 });
         token
+    }
+
+    /// Opens one preview, once, on its own address.
+    pub fn ticket(&self, preview: &str) -> String {
+        let token = random();
+        let mut all = self.tickets.lock().expect("no panics while held");
+        all.retain(|_, (_, ends)| *ends > now());
+        all.insert(digest(&token), (preview.into(), now() + 30));
+        token
+    }
+    pub fn use_ticket(&self, token: &str) -> Option<String> {
+        let (preview, ends) = self.tickets.lock().expect("no panics while held").remove(&digest(token))?;
+        (ends > now()).then_some(preview)
     }
 
     pub fn use_pass(&self, token: &str) -> Option<Person> {

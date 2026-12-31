@@ -9,6 +9,7 @@
     "check": "tsc -p ."
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "^2.16.1",
     "@playwright/test": "^1.66.1",
     "@workshop/server": "workspace:*"
   }

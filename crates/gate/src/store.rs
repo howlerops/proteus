@@ -6,13 +6,17 @@ use anyhow::{Context, Result};
 use proteus_core::{ChangeSet, View};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{digest, write_private};
+use crate::{
+    ask::Ask,
+    auth::{digest, write_private},
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct List {
     pub set: ChangeSet,
     pub sends: Vec<Sent>,
+    pub asks: Vec<Ask>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +27,9 @@ pub struct Sent {
     /// The pull request, when a host opened one.
     pub url: Option<String>,
     pub changes: Vec<View>,
+    /// Requests that went along, in the person's words.
+    #[serde(default)]
+    pub asks: Vec<String>,
 }
 
 pub struct Store(pub PathBuf);

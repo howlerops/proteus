@@ -27,7 +27,7 @@ pub use mark::mark;
 pub use patch::{Patch, patch};
 pub use policy::{Look, LookOption, Policy};
 pub use scan::{Element, Loc, Place, Scan, Site, scan};
-pub use trace::{Inspect, LookState, MarkId, Tapped, TextState, inspect};
+pub use trace::{Inspect, LookState, MarkId, Spot, Tapped, TextState, describe, inspect};
 
 /// The source did not parse. Holds the first parser message.
 #[derive(Debug, Clone, PartialEq, Eq)]

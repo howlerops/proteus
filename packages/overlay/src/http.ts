@@ -32,6 +32,10 @@ export function http(runtime: Runtime): Transport {
     change: (edit: Edit, route, version) => ask('change', { edit, route, version }),
     undo: async (id) => (await ask<{ state: State }>('undo', { id })).state,
     keep: async (id) => (await ask<{ state: State }>('keep', { id })).state,
+    ask: async (text, route, marks, seen) => (await ask<{ state: State }>('ask', { text, route, marks, seen })).state,
+    accept: async (id) => (await ask<{ state: State }>('accept', { id })).state,
+    drop: async (id) => (await ask<{ state: State }>('drop', { id })).state,
+    look: (id) => `${base}look/${id}`,
     patch: (without) =>
       // A script from our own address works under a strict content policy, where evaluating text would not.
       new Promise((ok, fail) => {

@@ -26,7 +26,7 @@ button:hover{background:var(--muted)}button:disabled,.button[aria-disabled=true]
 label{display:block}label>.hint{display:block;margin-bottom:4px}label+label,label+.data,.data+label{margin-top:10px}
 textarea{font:16px/1.5 Geist,Inter,system-ui,sans-serif;color:inherit;background:var(--bg);border:1px solid var(--input);border-radius:8px;width:100%;padding:7px 11px;display:block;resize:none;overflow:hidden}
 .data{border:1px dashed var(--input);border-radius:8px;padding:7px 11px;color:var(--dim);overflow-wrap:anywhere}
-.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}.end{justify-content:flex-end}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}.end{justify-content:flex-end}.more{border-top-width:1px;padding-top:12px}.more button{width:100%}
 details{margin-top:12px;border-top-width:1px;padding-top:4px}summary{cursor:pointer;font-size:13px;color:var(--dim);min-height:32px;padding-top:7px}
 fieldset{margin:0 0 12px;padding:0}legend{padding:0;font-size:12px;color:var(--dim);margin-bottom:4px}
 .opts{display:flex;flex-wrap:wrap;gap:6px}.opts button{height:32px;padding:0 10px;font-size:13px;font-weight:400;border-width:1px}.opts [aria-pressed=true]{background:var(--primary);color:var(--on-primary)}

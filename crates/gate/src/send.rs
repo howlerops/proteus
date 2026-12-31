@@ -1,12 +1,19 @@
 //! Turns chosen changes into one branch and one pull request.
 
-use std::{collections::HashSet, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use proteus_core::{Change, Edit, Files, Level, Policy, Status, View, classify};
 use serde_json::{Value, json};
 
 use crate::{
+    ask::{Ask, Step, apply},
     auth::{Person, random},
     repo::{Repo, Snapshot},
     store::List,
@@ -60,13 +67,14 @@ impl Target {
     pub fn send(&self, live: &Deployed, list: &List, pick: &[u32], views: &[View], who: &Person, still: &dyn Fn() -> bool) -> Result<Done> {
         let mut set = list.set.clone();
         set.changes.retain(|c| pick.contains(&c.id) && c.sent.is_none());
-        ensure!(!set.changes.is_empty(), Stop("Pick at least one change to send.".into()));
+        let asks: Vec<&Ask> = list.asks.iter().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()).collect();
+        ensure!(!set.changes.is_empty() || !asks.is_empty(), Stop("Pick at least one change to send.".into()));
         ensure!(set.changes.iter().all(|c| c.status == Status::Ready), Stop("Settle the flagged change first.".into()));
 
         let tip = self.repo.fetch(&self.remote, &self.branch).context("the newest code couldn't be fetched")?;
         let newest = Snapshot::new(self.repo.clone(), tip.clone(), live.allowed.clone());
         set.rebase(&tip, live.base, &newest, live.policy);
-        ensure!(!set.changes.is_empty(), Stop("Someone has already made these changes. They'll show with the next release.".into()));
+        ensure!(!set.changes.is_empty() || !asks.is_empty(), Stop("Someone has already made these changes. They'll show with the next release.".into()));
         if let Some(c) = set.changes.iter().find(|c| c.status != Status::Ready) {
             bail!(Stop(format!(
                 "A developer has changed the same part since this version went live, so {} can't be sent yet. It will be flagged for you when the next version is out.",
@@ -81,13 +89,35 @@ impl Target {
             done.push(c.id);
             let after = set.render(&newest, live.policy, Some(&done));
             ensure!(after.skipped.is_empty(), Stop(format!("{} doesn't fit the newest code.", title(c))));
-            let files = after.files.into_iter().filter(|(p, t)| before.files.get(p).cloned().or_else(|| newest.read(p)).as_ref() != Some(t)).collect();
+            let files = after
+                .files
+                .into_iter()
+                .filter(|(p, t)| before.files.get(p).cloned().or_else(|| newest.read(p)).as_ref() != Some(t))
+                .map(|(p, t)| (p, Some(t)))
+                .collect();
             let message = format!("{}\n\nMade on {} with Proteus.\n", title(c), line(&c.route));
             parent = self.repo.commit(&parent, &files, &message, (&who.name, &who.email))?;
         }
         // Check the finished branch from Git itself, not from what we meant to write.
         let level = check(&self.repo, &tip, &parent, live.policy)?;
         ensure!(level.level <= Level::Looks, "the branch holds more than words and styles: {}", level.why.unwrap_or_default());
+
+        // Requests go on last, one commit each, so a reviewer can tell an AI's work from the rest.
+        for a in &asks {
+            let words = parent.clone();
+            let read = |p: &str| self.repo.read(&words, p);
+            let mut files = BTreeMap::new();
+            apply(&a.pieces, &mut files, &read)?;
+            files.retain(|p, t| read(p) != *t);
+            if files.is_empty() {
+                continue;
+            }
+            let message = format!("{}\n\nAsked for on {} with Proteus. An AI agent wrote this change.\n", short(&a.text), line(&a.route));
+            parent = self.repo.commit(&words, &files, &message, (&who.name, &who.email))?;
+            let made: BTreeSet<String> = self.repo.changed(&words, &parent)?.into_iter().map(|x| x.0).collect();
+            ensure!(made.iter().eq(files.keys()), "the branch holds more than the request changed");
+        }
+        ensure!(parent != tip, Stop("Someone has already made these changes. They'll show with the next release.".into()));
 
         let id = random().chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>().to_lowercase();
         let branch = format!("proteus/{id}");
@@ -102,8 +132,13 @@ impl Target {
         let url = match &self.host {
             Host::None => None,
             Host::Github { api, repo, token } => {
-                let title = if picked.len() == 1 { title(&set.changes[0]) } else { format!("{} changes to words and looks", picked.len()) };
-                Some(open_pull_request(api, repo, token, &title, &branch, &self.branch, &body(&picked, who))?)
+                let title = match (&picked[..], &asks[..]) {
+                    ([_], []) => title(&set.changes[0]),
+                    ([], [a]) => short(&a.text),
+                    (_, []) => format!("{} changes to words and looks", picked.len()),
+                    _ => format!("{} changes, some written by an AI", picked.len() + asks.len()),
+                };
+                Some(open_pull_request(api, repo, token, &title, &branch, &self.branch, &body(&picked, &asks, who))?)
             }
         };
         Ok(Done { id, branch, url })
@@ -163,17 +198,36 @@ fn code_span(s: &str) -> String {
     format!("{fence}{pad}{s}{pad}{fence}")
 }
 
-fn body(views: &[&View], who: &Person) -> String {
-    let mut out = format!(
-        "{} made these on the live page. They change words and approved styles only, checked by comparing the code before and after.\n\n| Page | Before | After |\n| --- | --- | --- |\n",
-        code_span(&who.name)
-    );
-    for v in views {
-        let look = v.look.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
-        let shared = if v.shared { " (shared with other apps)" } else { "" };
-        out.push_str(&format!("| {} | {look}{} | {look}{}{shared} |\n", code_span(&v.route), code_span(&v.from), code_span(&v.to)));
+fn body(views: &[&View], asks: &[&Ask], who: &Person) -> String {
+    let who = code_span(&who.name);
+    let mut out = String::new();
+    if !asks.is_empty() {
+        out.push_str(&format!("{who} asked for this on the live page, and **an AI agent wrote the code**. They looked at the result in a locked preview, but nobody has read the code yet.\n\n"));
+        for a in asks {
+            out.push_str(&format!("- On {}: {}\n", code_span(&a.route), code_span(&a.text)));
+            for p in &a.pieces {
+                let what = match (&p.before, &p.after) {
+                    (None, _) => "New file",
+                    (_, None) => "Removes",
+                    _ => "Changes",
+                };
+                out.push_str(&format!("  - {what} {}\n", code_span(&p.path)));
+            }
+        }
+        out.push('\n');
     }
-    out.push_str("\nOne commit for each change. Sent with Proteus.\n");
+    if !views.is_empty() {
+        out.push_str(&format!(
+            "{who} made these on the live page. They change words and approved styles only, checked by comparing the code before and after.\n\n| Page | Before | After |\n| --- | --- | --- |\n"
+        ));
+        for v in views {
+            let look = v.look.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
+            let shared = if v.shared { " (shared with other apps)" } else { "" };
+            out.push_str(&format!("| {} | {look}{} | {look}{}{shared} |\n", code_span(&v.route), code_span(&v.from), code_span(&v.to)));
+        }
+        out.push('\n');
+    }
+    out.push_str("One commit for each change. Sent with Proteus.\n");
     out
 }
 
