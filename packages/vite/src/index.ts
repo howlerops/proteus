@@ -1,0 +1,173 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { Plugin, ResolvedConfig } from 'vite'
+import { loadCore } from './core.ts'
+
+export interface Options {
+  /** Vite mode that makes the editor build. Any other mode leaves the app untouched. */
+  mode?: string
+  /** Packages that ship built files, and the source to use for them in the editor build. Paths are from the repo root. */
+  sources?: Record<string, string>
+}
+
+/** The list of files behind an editor build. Written beside the build, never served. */
+export interface Manifest {
+  version: 1
+  commit: string
+  /** True when the working tree had changes, so the commit alone doesn't describe the build. */
+  dirty: boolean
+  app: string
+  files: string[]
+  near: number[][]
+}
+
+const RUNTIME = 'virtual:proteus/runtime'
+const REACT = /[\\/]node_modules[\\/](?:react|react-dom|scheduler|react-refresh)[\\/]/
+const slash = (p: string) => (sep === '/' ? p : p.split(sep).join('/'))
+
+/**
+ * Adds an editor build to a Vite and React app. Put it first in `plugins`.
+ *
+ * `vite build` is unchanged. `vite build --mode live-edit` makes a second build that only
+ * signed-in editors should be served.
+ */
+export function live(options: Options = {}): Plugin[] {
+  const mode = options.mode ?? 'live-edit'
+  const apply: Plugin['apply'] = (_, env) => env.command === 'build' && env.mode === mode
+  const files = new Map<string, number>()
+  let config: ResolvedConfig
+  let repo: string
+
+  /** The repo path of a source file we may edit, or nothing for dependencies and generated modules. */
+  const own = (id: string): string | undefined => {
+    const file = id.split('?', 1)[0]!
+    if (id.startsWith('\0') || !/\.[cm]?[jt]sx?$/.test(file) || /[\\/]node_modules[\\/]/.test(file)) return
+    const path = slash(relative(repo, file))
+    return path.startsWith('../') || /\.gen\.[jt]sx?$/.test(path) ? undefined : path
+  }
+  const number = (path: string) => {
+    let n = files.get(path)
+    if (n === undefined) files.set(path, (n = files.size))
+    return n
+  }
+
+  return [
+    {
+      name: 'proteus:mark',
+      enforce: 'pre',
+      apply,
+      config(user) {
+        const root = resolve(user.root ?? process.cwd())
+        repo = findRepo(root)
+        return {
+          build: { outDir: user.build?.outDir ? `${user.build.outDir}-${mode}` : `dist-${mode}`, sourcemap: false },
+          resolve: {
+            alias: Object.entries(options.sources ?? {}).map(([name, path]) => ({ find: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`), replacement: join(repo, path) })),
+          },
+        }
+      },
+      configResolved(resolved) {
+        config = resolved
+      },
+      resolveId: {
+        order: 'pre',
+        handler(id) {
+          if (id === RUNTIME) return fileURLToPath(new URL('../runtime.js', import.meta.url))
+        },
+      },
+      transform: {
+        order: 'pre',
+        handler(code, id) {
+          if (REACT.test(id)) return react(code, id)
+          if (/\.css$/.test(id.split('?', 1)[0]!)) return styles(code)
+          const path = own(id)
+          if (!path || !/\.[jt]sx$/.test(path) || !code.includes('<')) return
+          return { code: loadCore().mark(code, path, number(path)), map: null }
+        },
+      },
+      transformIndexHtml: {
+        order: 'pre',
+        // Before the app, so a person's changes are in place the first time each part draws.
+        handler: () => [
+          { tag: 'script', attrs: { src: `${config.base}__live/start.js` }, injectTo: 'head-prepend' },
+          { tag: 'script', attrs: { type: 'module', src: `${config.base}__live/overlay.js` }, injectTo: 'body' },
+        ],
+      },
+    },
+    {
+      name: 'proteus:open',
+      enforce: 'post',
+      apply,
+      transform: {
+        order: 'post',
+        handler(code, id) {
+          const path = own(id)
+          if (!path) return
+          number(path)
+          return { code: loadCore().instrument(code, path, RUNTIME), map: null }
+        },
+      },
+      generateBundle() {
+        const near: number[][] = [...files].map(() => [])
+        for (const id of this.getModuleIds()) {
+          const path = own(id)
+          const from = path === undefined ? undefined : files.get(path)
+          if (from === undefined) continue
+          const info = this.getModuleInfo(id)
+          for (const to of [...(info?.importedIds ?? []), ...(info?.dynamicallyImportedIds ?? [])]) {
+            const n = files.get(own(to) ?? '')
+            if (n !== undefined && n !== from && !near[from]!.includes(n)) near[from]!.push(n)
+          }
+        }
+        const git = (...args: string[]) => {
+          try {
+            return execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+          } catch {
+            return ''
+          }
+        }
+        const manifest: Manifest = {
+          version: 1,
+          commit: git('rev-parse', 'HEAD'),
+          dirty: git('status', '--porcelain', '--untracked-files=no') !== '',
+          app: slash(relative(repo, config.root)),
+          files: [...files.keys()],
+          near,
+        }
+        const out = resolve(config.root, config.build.outDir) + '.manifest.json'
+        mkdirSync(dirname(out), { recursive: true })
+        writeFileSync(out, JSON.stringify(manifest))
+      },
+    },
+  ]
+
+  /**
+   * Swapping parts in place needs React's development build. Only React's own files change:
+   * the app still sees a production build, and strict mode stays inert, as it is for customers.
+   */
+  function react(code: string, id: string) {
+    let out = code.replaceAll('process.env.NODE_ENV', '"development"')
+    if (/react\.development\.js$/.test(id)) out = out.replace(/exports\.StrictMode\s*=\s*REACT_STRICT_MODE_TYPE/, 'exports.StrictMode = REACT_FRAGMENT_TYPE')
+    if (out !== code) return { code: out, map: null }
+  }
+
+  /** Tailwind only makes styles it finds in use, so ask for the approved ones as well. */
+  function styles(code: string) {
+    if (!/@import\s+["']tailwindcss/.test(code)) return
+    const file = join(repo, 'proteus.json')
+    const policy = loadCore().policy(existsSync(file) ? readFileSync(file, 'utf8') : '{}')
+    const classes = policy.looks.flatMap((l) => l.options.map((o) => o.class))
+    return { code: `${code}\n@source inline(${JSON.stringify(classes.join(' '))});\n`, map: null }
+  }
+}
+
+function findRepo(from: string): string {
+  for (let dir = from; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir
+    if (dirname(dir) === dir) throw new Error(`proteus: ${from} is not inside a Git repository`)
+  }
+}
+
+export default live

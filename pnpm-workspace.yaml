@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+  - examples/workshop/apps/*
+  - examples/workshop/packages/*
+  - examples/workshop/api
+  - e2e
+onlyBuiltDependencies: []
