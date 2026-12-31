@@ -206,6 +206,23 @@ fn patches_only_what_changed() {
     assert_eq!(patch(JOBS, JOBS, "src/jobs.tsx", 0, &["Jobs".into()]).unwrap().names, ["Jobs"]);
 }
 
+/// React keeps a component's state only if its hooks have the same signature before and after.
+#[test]
+fn a_patch_keeps_the_signature_of_the_build() {
+    let src = "import { useState } from 'react'\nimport { useQuery } from 'q'\nconst useMine = () => useState(1)\nexport function A() {\n  const [open] = useState<boolean>(false)\n  const q = useQuery({ key: ['a'] })\n  useMine()\n  return <b title={String(open)}>Hi{q}</b>\n}\n";
+    // What the bundler hands to the plugin: the same module with types and JSX compiled away.
+    let js = "import { useState } from 'react'\nimport { useQuery } from 'q'\nimport { jsxs } from 'react/jsx-runtime'\nconst useMine = () => useState(1)\nexport function A() {\n  const [open] = useState(false)\n  const q = useQuery({ key: ['a'] })\n  useMine()\n  return jsxs('b', { title: String(open), children: ['Hi', q] })\n}\n";
+    let built = instrument(js, "a.tsx", 0, "rt").unwrap();
+    let patched = patch(src, &src.replace("Hi", "Hello"), "a.tsx", 0, &[]).unwrap().code;
+    let signature = |code: &str| {
+        let at = code.find("(A, \"").expect(code);
+        let end = at + code[at..].find("return [").unwrap();
+        code[at..end].split_whitespace().collect::<String>()
+    };
+    assert_eq!(signature(&built), signature(&patched), "{built}\n----\n{patched}");
+    assert!(patched.contains("return [S.useQuery, S.useMine]"), "{patched}");
+}
+
 #[test]
 fn says_when_a_new_build_is_needed() {
     let r = "import { createFileRoute } from '@tanstack/react-router'\nexport const Route = createFileRoute('/')({ component: () => <h1>Hi</h1> })\n";

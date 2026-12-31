@@ -59,11 +59,13 @@ export function start(runtime: Runtime, gate: Transport): void {
 
   // ---- taps on the page ----
 
-  /** The nearest thing at this spot that has a place in the source. */
+  /** The nearest thing at this spot with words or a place in the source. A library's own elements have no mark. */
   const target = (e: Event): HTMLElement | undefined => {
-    const el = e.composedPath()[0]
-    if (!(el instanceof Element) || host.contains(el) || el.getRootNode() === shadow) return
-    return el.closest<HTMLElement>('[data-le]') ?? undefined
+    const at = e.composedPath()[0]
+    if (!(at instanceof Element) || at.getRootNode() !== document) return
+    for (let el: Element | null = at; el && el !== document.body; el = el.parentElement) {
+      if (el instanceof HTMLElement && (el.dataset.le || words(el).length) && runtime.trace(el).length) return el
+    }
   }
   const mine = (e: Event) => e.composedPath().includes(host)
   const words = (el: HTMLElement): string[] => {

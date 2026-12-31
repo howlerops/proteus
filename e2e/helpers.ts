@@ -53,6 +53,7 @@ export class Editor {
     await this.page.goto(this.w.invite(person, 'Ana Ruiz'))
     await this.page.getByRole('button', { name: 'Start editing' }).click()
     await this.page.waitForURL(`${this.w.app}/`)
+    await expect(this.ui.getByRole('button', { name: 'Edit page' })).toBeVisible()
   }
   async on() {
     await this.ui.getByRole('button', { name: 'Edit page' }).click()
@@ -85,6 +86,9 @@ export class Editor {
     return tab
   }
   async shot(name: string) {
+    const from = this.errors.length
     await this.page.screenshot({ path: `shots/${this.project}-${name}.png` })
+    // The test runner hides the caret with its own style, which the page's policy refuses in Safari.
+    this.errors.splice(from, this.errors.length, ...this.errors.slice(from).filter((m) => !/apply a stylesheet/.test(m)))
   }
 }

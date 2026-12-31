@@ -85,12 +85,16 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
 
     let lowered = lower(&source, path)?;
     let refreshed = {
+        // React's bookkeeping treats a hook it can't see as a new one, and would throw away what the
+        // person has open. So the module's other names stand here as imports while it runs.
+        let others: Vec<&str> = known.iter().filter(|n| !out.names.contains(n)).map(String::as_str).collect();
+        let source = format!("import {{{}}} from \"{STAND_IN}\";\n{}", others.join(","), lowered.body);
         let a = Allocator::default();
-        let mut p = parse(&a, &lowered.body, SourceType::mjs())?;
+        let mut p = parse(&a, &source, SourceType::mjs())?;
         transform(&a, &mut p, path, Step::Refresh)?;
         print(&p)
     };
-    let body = into_scope(&refreshed, &known)?;
+    let body = into_scope(&without_imports(&refreshed)?, &known)?;
     // Anything new that the page's copy has no name for stays local to the patch.
     out.names.retain(|n| known.contains(n));
     out.code = format!("{}const $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\nreturn {{{}}}", lowered.jsx, out.names.join(","));
@@ -238,6 +242,14 @@ fn only_marks(e: &Expression) -> bool {
     let mut o = Other(false);
     o.visit_expression(e);
     !o.0
+}
+
+const STAND_IN: &str = "proteus:module";
+
+fn without_imports(js: &str) -> Result<String, ParseError> {
+    let a = Allocator::default();
+    let p = parse(&a, js, SourceType::mjs())?;
+    Ok(p.body.iter().filter(|s| !matches!(s, Statement::ImportDeclaration(_))).map(|s| text(js, s.span()) + "\n").collect())
 }
 
 struct Lowered {

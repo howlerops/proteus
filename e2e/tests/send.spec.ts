@@ -69,48 +69,59 @@ test('a new release drops what landed and flags what clashes', async ({ editor: 
   expect(w.git('show', `${w.pulls.at(-1)!.head}:${file}`)).toContain('Tell them when it is done.')
 })
 
-test("the app's page can't press Send", async ({ editor: e, page, w }) => {
-  const before = w.pulls.length
-  await e.on()
-  await e.change(page.getByRole('heading', { level: 1 }), 'Mine')
-  // Everything a hostile script on the page could try with the person's own cookies.
-  const got = await page.evaluate(async (gate) => {
-    const out: Record<string, string> = {}
-    const text = (p: Promise<Response>) => p.then((r) => `${r.type} ${r.status}`, () => 'blocked')
-    out.read = await text(fetch(`${gate}/send`, { credentials: 'include' }))
-    out.post = await text(fetch(`${gate}/send`, { method: 'POST', credentials: 'include', mode: 'no-cors', body: new URLSearchParams({ pick: '1', version: '1', token: 'x' }) }))
-    const f = document.createElement('iframe')
-    f.src = `${gate}/send`
-    document.body.append(f)
-    await new Promise((ok) => setTimeout(ok, 500))
-    try {
-      out.frame = f.contentDocument?.querySelector('button') ? 'readable' : 'empty'
-    } catch {
-      out.frame = 'blocked'
+for (const policy of ['with', 'without']) {
+  test(`the app's page can't press Send, ${policy} a policy of its own`, async ({ editor: e, page, w }) => {
+    if (policy === 'without') {
+      // Most sites have no strict policy. The gate has to hold by itself.
+      await page.route(`${w.app}/`, async (r) => {
+        const res = await r.fetch()
+        const headers = { ...res.headers() }
+        delete headers['content-security-policy']
+        await r.fulfill({ response: res, headers })
+      })
+      await page.reload()
     }
-    f.remove()
-    return out
-  }, w.gate)
-  expect(got.read).toBe('blocked')
-  expect(got.post).toBe('blocked')
-  expect(got.frame).not.toBe('readable')
-  expect(w.pulls.length).toBe(before)
+    const before = w.pulls.length
+    await e.on()
+    await e.change(page.getByRole('heading', { level: 1 }), 'Mine')
+    // Everything a hostile script on the page could try with the person's own cookies.
+    const got = await page.evaluate(async (gate) => {
+      const out: Record<string, string> = {}
+      const text = (p: Promise<Response>) => p.then((r) => r.text(), () => 'blocked')
+      out.read = await text(fetch(`${gate}/send`, { credentials: 'include' }))
+      await text(fetch(`${gate}/send`, { method: 'POST', credentials: 'include', mode: 'no-cors', body: new URLSearchParams({ pick: '1', version: '1', token: 'x' }) }))
+      const f = document.createElement('iframe')
+      f.src = `${gate}/send`
+      document.body.append(f)
+      await new Promise((ok) => setTimeout(ok, 500))
+      try {
+        out.frame = f.contentDocument?.querySelector('button') ? 'readable' : 'empty'
+      } catch {
+        out.frame = 'blocked'
+      }
+      f.remove()
+      return out
+    }, w.gate)
+    expect(got.read).toBe('blocked')
+    expect(got.frame).not.toBe('readable')
+    expect(w.pulls.length).toBe(before)
 
-  // Nor with a form that takes the whole tab there: the gate checks where the form came from.
-  const answer = page.waitForResponse((r) => r.url() === `${w.gate}/send` && r.request().method() === 'POST').catch(() => undefined)
-  await page.evaluate((gate) => {
-    const f = document.createElement('form')
-    f.method = 'post'
-    f.action = `${gate}/send`
-    document.body.append(f)
-    f.submit()
-  }, w.gate)
-  const res = await Promise.race([answer, page.waitForTimeout(1500)])
-  if (res) expect(res.status()).toBe(403)
-  expect(w.pulls.length).toBe(before)
-  // The page's own policy stops some of these first, and says so.
-  e.errors.length = 0
-})
+    // Nor with a form that takes the whole tab there: the gate checks where the form came from.
+    const answer = page.waitForResponse((r) => r.url() === `${w.gate}/send` && r.request().method() === 'POST', { timeout: 1500 }).catch(() => undefined)
+    await page.evaluate((gate) => {
+      const f = document.createElement('form')
+      f.method = 'post'
+      f.action = `${gate}/send`
+      document.body.append(f)
+      f.submit()
+    }, w.gate).catch(() => {})
+    const res = await answer
+    if (policy === 'without') expect(res?.status()).toBe(403)
+    expect(w.pulls.length).toBe(before)
+    // The browser reports what it stopped. That is the point here.
+    e.errors.length = 0
+  })
+}
 
 test('a list that changed after the page was opened is not sent', async ({ editor: e, page, w }) => {
   const before = w.pulls.length

@@ -89,7 +89,7 @@ pub fn router(gate: G) -> Router {
                 let h = res.headers_mut();
                 let app = &gate.app_origin;
                 // Nothing runs here, nothing frames it, and its forms only post back to it.
-                let csp = format!("default-src 'none'; style-src 'self'; form-action 'self' {app}; base-uri 'none'; frame-ancestors 'none'");
+                let csp = format!("default-src 'none'; style-src 'self'; img-src data:; form-action 'self' {app}; base-uri 'none'; frame-ancestors 'none'");
                 h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).expect("plain text"));
                 h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
                 h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
