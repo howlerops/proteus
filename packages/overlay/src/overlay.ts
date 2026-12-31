@@ -2,7 +2,7 @@ import { h, icon } from './dom.ts'
 import { Gone } from './http.ts'
 import { css } from './style.ts'
 import { Tally } from './tally.ts'
-import type { Change, Edit, Inspect, Runtime, State, Transport } from './types.ts'
+import type { Ask, Change, Edit, Inspect, Runtime, State, Transport } from './types.ts'
 
 /** What a person would call it. */
 const NAMES: Record<string, string> = {
@@ -33,6 +33,9 @@ export function start(runtime: Runtime, gate: Transport): void {
   let open = false
   let busy = false
   let picked: Picked | undefined
+  /** Writing a request: about what was tapped, or about the page. */
+  let asking: { marks: string[]; about: string } | undefined
+  let draft = ''
   let hover: Element | undefined
   let last: number | undefined
   let without: number | undefined
@@ -54,6 +57,8 @@ export function start(runtime: Runtime, gate: Transport): void {
 
   const phone = () => innerWidth <= 600
   const waiting = () => state.changes.filter((c) => !c.sent)
+  const asks = () => (state.asks ?? []).filter((a) => !a.sent)
+  const kept = () => asks().filter((a) => a.step === 'kept')
   const find = (id?: number) => state.changes.find((c) => c.id === id)
   const say = (c: Change) => (c.look ? `${c.look}: ${c.from} is now ${c.to}` : `“${c.from}” is now “${c.to}”`)
   /** Back to the page everyone gets. Once only: a cache that ignores the rules could send this one again. */
@@ -94,6 +99,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     try {
       const info = await gate.inspect(marks, words(el))
       picked = { el, marks, info }
+      asking = undefined
       note = undefined
       tally.tapped(info.texts)
       if (phone()) el.scrollIntoView({ block: 'center' })
@@ -127,7 +133,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     e.stopImmediatePropagation()
   }, true)
   addEventListener('pointermove', (e) => {
-    const el = on && !picked && e.pointerType !== 'touch' && !mine(e) ? target(e) : undefined
+    const el = on && !picked && !asking && e.pointerType !== 'touch' && !mine(e) ? target(e) : undefined
     if (el !== hover) {
       hover = el
       place()
@@ -139,7 +145,7 @@ export function start(runtime: Runtime, gate: Transport): void {
       e.preventDefault()
       e.stopImmediatePropagation()
       if (open) shut()
-      else if (picked) close()
+      else if (picked || asking) close()
       else stop()
     }
   }, true)
@@ -215,8 +221,37 @@ export function start(runtime: Runtime, gate: Transport): void {
       without = without === id ? undefined : id
       await gate.patch(without)
     })
+  /** Marks of what is on screen now, in order. The gate looks up what the source says there. */
+  const seen = () =>
+    [...document.querySelectorAll<HTMLElement>('[data-le]')]
+      .filter((el) => {
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.bottom > 0 && r.top < innerHeight && (words(el).length || el.matches('input, select, textarea, img'))
+      })
+      .slice(0, 400)
+      .map((el) => el.dataset.le!)
+  const request = (text: string) =>
+    work(async () => {
+      state = await gate.ask!(text, location.pathname, asking!.marks, seen())
+      asking = undefined
+      picked = undefined
+      draft = ''
+      last = undefined
+      watch()
+    })
+  const settle = (id: number, how: 'accept' | 'drop') =>
+    work(async () => {
+      state = await gate[how]!(id)
+    })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  /** Looks again every so often while a request is being worked on. */
+  const watch = () => {
+    clearTimeout(timer)
+    if (asks().some((a) => a.step === 'working')) timer = setTimeout(() => void refresh().then(watch), document.hidden ? 15_000 : 1500)
+  }
   const close = () => {
     picked = undefined
+    asking = undefined
     note = undefined
     draw()
   }
@@ -230,6 +265,7 @@ export function start(runtime: Runtime, gate: Transport): void {
   const stop = () => {
     on = false
     picked = undefined
+    asking = undefined
     hover = undefined
     if (without !== undefined) {
       without = undefined
@@ -242,7 +278,7 @@ export function start(runtime: Runtime, gate: Transport): void {
   const button = (label: string | Node, act: () => void, cls = '', name?: string) => h('button', { type: 'button', class: cls, disabled: busy, ...(name ? { ariaLabel: name, title: name } : {}), on: { click: act } }, label)
 
   function drawBar() {
-    const n = waiting().length
+    const n = waiting().length + kept().length
     const count = h('span', { class: 'count' }, String(n))
     if (!on) {
       const b = button(icon('pen'), () => ((on = true), draw()))
@@ -250,24 +286,32 @@ export function start(runtime: Runtime, gate: Transport): void {
       if (n) b.append(count)
       return bar.replaceChildren(b)
     }
-    const changes = button('Changes ', () => ((open = true), (picked = undefined), draw()))
+    const changes = button('Changes ', () => ((open = true), (picked = asking = undefined), draw()))
     changes.append(count)
-    bar.replaceChildren(changes, h('i'), button(icon('x'), stop, 'icon', 'Stop editing'))
+    const ask = state.ask && button('Ask', () => ((asking = { marks: [], about: 'this page' }), (picked = undefined), (note = undefined), draw(), focusPop()))
+    bar.replaceChildren(changes, ...(ask ? [h('i'), ask] : []), h('i'), button(icon('x'), stop, 'icon', 'Stop editing'))
   }
 
+  /** The last ten minutes. A press on the gate's page starts it again, with this page left as it is. */
+  const ending = () => state.left !== undefined && !!state.home && state.left < 600
+  let soon: ReturnType<typeof setTimeout> | undefined
   function drawToast() {
     const c = find(last)
-    toast.hidden = open || !!picked || !(note || (on && (c || !waiting().length)))
+    const news = asks().find((a) => a.step === 'ready') ?? asks().find((a) => a.step === 'working')
+    toast.hidden = open || !!picked || !!asking || !(note || ending() || (on && (c || news || !waiting().length)))
     if (toast.hidden) return
     if (note) toast.replaceChildren(h('span', { class: 'err' }, note), button(icon('x'), () => ((note = undefined), draw()), 'sm icon quiet', 'Dismiss'))
+    else if (ending()) toast.replaceChildren(h('span', {}, 'Editing stops in a few minutes.'), h('a', { class: 'button sm quiet', href: state.home!, target: '_blank', rel: 'noopener' }, 'Keep going'))
     else if (c) toast.replaceChildren(h('span', {}, c.cold ? `${say(c)}. You'll see it once it's live.` : say(c)), ...(c.cold ? [] : [button(without === c.id ? 'After' : 'Before', () => peek(c.id), 'sm quiet')]), button('Undo', () => undo(c.id), 'sm quiet'))
+    else if (news) toast.replaceChildren(h('span', {}, news.step === 'ready' ? `Ready to look at: ${news.text}` : `Working on it: ${news.text}`), ...(news.step === 'ready' ? [button('See it', () => ((open = true), draw()), 'sm quiet')] : []))
     else toast.replaceChildren(h('span', {}, 'Tap anything to change it'))
   }
 
   function drawPop() {
-    pop.hidden = !picked || open
+    pop.hidden = (!picked && !asking) || open
     root.classList.toggle('popped', !pop.hidden)
     if (pop.hidden) return
+    if (asking) return drawAsk(asking)
     const { el, marks, info } = picked!
     const name = NAMES[el.localName] ?? 'Text'
     const top = h('div', { class: 'top' }, h('h3', {}, name), button(icon('x'), close, 'icon sm quiet', 'Close'))
@@ -302,11 +346,25 @@ export function start(runtime: Runtime, gate: Transport): void {
     if (note) body.push(h('p', { class: 'err' }, note))
     if (fields.length) body.push(h('div', { class: 'row end' }, button(busy ? 'Changing…' : 'Change', submit, 'primary sm')))
     if (info.lookAt && info.looks.length) body.push(looks(info, here))
+    if (state.ask) body.push(h('div', { class: 'row more' }, button('Ask for something else', () => ((asking = { marks, about: `this ${name.toLowerCase()}` }), (note = undefined), draw(), focusPop()), 'outline sm')))
     const wasOpen = pop.querySelector('details')?.open
     pop.replaceChildren(top, ...body)
     const d = pop.querySelector('details')
     if (d && (wasOpen || !fields.length)) d.open = true
     for (const f of fields) fit(f.area)
+  }
+  const focusPop = () => pop.querySelector('textarea')?.focus({ preventScroll: true })
+  function drawAsk({ about }: { about: string }) {
+    const area = h('textarea', { value: draft, rows: 3, ariaLabel: 'What would you like?', placeholder: 'Show how long each bike has been waiting', disabled: busy, on: { input: () => ((draft = area.value), fit(area)) } })
+    const go = () => (draft.trim() ? void request(draft) : area.focus())
+    pop.replaceChildren(
+      h('div', { class: 'top' }, h('h3', {}, `Change ${about}`), button(icon('x'), close, 'icon sm quiet', 'Close')),
+      h('label', {}, area),
+      h('p', { class: 'hint' }, 'An AI makes the change in a copy, and you see it before anything is kept. It gets your words and the code, not what the page shows.'),
+      ...(note ? [h('p', { class: 'err' }, note)] : []),
+      h('div', { class: 'row end' }, button(busy ? 'Asking…' : 'Ask', go, 'primary sm')),
+    )
+    fit(area)
   }
   const fit = (a: HTMLTextAreaElement) => {
     a.style.height = 'auto'
@@ -331,7 +389,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     sheet.hidden = shade.hidden = !open
     if (!open) return
     const all = waiting()
-    const ids = all.filter((c) => !skip.has(c.id) && c.clash === null).map((c) => c.id)
+    const ids = [...all.filter((c) => c.clash === null), ...kept()].filter((c) => !skip.has(c.id)).map((c) => c.id)
     const row = (c: Change) => {
       const box = h('input', { type: 'checkbox', id: `c${c.id}`, checked: ids.includes(c.id), disabled: c.clash !== null, on: { change: () => (skip.has(c.id) ? skip.delete(c.id) : skip.add(c.id), draw()) } })
       const meta = c.clash !== null
@@ -341,9 +399,21 @@ export function start(runtime: Runtime, gate: Transport): void {
         h('div', { class: 'acts' }, c.clash === null && !c.cold && button(icon('eye'), () => peek(c.id), 'icon sm quiet', without === c.id ? 'Show after' : 'Show before'), button(icon('undo'), () => undo(c.id), 'icon sm quiet', 'Undo')),
         h('div', { class: 'meta' }, ...meta))
     }
+    const asked = (a: Ask) => {
+      const try_ = h('a', { class: 'button outline sm', href: gate.look!(a.id), target: '_blank', rel: 'noopener' }, 'Try it')
+      const box = a.step === 'kept' ? h('input', { type: 'checkbox', id: `c${a.id}`, checked: ids.includes(a.id), on: { change: () => (skip.has(a.id) ? skip.delete(a.id) : skip.add(a.id), draw()) } }) : icon('spark')
+      const meta = {
+        working: () => [h('span', { class: 'hint' }, 'Working on it. You can carry on.')],
+        ready: () => [a.note && h('p', { class: 'hint' }, a.note), try_, button('Keep it', () => settle(a.id, 'accept'), 'primary sm')],
+        kept: () => [h('span', { class: 'hint' }, 'You’ll see it here once it’s live'), try_],
+        failed: () => [h('p', { class: 'hint err' }, a.note)],
+      }[a.step]()
+      return h('div', { class: 'item' }, box, h('label', { htmlFor: `c${a.id}` }, a.text), h('div', { class: 'acts' }, button(icon(a.step === 'working' ? 'x' : 'undo'), () => settle(a.id, 'drop'), 'icon sm quiet', a.step === 'working' ? 'Stop' : 'Remove')), h('div', { class: 'meta' }, ...meta))
+    }
     const sent = state.sends.filter((s) => !s.live)
     const body = h('div', { class: 'body' },
-      ...(all.length ? all.map(row) : [h('p', { class: 'empty' }, 'Nothing yet. Changes you make are kept here until you send them.')]),
+      ...asks().map(asked),
+      ...(all.length || asks().length ? all.map(row) : [h('p', { class: 'empty' }, 'Nothing yet. Changes you make are kept here until you send them.')]),
       ...(sent.length ? [h('p', { class: 'group' }, 'With a developer'), ...sent.map((s) => h('div', { class: 'item' }, icon('ok'), s.url ? h('a', { class: 'quiet', href: s.url, target: '_blank', rel: 'noopener' }, `${s.count} sent`) : h('span', {}, `${s.count} sent`)))] : []),
       state.local && tally.view(button))
     if (note) body.prepend(h('p', { class: 'err' }, note))
@@ -356,7 +426,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     sheet.replaceChildren(
       h('header', {}, h('h3', {}, 'Changes'), button(icon('x'), shut, 'icon quiet', 'Close')),
       body,
-      ...(all.length && send ? [h('footer', {}, h('p', { class: 'hint' }, ids.length ? 'A developer checks these before they go live.' : 'Pick at least one.'), send)] : []),
+      ...((all.length || kept().length) && send ? [h('footer', {}, h('p', { class: 'hint' }, ids.length ? 'A developer checks these before they go live.' : 'Pick at least one.'), send)] : []),
     )
   }
 
@@ -366,15 +436,20 @@ export function start(runtime: Runtime, gate: Transport): void {
       box.hidden = !r
       if (r) Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` })
     }
-    if (pop.hidden || !picked) return
+    if (pop.hidden) return
     if (phone()) {
       // Sit on top of the on-screen keyboard.
       const v = visualViewport
       pop.style.setProperty('--kb', `${v ? Math.max(0, innerHeight - v.height - v.offsetTop) : 0}px`)
       return
     }
-    const r = picked.el.getBoundingClientRect()
     const tall = pop.offsetHeight
+    if (!picked) {
+      pop.style.left = `${Math.max(12, innerWidth / 2 - 160)}px`
+      pop.style.top = `${innerHeight - tall - 80}px`
+      return
+    }
+    const r = picked.el.getBoundingClientRect()
     let y = r.bottom + 12
     if (y + tall > innerHeight - 80) y = Math.max(12, r.top - tall - 12)
     pop.style.left = `${Math.max(12, Math.min(r.left, innerWidth - 332))}px`
@@ -393,14 +468,21 @@ export function start(runtime: Runtime, gate: Transport): void {
   addEventListener('scroll', place, { capture: true, passive: true })
   addEventListener('resize', place)
   visualViewport?.addEventListener('resize', place)
+  const remind = () => {
+    clearTimeout(soon)
+    if (state.left && state.left >= 600) soon = setTimeout(() => void refresh(), (state.left - 595) * 1000)
+  }
   // Sent, undone or answered in another window.
   const refresh = async () => {
     if (busy) return
     const next = await gate.state().catch((e) => void (e instanceof Gone && leave()))
     if (!next) return
     state = next
+    remind()
     if (applied !== state.version && without === undefined) await patch().catch(() => {})
-    draw()
+    // Redrawing a box someone is typing in would take the words and the keyboard away.
+    if (picked || asking) drawBar(), drawToast(), place()
+    else draw()
   }
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refresh())
   addEventListener('pageshow', (e) => e.persisted && void refresh())
@@ -414,6 +496,8 @@ export function start(runtime: Runtime, gate: Transport): void {
       } catch {}
       draw()
       void gate.gone?.().then(leave)
+      watch()
+      remind()
     },
     (e) => (e instanceof Gone ? leave() : host.remove()),
   )

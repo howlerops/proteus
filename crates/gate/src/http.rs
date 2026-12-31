@@ -24,8 +24,10 @@ use sha2::Digest;
 use tower::ServiceExt;
 
 use crate::{
+    ask::{self, Ask, Asks, Step},
     auth::{Auth, Door, Person, now},
     origin,
+    preview::{self, Previews},
     repo::Snapshot,
     send::{Deployed, Stop, Target},
     store::{List, Sent, Store},
@@ -54,8 +56,10 @@ pub struct Gate {
     pub app_csp: Option<String>,
     /// Local mode: reads the working folder, and can't send. Only ever set on a loopback address.
     pub local: bool,
+    pub previews: Option<Previews>,
+    pub asks: Option<Asks>,
 }
-type G = Arc<Gate>;
+pub type G = Arc<Gate>;
 
 pub fn router(gate: G) -> Router {
     // Only reached by someone who is editing. Everyone else falls through to the site.
@@ -65,6 +69,9 @@ pub fn router(gate: G) -> Router {
         .route("/__live/overlay.js", get(overlay_js))
         .route("/__live/api/alive", post(alive))
         .route("/__live/api/{op}", post(api))
+        .route("/__live/preview/{id}", get(preview::frame))
+        .route("/__live/frame.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], preview::FRAME_STYLE) }))
+        .route("/__live/look/{id}", get(look))
         .with_state(gate.clone());
     let own = Router::new()
         .route("/", get(home))
@@ -74,14 +81,17 @@ pub fn router(gate: G) -> Router {
         .fallback(|| async { nothing() })
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], view::STYLE) }))
         .with_state(gate.clone());
+    let locked = gate.previews.is_some().then(|| preview::router(gate.clone()));
     Router::new().fallback(move |req: Request| {
-        let (gate, editor, own) = (gate.clone(), editor.clone(), own.clone());
+        let (gate, editor, own, locked) = (gate.clone(), editor.clone(), own.clone(), locked.clone());
         async move {
             let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
             if origin::is(&gate.app_origin, host) {
                 app(gate, editor, req).await.into_response()
             } else if origin::is(&gate.gate_origin, host) {
+                let cookie = gate.cookie(req.headers(), Door::Gate);
                 let mut res = own.oneshot(req).await.into_response();
+                gate.turn(cookie, Door::Gate, &mut res);
                 let h = res.headers_mut();
                 let app = &gate.app_origin;
                 // Nothing runs here, nothing frames it, and its forms only post back to it or open the app.
@@ -93,6 +103,10 @@ pub fn router(gate: G) -> Router {
                 h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
                 private(h);
                 res
+            } else if let (Some(p), Some(locked)) = (&gate.previews, locked)
+                && origin::is(&p.origin, host)
+            {
+                locked.oneshot(req).await.into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
             }
@@ -119,8 +133,10 @@ fn private(h: &mut HeaderMap) {
 async fn app(g: G, editor: Router, req: Request) -> Reply {
     let live = req.uri().path().starts_with("/__live/");
     let who = g.editing(&req);
+    let cookie = who.as_ref().and_then(|_| g.cookie(req.headers(), Door::App));
     if live && who.is_some() {
         let mut res = editor.oneshot(req).await.into_response();
+        g.turn(cookie, Door::App, &mut res);
         private(res.headers_mut());
         res.headers_mut().insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
         return Ok(res);
@@ -153,7 +169,7 @@ impl Gate {
             .flat_map(|v| v.split(';'))
             .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('=').map(String::from))
     }
-    fn who(&self, headers: &HeaderMap, door: Door) -> Option<Person> {
+    pub fn who(&self, headers: &HeaderMap, door: Door) -> Option<Person> {
         self.auth.check(&self.cookie(headers, door)?, door, true)
     }
     /// The person editing, if this request comes from their own page. Another site, even one under
@@ -175,12 +191,21 @@ impl Gate {
         let secure = if self.secure() { "; Secure" } else { "" };
         format!("{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={life}{secure}", door.cookie(self.secure()))
     }
+    /// Hands out the next cookie with an answer, when it's time. Never over one the answer sets itself.
+    fn turn(&self, cookie: Option<String>, door: Door, res: &mut Response) {
+        if !res.headers().contains_key(header::SET_COOKIE)
+            && let Some((value, life)) = cookie.and_then(|c| self.auth.renew(&c, door))
+            && let Ok(v) = HeaderValue::from_str(&self.set_cookie(door, &value, life))
+        {
+            res.headers_mut().insert(header::SET_COOKIE, v);
+        }
+    }
     fn desk(&self) -> Desk<'_, Snapshot> {
         Desk { build: &self.build, base: &self.base, policy: &self.policy }
     }
 
     /// One person's list, moved to this release if it was made on an older one.
-    fn with_list<T>(&self, who: &Person, f: impl FnOnce(&mut List) -> Result<T>) -> Result<T> {
+    pub fn with_list<T>(&self, who: &Person, f: impl FnOnce(&mut List) -> Result<T>) -> Result<T> {
         let lock = self.locks.lock().expect("no panics while held").entry(who.email.clone()).or_default().clone();
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut list = self.store.load(&who.email)?;
@@ -192,6 +217,14 @@ impl Gate {
             } else {
                 let old = self.base.at(&list.set.base);
                 list.set.rebase(&self.build.commit, &old, &self.base, &self.policy);
+                // A request that was sent stays in the list until this release has all of it.
+                list.asks.retain(|a| a.sent.is_none() || a.pieces.iter().any(|p| self.base.repo.read(&self.build.commit, &p.path) != p.after));
+            }
+        }
+        // Cut off by a restart.
+        for a in list.asks.iter_mut().filter(|a| a.step == Step::Working) {
+            if !self.asks.as_ref().is_some_and(|x| x.is_running(who, a.id)) {
+                (a.step, a.note) = (Step::Failed, "This one was cut off. Ask again.".into());
             }
         }
         let out = f(&mut list)?;
@@ -215,23 +248,26 @@ impl Gate {
         let sends: Vec<Value> = list
             .sends
             .iter()
-            .map(|s| json!({ "id": s.id, "at": s.at, "url": s.url, "count": s.changes.len(), "live": !list.set.changes.iter().any(|c| c.sent.as_deref() == Some(&s.id)) }))
+            .map(|s| json!({ "id": s.id, "at": s.at, "url": s.url, "count": s.changes.len() + s.asks.len(), "live": !list.set.changes.iter().any(|c| c.sent.as_deref() == Some(&s.id)) && !list.asks.iter().any(|a| a.sent.as_deref() == Some(&s.id)) }))
             .collect();
         json!({
             "version": list.set.version,
             "name": who.name,
             "changes": changes,
             "sends": sends,
+            "ask": self.asks.is_some(),
+            "asks": list.asks.iter().map(Ask::view).collect::<Vec<_>>(),
             "looks": self.policy.looks,
             "send": self.target.as_ref().map(|_| format!("{}/send", self.gate_origin)),
+            "home": self.gate_origin,
             "local": self.local,
         })
     }
 }
 
-type Reply = Result<Response, Oops>;
+pub type Reply = Result<Response, Oops>;
 /// Anything unexpected. The person sees a plain line, the log gets the reason.
-struct Oops(anyhow::Error);
+pub struct Oops(anyhow::Error);
 impl<E: Into<anyhow::Error>> From<E> for Oops {
     fn from(e: E) -> Self {
         Self(e.into())
@@ -249,8 +285,16 @@ fn refuse(status: StatusCode, why: &str) -> Response {
 fn script(code: String) -> Response {
     ([(header::CONTENT_TYPE, "text/javascript"), (header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], code).into_response()
 }
+pub fn script_free(html: String, csp: &str) -> Response {
+    let mut res = axum::response::Html(html).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(csp).expect("plain text"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    res
+}
 /// Git and parsing block, so they run off the async threads.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await?
 }
 
@@ -300,7 +344,7 @@ async fn overlay_js(State(g): State<G>) -> Response {
 async fn alive(State(g): State<G>, headers: HeaderMap) -> StatusCode {
     let Some(cookie) = g.cookie(&headers, Door::App) else { return StatusCode::NOT_FOUND };
     for _ in 0..25 {
-        if g.auth.check(&cookie, Door::App, false).is_none() {
+        if !g.auth.still(&cookie, Door::App) {
             return StatusCode::NOT_FOUND;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -316,12 +360,19 @@ struct Added {
     version: u64,
 }
 #[derive(Deserialize)]
+struct Asked {
+    text: String,
+    route: String,
+    marks: Vec<String>,
+    seen: Vec<String>,
+}
+#[derive(Deserialize)]
 struct One {
     id: u32,
 }
 
 /// Work on one person's list. The inner error is a sentence for them.
-type Step = Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>;
+type Work = Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>;
 
 async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<String>, headers: HeaderMap, body: Body) -> Reply {
     // Only the app's own page may ask, and only in a way a plain form can't.
@@ -345,15 +396,17 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     if !serde_json::from_slice::<Page>(&body).is_ok_and(|p| p.build == g.build.id) {
         return Ok(refuse(StatusCode::CONFLICT, "The site was updated. Reload the page to keep editing. Your changes are safe."));
     }
-    let run = move |f: Step| async move {
+    let (me, who2) = (g.clone(), who.clone());
+    let run = move |f: Work| async move {
         blocking(move || {
             g.with_list(&who, |l| {
-                if g.auth.check(&cookie, Door::App, false).is_none() {
+                if !g.auth.still(&cookie, Door::App) {
                     return Ok(Err(String::new()));
                 }
                 Ok(match f(&g, l)? {
                     Ok(mut v) => {
                         v["state"] = g.state(&who, l);
+                        v["state"]["left"] = json!(g.auth.left(&cookie, Door::App));
                         Ok(v)
                     }
                     Err(e) => Err(e),
@@ -374,8 +427,7 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
                 if a.version != l.set.version {
                     return Ok(Err("Your list changed in another window. Try that again.".into()));
                 }
-                let route: String = a.route.chars().filter(|c| !c.is_control()).take(300).collect();
-                Ok(l.set.add(a.edit, &route, &g.base, &g.policy).map(|id| json!({ "id": id })).map_err(|e| sentence(&e.to_string())))
+                Ok(l.set.add(a.edit, &route(&a.route), &g.base, &g.policy).map(|id| json!({ "id": id })).map_err(|e| sentence(&e.to_string())))
             }))
             .await?
         }
@@ -384,6 +436,43 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
             let undo = op == "undo";
             run(Box::new(move |_, l| {
                 Ok(if if undo { l.set.undo(id) } else { l.set.keep_mine(id) } { Ok(json!({})) } else { Err("That change isn't in your list any more.".into()) })
+            }))
+            .await?
+        }
+        "ask" => {
+            let Ok(a) = serde_json::from_slice::<Asked>(&body) else { return bad() };
+            let me = me.clone();
+            run(Box::new(move |g, l| {
+                let r = ask::Request {
+                    text: a.text,
+                    route: route(&a.route),
+                    marks: a.marks.into_iter().take(64).collect(),
+                    seen: a.seen.into_iter().take(400).collect(),
+                };
+                Ok(ask::start(&me, &who2, l, r).map(|id| json!({ "id": id })).inspect_err(|_| _ = g))
+            }))
+            .await?
+        }
+        "accept" | "drop" => {
+            let Ok(One { id }) = serde_json::from_slice::<One>(&body) else { return bad() };
+            let accept = op == "accept";
+            run(Box::new(move |g, l| {
+                let Some(i) = l.asks.iter().position(|a| a.id == id && a.sent.is_none()) else {
+                    return Ok(Err("That request isn't in your list any more.".into()));
+                };
+                if accept {
+                    if l.asks[i].step != Step::Ready {
+                        return Ok(Err("That request isn't ready.".into()));
+                    }
+                    l.asks[i].step = Step::Kept;
+                } else {
+                    l.asks.remove(i);
+                    if let Some(a) = &g.asks {
+                        a.stop(&who2, id);
+                    }
+                }
+                l.set.version += 1;
+                Ok(Ok(json!({})))
             }))
             .await?
         }
@@ -396,23 +485,29 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     })
 }
 
+fn route(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(300).collect()
+}
 fn sentence(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| format!("{}{}.", f.to_uppercase(), c.as_str()))
 }
 
-/// A page of ours on the app's address. Nothing runs on it.
-fn script_free(html: String, csp: &'static str) -> Response {
-    let mut res = axum::response::Html(html).into_response();
-    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp));
-    res
+/// Opens a finished request in the locked preview.
+async fn look(State(g): State<G>, axum::extract::Path(id): axum::extract::Path<u32>, headers: HeaderMap) -> Reply {
+    let (Some(who), Some(asks)) = (g.who(&headers, Door::App), &g.asks) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+    let dir = asks.built(&who, id);
+    if !dir.join("index.html").is_file() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let id = g.auth.add_preview(&who.email, dir)?;
+    Ok(Redirect::to(&format!("/__live/preview/{id}")).into_response())
 }
 
 /// Opens the editor, for a form on the gate's own page. A link or form from anyone else doesn't count,
 /// or they could sign a visitor in as themselves. Any miss looks like a missing page.
 fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
-    let who = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
-    let (value, life) = g.auth.session(&who, Door::App).ok()?;
+    let (value, life) = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
     // A page that moves on by itself, not a redirect: the browser would still count the gate as the
     // one asking for the next page, and a site's own service worker can't pass such a request on as ours.
     let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Opening the site</title><link rel=\"icon\" href=\"data:,\"><p><a href=\"/\">Open the site</a></p></html>";
@@ -435,12 +530,13 @@ async fn site(g: G, req: Request, editing: bool) -> Reply {
     let worker = editing && req.headers().contains_key("service-worker");
     let root = if editing { Some(&g.editor) } else { g.site.as_ref() }.filter(|_| get && !worker);
     let page = req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html"));
+    let kind = if editing { Kind::Editor } else { Kind::Site };
     let mut res = match root {
         None => None,
-        Some(root) => match file(root, &path, editing).await {
+        Some(root) => match file(root, &path, kind).await {
             Some(r) => Some(r),
             // A page address the router handles. A missing script must stay missing.
-            None if page => file(root, "/", editing).await,
+            None if page => file(root, "/", kind).await,
             None => None,
         },
     }
@@ -480,7 +576,13 @@ fn clean(path: &Path, name: &str, bytes: &[u8]) -> bool {
     why.is_empty()
 }
 
-async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Site,
+    Editor,
+    Preview,
+}
+pub async fn file(root: &Path, url: &str, kind: Kind) -> Option<Response> {
     let mut full = root.to_path_buf();
     let rel = url.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -490,13 +592,13 @@ async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
             _ => return None,
         }
     }
-    let on_disk = if editor && rel.ends_with(".html") { root.join(format!("{rel}{PAGE}")) } else { full.clone() };
+    let on_disk = if kind == Kind::Editor && rel.ends_with(".html") { root.join(format!("{rel}{PAGE}")) } else { full.clone() };
     let bytes = tokio::fs::read(&on_disk).await.ok()?;
     // The folder was searched at the start, but a deploy may have written over it since.
-    if !editor && !clean(&on_disk, rel, &bytes) {
+    if kind == Kind::Site && !clean(&on_disk, rel, &bytes) {
         return None;
     }
-    let kind = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let mime = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -511,7 +613,7 @@ async fn file(root: &Path, url: &str, editor: bool) -> Option<Response> {
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    Some(([(header::CONTENT_TYPE, kind), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response())
+    Some(([(header::CONTENT_TYPE, mime), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response())
 }
 
 /// Passes a request on to the app's API, for a site with nothing else in front. Whatever goes wrong,
@@ -595,12 +697,13 @@ fn nothing() -> Response {
 }
 
 async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
+    let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
     let Some(who) = g.who(&headers, Door::Gate) else { return Ok(nothing()) };
     let list = {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
     };
-    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, &g.app_origin, &g.auth.pass(&who))).into_response())
+    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, &g.app_origin, &g.auth.pass(&who, &cookie))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -662,7 +765,8 @@ async fn review(g: G, who: Person, cookie: String, pick: Option<Vec<u32>>, note:
     let app = g.app_origin.clone();
     let (list, views) = blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?;
     let open: Vec<_> = views.into_iter().filter(|v| v.sent.is_none()).collect();
-    Ok(view::page("Send changes", view::send(&open, pick.as_deref(), list.set.version, &token, &app, note.as_deref())).into_response())
+    let asks: Vec<_> = list.asks.iter().filter(|a| a.step == Step::Kept && a.sent.is_none()).collect();
+    Ok(view::page("Send changes", view::send(&open, &asks, pick.as_deref(), list.set.version, &token, &app, note.as_deref())).into_response())
 }
 
 async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
@@ -694,16 +798,21 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
             }
             let Some(target) = &g.target else { return Ok(Err(Stop("Sending isn't set up here.".into()))) };
             let views = g.desk().views(&l.set);
-            let still = || g.auth.check(&cookie2, Door::Gate, false).is_some();
+            let still = || g.auth.still(&cookie2, Door::Gate);
             match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, l, &pick, &views, &who, &still) {
                 Ok(done) => {
                     for c in l.set.changes.iter_mut().filter(|c| pick.contains(&c.id) && c.sent.is_none()) {
                         c.sent = Some(done.id.clone());
                     }
+                    let mut asks = vec![];
+                    for a in l.asks.iter_mut().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()) {
+                        a.sent = Some(done.id.clone());
+                        asks.push(a.text.clone());
+                    }
                     l.set.version += 1;
                     let changes: Vec<_> = views.into_iter().filter(|v| pick.contains(&v.id)).collect();
-                    let n = changes.len();
-                    l.sends.push(Sent { id: done.id, at: now(), branch: done.branch.clone(), url: done.url.clone(), changes });
+                    let n = changes.len() + asks.len();
+                    l.sends.push(Sent { id: done.id, at: now(), branch: done.branch.clone(), url: done.url.clone(), changes, asks });
                     Ok(Ok((n, done.url)))
                 }
                 Err(e) => match e.downcast::<Stop>() {
@@ -716,7 +825,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
     .await;
     match out {
         Ok(Ok((n, url))) => Ok(view::page("Sent", view::sent(n, url.as_deref(), &g.app_origin)).into_response()),
-        _ if g.auth.check(&cookie, Door::Gate, false).is_none() => Ok(nothing()),
+        _ if !g.auth.still(&cookie, Door::Gate) => Ok(nothing()),
         Ok(Err(stop)) => review(g, who, cookie, Some(pick), Some(stop.0)).await,
         Err(e) => {
             eprintln!("send failed: {e:#}");

@@ -165,3 +165,36 @@ fn find(
     }
     Ok(pick(found, scans).unwrap_or(TextState::Data { text: text.into() }))
 }
+
+/// One element on the screen, described from the source alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Spot {
+    pub path: String,
+    pub line: usize,
+    pub name: String,
+    /// Words written in the source. What comes from records is left out, and never asked for.
+    pub words: Vec<String>,
+}
+
+/// Where these marks are in the source. Unknown marks are dropped.
+pub fn describe(marks: &[String], files: &impl Files, paths: &[String], policy: &Policy) -> Vec<Spot> {
+    let mut scans: std::collections::HashMap<u32, Option<(String, Scan)>> = std::collections::HashMap::new();
+    marks
+        .iter()
+        .filter_map(|m| m.parse::<MarkId>().ok())
+        .filter_map(|id| {
+            let path = paths.get(id.file as usize)?;
+            let (src, s) = scans
+                .entry(id.file)
+                .or_insert_with(|| {
+                    let src = files.read(path)?;
+                    let s = scan(&src, path, policy).ok()?;
+                    Some((src, s))
+                })
+                .as_ref()?;
+            let el = s.element(id.ord)?;
+            let words = s.sites.iter().filter(|x| x.ord == Some(id.ord) && x.place != Place::Class && !x.value.is_empty()).map(|x| x.value.clone()).collect();
+            Some(Spot { path: path.clone(), line: src[..el.start as usize].matches('\n').count() + 1, name: el.name.clone(), words })
+        })
+        .collect()
+}

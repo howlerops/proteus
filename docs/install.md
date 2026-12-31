@@ -100,3 +100,38 @@ proteus-gate serve --repo /srv/app.git --editor dist-live-edit --site dist \
 - Whatever sits in front must pass on cookies, `Host` and the `Sec-Fetch-*` headers, and must not keep answers marked `no-store`. Check with `proteus-gate probe --data … --app-origin https://app.example.com`, after every change there. Name pages that have rules of their own with `--route /customers`.
 - `proteus-gate invite --data … --gate-origin … --name "Ana" ana@example.com` prints a sign-in link. `proteus-gate remove --data … ana@example.com` ends their access at once, on every device, and `proteus-gate people --data …` says who is left.
 - In a pipeline, `proteus-gate check <base> <head>` passes only if the change is words and approved styles. Run it from trusted code, not from the branch being checked.
+
+## 7. Let people ask for bigger changes
+
+Optional, and newer still. It needs Linux 6.12 or later on the gate's machine, a third domain, and any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com). Read [Requests to an AI agent](safety.md#requests-to-an-ai-agent) first.
+
+```sh
+proteus-gate serve … \
+  --preview-origin https://preview.example.org \
+  --preview-api https://api.example.com/graphql --preview-token-file /run/secrets/preview \
+  --ask ask.json
+```
+
+The preview token should only be able to read, and only data every editor may see.
+
+```json
+{
+  "agent": ["my-agent", "--acp"],
+  "setup": ["pnpm", "install", "--frozen-lockfile"],
+  "build": ["pnpm", "--filter", "web", "build"],
+  "out": "apps/web/dist",
+  "read": ["/usr/local/lib/node_modules"]
+}
+```
+
+- `agent` starts the agent. It works in a copy of the code and sees none of the gate's variables.
+- `setup` runs once per release in a clean copy of the main branch, and isn't held to anything.
+- `build` makes your **normal** build with the change in it, with no network. `out` is where that lands, from the repo's root.
+- `read` lists more folders the agent and the build may read. `env` sets variables for both. `ports` is where the agent may connect (`[443]` unless you say). `minutes`, `megabytes` and `atOnce` limit time, memory and how many run together (10, 4096 and 2).
+- Names are looked up over TCP. An agent that can't do that, as some built without the system's own library can't, needs `"udp": true`, which lets it send UDP anywhere.
+
+Each person uses their own agent sign-in. Run its sign-in command once for each of them, in the home folder the gate keeps for them:
+
+```sh
+proteus-gate as --data /var/lib/proteus ana@example.com -- my-agent login
+```

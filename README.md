@@ -11,9 +11,9 @@ Someone who isn't a developer opens the real app, taps some text, types new word
 - **Words:** any plain text in the source, wherever it was written: in the page, passed to a shared component, in a list in another file, or in a workspace package.
 - **Looks:** a short list of approved styles that you choose.
 - **The list:** undo one, compare before and after, send some and keep the rest. It survives a reload, and a new release.
-- **No AI:** words and looks are found and changed by a parser. No model sees anything.
+- **No AI for words and looks:** a parser finds and changes them. No model sees anything.
 
-Asking for bigger changes in plain words comes next. That code will only ever run in a locked preview.
+- **Bigger changes:** ask in plain words, and an AI agent you choose writes the code in a copy of the repo. It opens in a locked preview, never on the live page, and goes with the next Send if you keep it. Tested only with a scripted stand-in so far, not a real model.
 
 ## How it works
 
@@ -48,7 +48,7 @@ To add it to your own app, see [Install](docs/install.md). For when the editor c
 | Folder | What it is |
 | --- | --- |
 | `crates/core` | Finds, checks, applies and compiles small edits. Pure functions, no knowledge of any router or bundler |
-| `crates/gate` | Signs people in, keeps their lists, serves the editor build and opens pull requests |
+| `crates/gate` | Signs people in, keeps their lists, serves the editor build, runs agents, locks previews and opens pull requests |
 | `packages/vite` | The Vite plugin. Uses the same core, compiled to WebAssembly |
 | `packages/overlay` | The toolbar people see on the page |
 | `examples/workshop` | A made-up bike workshop app: TanStack Router and Query, typed GraphQL, and shared packages |

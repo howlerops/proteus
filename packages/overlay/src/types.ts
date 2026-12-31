@@ -29,6 +29,16 @@ export interface Change {
   sent: string | null
   cold: boolean
 }
+/** Something asked for in plain words, and how far along it is. */
+export interface Ask {
+  id: number
+  text: string
+  route: string
+  step: 'working' | 'ready' | 'kept' | 'failed'
+  note: string
+  files: number
+  sent: string | null
+}
 export interface State {
   version: number
   name: string
@@ -38,6 +48,12 @@ export interface State {
   /** Where Send happens. It is on the gate's own address, out of this page's reach. */
   send: string | null
   local: boolean
+  /** Seconds until this page has to be opened again from the gate's own, and where that is. */
+  left?: number
+  home?: string
+  /** Whether an AI agent is set up here. */
+  ask?: boolean
+  asks?: Ask[]
 }
 
 /** How the toolbar reaches the gate. The phone demo has one that runs in the page. */
@@ -47,6 +63,13 @@ export interface Transport {
   change(edit: Edit, route: string, version: number): Promise<{ id: number | null; state: State }>
   undo(id: number): Promise<State>
   keep(id: number): Promise<State>
+  /** Sends the words, and marks for what was tapped and what is on screen. Never what the page says. */
+  ask?(text: string, route: string, marks: string[], seen: string[]): Promise<State>
+  /** Puts a finished request in the list, or drops it at any point. */
+  accept?(id: number): Promise<State>
+  drop?(id: number): Promise<State>
+  /** Where a finished request can be tried. */
+  look?(id: number): string
   /** Brings the page in line with the list, or shows it without one change. */
   patch(without?: number): Promise<void>
   /** Settles once this person may no longer edit. */

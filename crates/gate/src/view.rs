@@ -3,7 +3,11 @@
 use axum::response::Html;
 use proteus_core::View;
 
-use crate::{auth::Person, store::List};
+use crate::{
+    ask::{Ask, Step},
+    auth::Person,
+    store::List,
+};
 
 pub const STYLE: &str = include_str!("style.css");
 
@@ -36,9 +40,9 @@ fn what(v: &View) -> String {
     format!("{look}<del>{}</del><ins>{}</ins><small>{}</small>{shared}", esc(&v.from), esc(&v.to), esc(&v.route))
 }
 
-pub fn send(views: &[View], pick: Option<&[u32]>, version: u64, token: &str, app: &str, note: Option<&str>) -> String {
+pub fn send(views: &[View], asks: &[&Ask], pick: Option<&[u32]>, version: u64, token: &str, app: &str, note: Option<&str>) -> String {
     let note = note.map(|n| format!("<p class=\"note\" role=\"alert\">{}</p>", esc(n))).unwrap_or_default();
-    if views.is_empty() {
+    if views.is_empty() && asks.is_empty() {
         return format!(
             "<h1>Nothing to send</h1>{note}<p>Changes you make on the site are listed here.</p><p><a class=\"button\" href=\"{}\">Back to the site</a></p>",
             esc(app)
@@ -59,6 +63,19 @@ pub fn send(views: &[View], pick: Option<&[u32]>, version: u64, token: &str, app
             )
         })
         .collect();
+    let asked: String = asks
+        .iter()
+        .map(|a| {
+            format!(
+                "<li><label><input type=\"checkbox\" name=\"pick\" value=\"{}\"{}><span><span class=\"look\">You asked an AI</span><ins>{}</ins><small>{}</small></span></label></li>",
+                a.id,
+                if pick.is_none_or(|p| p.contains(&a.id)) { " checked" } else { "" },
+                esc(&a.text),
+                esc(&a.route)
+            )
+        })
+        .collect();
+    let rows = rows + &asked;
     format!(
         "<h1>Send your changes</h1>{note}<p>A developer checks them before they go live.</p><form method=\"post\" action=\"/send\"><input type=\"hidden\" name=\"token\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{version}\"><ul>{rows}</ul><button>Send</button> <a href=\"{}\">Not yet</a></form>",
         esc(token),
@@ -76,7 +93,7 @@ pub fn sent(n: usize, url: Option<&str>, app: &str) -> String {
 }
 
 pub fn home(who: &Person, list: &List, views: &[View], app: &str, pass: &str) -> String {
-    let open = views.iter().filter(|v| v.sent.is_none()).count();
+    let open = views.iter().filter(|v| v.sent.is_none()).count() + list.asks.iter().filter(|a| a.step == Step::Kept && a.sent.is_none()).count();
     let send = if open > 0 { format!(" <a href=\"/send\">Send {open}</a>") } else { String::new() };
     let sends: String = list
         .sends
@@ -84,12 +101,12 @@ pub fn home(who: &Person, list: &List, views: &[View], app: &str, pass: &str) ->
         .rev()
         .take(20)
         .map(|s| {
-            let live = !views.iter().any(|v| v.sent.as_deref() == Some(&s.id));
+            let live = !views.iter().any(|v| v.sent.as_deref() == Some(&s.id)) && !list.asks.iter().any(|a| a.sent.as_deref() == Some(&s.id));
             let link = s.url.as_ref().map(|u| format!(" <a href=\"{}\" rel=\"noopener noreferrer\">See the request</a>", esc(u))).unwrap_or_default();
             format!(
                 "<li>{} {}, {}.{link}</li>",
-                s.changes.len(),
-                if s.changes.len() == 1 { "change" } else { "changes" },
+                s.changes.len() + s.asks.len(),
+                if s.changes.len() + s.asks.len() == 1 { "change" } else { "changes" },
                 if live { "live" } else { "with a developer" }
             )
         })

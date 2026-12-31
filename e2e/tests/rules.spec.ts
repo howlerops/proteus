@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import { extname, join } from 'node:path'
 import { Editor, expect, test } from '../helpers.ts'
+import { ageSessions } from '../rules/client.ts'
 
 const heading = (page: import('@playwright/test').Page) => page.getByRole('heading', { level: 1 })
 const built = join(import.meta.dirname, '../../examples/workshop/apps/web/dist-live-edit')
@@ -37,7 +38,8 @@ test('going back after signing out doesn’t bring the editor back', async ({ ed
   await expect(page.getByRole('heading', { name: 'Nothing here' })).toBeVisible()
   await page.goBack()
   await page.goBack().catch(() => {})
-  await page.goto(w.app)
+  // The page just left may be reloading itself without the editor, which cuts this off.
+  await expect(() => page.goto(w.app)).toPass()
   await expect(heading(page)).toHaveText('Todays jobs')
   await expect(page.locator('live-edit')).toHaveCount(0)
   // The one place a browser may still hold a copy is the page just left.
@@ -153,6 +155,37 @@ test('going back after being taken off the list doesn’t bring the editor back'
   await expect(heading(page)).toHaveText('Todays jobs')
 })
 
+test('the cookie is swapped while a page is open, and a copy of the old one ends it', async ({ editor: e, page, w, person, context, playwright }) => {
+  const live = async () => (await context.cookies(w.app)).find((c) => c.name === 'live')!.value
+  const copied = await live()
+  ageSessions(w.data, person, (s) => (s.turned -= 6 * 60))
+  await e.on()
+  await e.change(heading(page), 'Only for me')
+  await expect.poll(live).not.toBe(copied)
+  await expect(e.ui.getByRole('button', { name: /^Changes/ })).toBeVisible()
+  ageSessions(w.data, person, (s) => (s.turned -= 61))
+  const thief = await playwright.request.newContext({ extraHTTPHeaders: { cookie: `live=${copied}` } })
+  expect(await (await thief.get(w.app)).text()).not.toContain('__live')
+  await expect(page.locator('live-edit')).toHaveCount(0, { timeout: 4000 })
+  await thief.dispose()
+})
+
+test('near the end it says so, and one press keeps going with the page left as it is', async ({ editor: e, page, w, person }) => {
+  await e.on()
+  await e.change(heading(page), 'Still here')
+  ageSessions(w.data, person, (s) => s.door === 'app' && (s.ends = Math.floor(Date.now() / 1000) + 300))
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  await expect(e.toast).toContainText('Editing stops in a few minutes')
+  await e.shot('ending')
+  const [tab] = await Promise.all([page.context().waitForEvent('page'), e.toast.getByRole('link', { name: 'Keep going' }).click()])
+  await tab.getByRole('button', { name: 'Edit the site' }).click()
+  await expect(tab.locator('live-edit').getByRole('button', { name: 'Edit page' })).toBeVisible()
+  await tab.close()
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  await expect(e.toast).not.toContainText('Editing stops')
+  await expect(heading(page)).toHaveText('Still here')
+})
+
 test('a site’s own worker can’t keep the editor for the next person', async ({ page, w, person, context }, info) => {
   // As a visitor first: the worker of the normal site keeps every page it sees.
   await page.goto(w.app)
@@ -198,13 +231,12 @@ test('a site’s own worker can’t keep the editor for the next person', async 
   await context.setOffline(false)
 })
 
-test('the gate’s pages can’t be framed, opened under a finger, or steered', async ({ editor: e, page, w, browserName }) => {
+test('the gate’s pages can’t be framed, opened under a finger, or steered', async ({ editor: e, page, w }) => {
   e.attacked = true
   await e.on()
   await e.change(heading(page), 'Mine')
   const before = w.pulls.length
-  const hold = browserName !== 'firefox'
-  const lure = hold ? `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button>` : `<a id="go" href="${w.gate}/send" target="_blank">Win a bike</a>`
+  const lure = `<button id="go" onclick="w = window.open('${w.gate}/send')">Win a bike</button>`
   const evil = await site(() => ({ type: 'text/html', body: `${lure}<iframe src="${w.gate}/send"></iframe>` }))
   const p = await page.context().newPage()
   await p.goto(evil.at)
@@ -224,7 +256,7 @@ test('the gate’s pages can’t be framed, opened under a finger, or steered', 
   await tab.waitForTimeout(200)
   expect(w.pulls.length).toBe(before)
   // The page that opened it has no hold on it.
-  if (hold) expect(await p.evaluate(() => (window as unknown as { w: Window | null }).w?.closed ?? true)).toBe(true)
+  expect(await p.evaluate(() => (window as unknown as { w: Window | null }).w?.closed ?? true)).toBe(true)
   // And it works for someone who has seen it.
   await expect(tab.getByRole('button', { name: 'Send' })).toBeVisible()
   await tab.getByRole('button', { name: 'Send' }).click()

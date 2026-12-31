@@ -1,8 +1,13 @@
 //! Serves the editor build to signed-in people, keeps their changes, and sends them for review.
 
+mod acp;
+mod ask;
 mod auth;
+mod confine;
 mod http;
 mod origin;
+mod preview;
+mod query;
 mod repo;
 mod send;
 mod store;
@@ -24,8 +29,10 @@ use proteus_core::{Build, Level, Policy};
 use serde::Deserialize;
 
 use crate::{
+    ask::Asks,
     auth::Auth,
     http::Gate,
+    preview::Previews,
     repo::{Repo, Snapshot},
     send::{Host, Target},
     store::Store,
@@ -80,6 +87,42 @@ enum Cmd {
         /// Ask this server instead of looking the address up, such as one CDN location.
         #[arg(long)]
         through: Option<String>,
+    },
+    /// Make a build openable in the locked preview, and print its id. It lasts two hours.
+    Preview {
+        #[arg(long)]
+        data: PathBuf,
+        /// Who may open it.
+        #[arg(long)]
+        owner: String,
+        dir: PathBuf,
+    },
+    /// Run a command as someone's agent would, in their own home folder. Use it once to sign their agent in.
+    As {
+        #[arg(long)]
+        data: PathBuf,
+        email: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Used by the gate itself.
+    #[command(hide = true)]
+    Confined {
+        #[arg(long)]
+        write: Vec<PathBuf>,
+        #[arg(long)]
+        read: Vec<PathBuf>,
+        #[arg(long)]
+        port: Vec<u16>,
+        #[arg(long)]
+        udp: bool,
+        #[arg(long, default_value_t = 4096)]
+        megabytes: u64,
+        /// The second of the two programs this starts: the one that is held.
+        #[arg(long)]
+        held: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Say what kind of change lies between two commits. Fails if it is more than words and styles.
     Check {
@@ -137,6 +180,21 @@ struct Serve {
     github_token_file: Option<PathBuf>,
     #[arg(long, default_value = "https://api.github.com")]
     github_api: String,
+    /// Let people ask an AI agent for bigger changes, as this file sets out. Needs previews.
+    #[arg(long)]
+    ask: Option<PathBuf>,
+    /// Address for locked previews. It must not share a site with the app or the gate.
+    #[arg(long, requires_all = ["preview_api", "preview_token_file"])]
+    preview_origin: Option<String>,
+    /// The GraphQL endpoint previews read from.
+    #[arg(long)]
+    preview_api: Option<String>,
+    /// A token for that endpoint. It is added here and never reaches the page.
+    #[arg(long)]
+    preview_token_file: Option<PathBuf>,
+    /// Where the app asks for GraphQL.
+    #[arg(long, default_value = "/graphql")]
+    preview_path: String,
 }
 
 #[derive(Args)]
@@ -194,6 +252,22 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             let origin = origin::read(&app_origin)?;
             trace::probe(&Auth::existing(&data, &origin)?, &origin, through.as_deref(), &route)?;
         }
+        Cmd::As { data, email, command } => {
+            let auth = Auth::existing(&data, "")?;
+            let who = auth.person(&email).with_context(|| format!("{email} isn't an editor. Invite them first"))?;
+            let home = data.canonicalize()?.join("ask/home").join(auth::digest(&who.email));
+            fs::create_dir_all(&home)?;
+            let s = std::process::Command::new(&command[0]).args(&command[1..]).env("HOME", home).status()?;
+            return Ok(if s.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
+        Cmd::Confined { write, read, port, udp, megabytes, held, command } => {
+            let b = confine::Bounds { write, read, ports: port, udp, megabytes };
+            if held {
+                confine::enter(&b, &command)?;
+            }
+            return Ok(ExitCode::from(tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(confine::hold(&b, &command))? as u8));
+        }
+        Cmd::Preview { data, owner, dir } => println!("{}", Auth::existing(&data, "")?.add_preview(&owner, dir)?),
         Cmd::Check { repo, base, head } => {
             let repo = Repo { dir: repo };
             let (base, head) = (repo.resolve(&base)?, repo.resolve(&head)?);
@@ -260,6 +334,25 @@ fn serve(s: Serve) -> Result<()> {
     let (app_origin, gate_origin) = (origin::read(&s.app_origin)?, origin::read(&s.gate_origin)?);
     ensure!(app_origin.starts_with("https://") || s.listen.ip().is_loopback(), "{app_origin} must use https");
     origin::apart(&app_origin, &gate_origin)?;
+    let previews = match (s.preview_origin, s.preview_api, s.preview_token_file) {
+        (Some(o), Some(api), Some(token)) => {
+            let origin = origin::read(&o)?;
+            for other in [&app_origin, &gate_origin] {
+                origin::apart(other, &origin)?;
+            }
+            Some(Previews { origin, api, token, path: s.preview_path })
+        }
+        _ => None,
+    };
+    let asks = match &s.ask {
+        Some(file) => {
+            ensure!(previews.is_some(), "requests need previews, so people can look before they send");
+            let config =
+                serde_json::from_slice(&fs::read(file).with_context(|| format!("reading {}", file.display()))?).with_context(|| file.display().to_string())?;
+            Some(Asks::open(config, &s.common.data)?)
+        }
+        None => None,
+    };
     let host = match (s.github, s.github_token_file) {
         (Some(repo), Some(token)) => {
             ensure!(repo.split('/').count() == 2 && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)), "write --github as owner/name");
@@ -287,6 +380,8 @@ fn serve(s: Serve) -> Result<()> {
             app_origin,
             gate_origin,
             local: false,
+            previews,
+            asks,
         },
     )
 }
@@ -319,6 +414,8 @@ fn local(l: Local) -> Result<()> {
             app_origin: origin,
             gate_origin: own,
             local: true,
+            previews: None,
+            asks: None,
         },
     )
 }
