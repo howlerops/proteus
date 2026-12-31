@@ -38,7 +38,8 @@ test('going back after signing out doesn’t bring the editor back', async ({ ed
   await expect(page.getByRole('heading', { name: 'Nothing here' })).toBeVisible()
   await page.goBack()
   await page.goBack().catch(() => {})
-  await page.goto(w.app)
+  // The page just left may be reloading itself without the editor, which cuts this off.
+  await expect(() => page.goto(w.app)).toPass()
   await expect(heading(page)).toHaveText('Todays jobs')
   await expect(page.locator('live-edit')).toHaveCount(0)
   // The one place a browser may still hold a copy is the page just left.
