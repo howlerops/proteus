@@ -45,7 +45,7 @@ By the author, and then by a separate reviewer who was given the code and the fo
 
 - **Trusted:** the repo's main branch, the gate and the machine it runs on, and the people who review pull requests.
 - **Partly trusted:** signed-in editors. They may change words and approved styles, and nothing reaches the site without review.
-- **Not trusted:** the app's page and every script on it, text in the app's data, and anyone who isn't signed in.
+- **Not trusted:** the app's page and every script on it, text in the app's data, anyone who isn't signed in, and any AI agent along with everything it writes.
 
 ## What could go wrong, and what stops it
 
@@ -61,6 +61,28 @@ By the author, and then by a separate reviewer who was given the code and the fo
 | Two people change the same words | Each has their own list. Before sending, changes are moved onto the newest code, and stop if the same text has changed |
 | A repo with hostile hooks or filters | The gate never checks files out, and turns hooks off |
 | A stolen sign-in link | It works once, for 15 minutes, and opening it isn't enough to use it up |
+
+## Requests to an AI agent
+
+Off unless you start the gate with `--ask`. What someone asks for may be fine and what the agent writes may still be hostile, because it can be talked into things by text it reads. So its code never runs on the live page, and never where someone is signed in.
+
+| Threat | What stops it |
+| --- | --- |
+| The agent reads secrets on the gate's machine | It runs with a cleared environment, held by the Linux kernel (Landlock and seccomp) to a copy of the code, its own home folder and system files. The gate's data, tokens and repo are out of reach, and so are other programs on the machine: only the ports you list, over plain TCP. *Got through at first:* UDP, multipath TCP, and programs reached through a file, as Docker is The gate won't take requests on a machine that can't do this |
+| The agent sees customers' data | It is told the request, the page's address, and the source lines of what was tapped and what's on screen. Never the text of records |
+| It runs commands, fetches pages or changes settings | It's offered no terminal and no file access through the gate. Of what it asks permission for, only reading, searching and changing files is allowed, once each time |
+| It changes packages, build settings, pipelines or tests of the rules | Only source files under the app's own `src` folders are kept. Anything else fails the whole request |
+| Its code attacks the machine while being built | The build runs in a clean copy, held the same way, with no network |
+| Its code sends out what the page shows | It opens only in the locked preview: a third site, a sandboxed frame, no sign-in, and a browser rule that allows no connection except to the gate. Links, forms, new windows, images, sockets, WebRTC and speculative loading were each tried, with a control run that shows the same attempt working outside the lock |
+| Its code changes data | The gate reads the API for it with a read-only token it never sees, and refuses anything but a single GraphQL query |
+| A reviewer mistakes it for a typo fix | The pull request says an AI agent wrote it, and `proteus-gate check` fails it |
+
+- The lock needs Chrome or Edge 152 or later. Other browsers are told so and shown nothing.
+- **The preview's token decides what an agent's code can show to the person looking.** Give it test data, or no more than every editor may see.
+- **The agent can reach the internet** on the ports you allow, and over UDP so that it can look up names, since it has to reach its model. The code it was given could be sent there. It holds nothing else.
+- **The setup command isn't held.** It runs your own main branch.
+- Each person's agent is signed in from their own home folder on the gate. Whoever controls the gate's machine can read those sign-ins.
+- Tested with a scripted stand-in that does as it's told, good and bad. No real model has been used yet.
 
 ## What it doesn't cover
 

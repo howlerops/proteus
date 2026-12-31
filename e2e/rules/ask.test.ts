@@ -1,9 +1,11 @@
 // Asking an agent for a change, over plain HTTP: what it is told, what it may touch, and what is kept.
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import net from 'node:net'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { confines, type World, world } from '../fixture.ts'
+import { confines, gateBinary, type World, world } from '../fixture.ts'
 import { send, signIn } from './client.ts'
 
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
@@ -83,9 +85,38 @@ test('it can’t get out of its folder', { skip: !confines && !process.env.CI &&
   assert.equal(got['write here'], 'worked')
   assert.equal(got.secrets, 'none')
   const rest = Object.entries(got).filter(([k]) => k !== 'write here' && k !== 'secrets')
-  assert.equal(rest.length, 7)
+  assert.equal(rest.length, 9)
   for (const [k, v] of rest) assert.match(v, /^refused \((EACCES|EPERM)\)$/, k)
   assert.deepEqual(w.outside, [])
+})
+
+test('with a port to its model open, the rest stays shut', { skip: !confines && !process.env.CI && 'this kernel can’t confine programs' }, async () => {
+  const listen = async () => {
+    const s = net.createServer((c) => c.end())
+    await new Promise<void>((ok) => s.listen(0, '127.0.0.1', ok))
+    return { port: (s.address() as net.AddressInfo).port, close: () => s.close() }
+  }
+  const [model, database] = [await listen(), await listen()]
+  // Python, because Node can't ask for the odd kinds of socket.
+  const script = `
+import socket, sys
+def t(name, f):
+    try: f(); print(name, 'worked')
+    except OSError as e: print(name, 'refused')
+def go(port, *kind):
+    s = socket.socket(*kind); s.settimeout(2); s.connect(('127.0.0.1', port))
+I, S = socket.AF_INET, socket.SOCK_STREAM
+t('model', lambda: go(${model.port}, I, S))
+t('names', lambda: socket.getaddrinfo('localhost', 80))
+t('database', lambda: go(${database.port}, I, S))
+t('multipath', lambda: go(${database.port}, I, S, 262))
+t('sctp', lambda: go(${database.port}, I, socket.SOCK_SEQPACKET))
+t('raw', lambda: socket.socket(I, socket.SOCK_RAW, 1))
+t('file', lambda: socket.socket(socket.AF_UNIX, S).connect('${join(w.data, '../socket')}'))
+`
+  const out = await new Promise<string>((ok) => execFile(gateBinary, ['confined', '--port', String(model.port), '--', 'python3', '-S', '-c', script], (_, a, b) => ok(a + b)))
+  assert.deepEqual(out.trim().split('\n'), ['model worked', 'names worked', 'database refused', 'multipath refused', 'sctp refused', 'raw refused', 'file refused'])
+  for (const s of [model, database]) s.close()
 })
 
 test('one at a time, it can be stopped, and stopping leaves nothing', async () => {

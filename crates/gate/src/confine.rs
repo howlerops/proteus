@@ -87,8 +87,80 @@ pub fn enter(b: &Bounds, run: &[String]) -> Result<()> {
         .and_then(|r| r.add_rules(b.ports.iter().map(|p| Ok::<_, landlock::RulesetError>(NetPort::new(*p, AccessNet::ConnectTcp)))))
         .and_then(|r| r.restrict_self())
         .context("this machine can't confine programs. It needs Linux 6.7 or later with Landlock on")?;
+    seccompiler::apply_filter(&sockets(!b.ports.is_empty())).context("this machine can't confine programs. It needs seccomp")?;
     let Some((name, args)) = run.split_first() else { bail!("nothing to run") };
     Err(Command::new(name).args(args).exec()).with_context(|| format!("starting {name}"))
+}
+
+/// Landlock holds plain TCP to the ports it was given and says nothing of other kinds of socket: one
+/// file could lead to Docker, and UDP to anywhere. Without ports there are no sockets at all. With
+/// them there is TCP, and UDP for looking up names.
+#[cfg(target_os = "linux")]
+fn sockets(network: bool) -> Vec<seccompiler::sock_filter> {
+    const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const AND: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
+    const EQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const FROM: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
+    const RETURN: u16 = 0x06;
+    #[cfg(target_arch = "x86_64")]
+    const HERE: (u32, u32) = (0xc000_003e, 41);
+    #[cfg(target_arch = "aarch64")]
+    const HERE: (u32, u32) = (0xc000_00b7, 198);
+    let (arch, socket) = HERE;
+    let (nr, args) = (0, |n: u32| 16 + 8 * n);
+
+    #[derive(Clone, Copy)]
+    enum To {
+        Next,
+        Allow,
+        Deny,
+        Kill,
+        Skip(u8),
+    }
+    use To::{Allow, Deny, Kill, Next, Skip};
+    let mut p = vec![
+        (LOAD, 4, Next, Next),
+        (EQ, arch, Next, Kill),
+        (LOAD, nr, Next, Next),
+        // The same calls under other numbers, and io_uring, which opens sockets without this one.
+        (FROM, 0x4000_0000, Deny, Next),
+        (EQ, 425, Deny, Next),
+        (EQ, socket, Next, Allow),
+    ];
+    if network {
+        p.extend([
+            (LOAD, args(0), Next, Next),
+            (EQ, 16, Allow, Next), // netlink, which name lookup asks about the machine's own addresses
+            (EQ, 2, Skip(1), Next),
+            (EQ, 10, Next, Deny),
+            (LOAD, args(1), Next, Next),
+            (AND, 0xf, Next, Next),
+            (EQ, 1, Skip(1), Next),
+            (EQ, 2, Next, Deny),
+            // MPTCP and SCTP are streams too, and Landlock doesn't see them.
+            (LOAD, args(2), Next, Next),
+            (EQ, 0, Allow, Next),
+            (EQ, 6, Allow, Next),
+            (EQ, 17, Allow, Deny),
+        ]);
+    } else {
+        p.push((FROM, 0, Deny, Deny));
+    }
+    let n = p.len();
+    p.extend([(RETURN, 0x7fff_0000, Next, Next), (RETURN, 0x0005_0000 | 13, Next, Next), (RETURN, 0x8000_0000, Next, Next)]);
+    p.iter()
+        .enumerate()
+        .map(|(i, &(code, k, yes, no))| {
+            let to = |t| match t {
+                Next => 0,
+                Skip(s) => s,
+                Allow => (n - i - 1) as u8,
+                Deny => (n - i) as u8,
+                Kill => (n - i + 1) as u8,
+            };
+            seccompiler::sock_filter { code, jt: to(yes), jf: to(no), k }
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]

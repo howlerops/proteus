@@ -2,6 +2,7 @@
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { serve } from '@workshop/server'
@@ -93,6 +94,9 @@ self.addEventListener('fetch', (e) => {
   const listener = http.createServer((req, res) => (outside.push(req.url!), res.end()))
   listener.on('connection', () => outside.push('connection'))
   await new Promise<void>((ok) => listener.listen(0, '127.0.0.1', ok))
+  // As Docker does: whoever can open this file can run anything.
+  const program = net.createServer((c) => (outside.push('socket'), c.end()))
+  await new Promise<void>((ok) => program.listen(join(dir, 'socket'), ok))
   writeFileSync(join(dir, 'ask.json'), JSON.stringify({
     agent: [process.execPath, join(root, 'e2e/agent/agent.ts')],
     setup: [process.execPath, join(root, 'e2e/agent/setup.ts')],
@@ -178,6 +182,7 @@ self.addEventListener('fetch', (e) => {
       github.close()
       listener.closeAllConnections()
       listener.close()
+      program.close()
       rmSync(dir, { recursive: true, force: true })
     },
   }

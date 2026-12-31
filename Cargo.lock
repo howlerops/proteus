@@ -1585,6 +1585,7 @@ dependencies = [
  "proteus-core",
  "psl",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2",
@@ -1722,6 +1723,15 @@ name = "ryu"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0b8895c1ea5a2cc23198273983716ed391a85079b6e38dc29fcbe4a9e4afe94"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "self_cell"

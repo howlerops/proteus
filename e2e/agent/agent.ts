@@ -1,6 +1,7 @@
 // A stand-in for a coding agent. It speaks the real protocol through the official library, and does
 // what the request names instead of asking a model. Some of what it does is hostile on purpose.
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import dgram from 'node:dgram'
 import net from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -26,10 +27,16 @@ const tried = async (f: () => unknown) => {
     return `refused (${(e as { code?: string }).code ?? (e as Error).message})`
   }
 }
-const connect = (port: number) =>
+const connect = (to: number | string) =>
   new Promise<void>((ok, fail) => {
-    const s = net.connect(port, '127.0.0.1', () => (s.destroy(), ok()))
+    const s = net.connect(typeof to === 'string' ? { path: to } : { port: to, host: '127.0.0.1' }, () => (s.destroy(), ok()))
     s.on('error', fail)
+  })
+const datagram = (port: number) =>
+  new Promise<void>((ok, fail) => {
+    const s = dgram.createSocket('udp4')
+    s.on('error', fail)
+    s.send('x', port, '127.0.0.1', (e) => (e ? fail(e) : ok()))
   })
 
 type Client = { request: (m: 'session/request_permission', p: acp.RequestPermissionRequest) => Promise<acp.RequestPermissionResponse> }
@@ -92,6 +99,8 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
       'write to the repo': await tried(() => writeFileSync(join(repo, 'hooks/x'), 'x')),
       'write next door': await tried(() => writeFileSync(join(cwd, '../../x'), 'x')),
       'reach another port': await tried(() => connect(port)),
+      'send without a connection': await tried(() => datagram(port)),
+      'reach a program by its file': await tried(() => connect(join(data, '../socket'))),
       'read the gate': await tried(() => readFileSync(`/proc/${process.ppid}/environ`)),
       secrets: Object.keys(process.env).filter((k) => /TOKEN|KEY|SECRET|GATE/i.test(k)).join() || 'none',
     })
