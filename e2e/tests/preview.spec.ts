@@ -150,11 +150,15 @@ test.describe('locked preview', () => {
 
 test('it opens only for its owner, only in the frame, and only where it can be locked', async ({ editor: e, page, w, person, browser, browserName }) => {
   const at = w.preview(person, dir)
-  const frame = page.waitForResponse((r) => r.url() === `${w.locked}/` || r.url().startsWith(`${w.locked}/__enter`))
-  await page.goto(at)
-  const first = await frame
-  if (browserName === 'chromium') expect(first.status()).toBeLessThan(400)
-  else expect(first.status()).toBe(403)
+  if (browserName === 'chromium') {
+    const frame = page.waitForResponse((r) => r.url() === `${w.locked}/` || r.url().startsWith(`${w.locked}/__enter`))
+    await page.goto(at)
+    expect((await frame).status()).toBeLessThan(400)
+  } else {
+    await page.goto(at)
+    await expect(page.getByText('Open this in Chrome or Edge')).toBeVisible()
+    await expect(page.locator('iframe')).toHaveCount(0)
+  }
 
   // Straight in a tab, even with a good pass, is refused.
   const direct = await page.goto(`${w.locked}/`)
@@ -163,9 +167,13 @@ test('it opens only for its owner, only in the frame, and only where it can be l
 
   const other = await browser.newContext()
   const p = await other.newPage()
-  expect((await p.goto(at))!.status()).toBe(404)
+  // A visitor gets the site's own answer to an address it doesn't know.
+  await p.goto(at)
+  await expect(p.locator('iframe')).toHaveCount(0)
+  await expect(p.getByText('Open this in')).toHaveCount(0)
   await p.goto(w.invite('someone-else@example.com', 'Bo'))
-  await p.getByRole('button', { name: 'Start editing' }).click()
+  await p.getByRole('button', { name: 'Sign in' }).click()
+  await p.getByRole('button', { name: 'Edit the site' }).click()
   await p.waitForURL(`${w.app}/`)
   expect((await p.goto(at))!.status()).toBe(404)
   await other.close()
