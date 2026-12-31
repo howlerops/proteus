@@ -1,0 +1,11 @@
+node_modules/
+target/
+dist/
+dist-*/
+.live-edit/
+.turbo/
+*.log
+.DS_Store
+.env*
+playwright-report/
+test-results/
