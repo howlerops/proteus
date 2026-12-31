@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { confines, type World, world } from '../fixture.ts'
-import { cookie, send } from './client.ts'
+import { send, signIn } from './client.ts'
 
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
 const manifest = JSON.parse(readFileSync(join(import.meta.dirname, '../../examples/workshop/apps/web/dist-live-edit.manifest.json'), 'utf8')) as { id: string; files: string[] }
@@ -18,10 +18,7 @@ after(() => w.close())
 let people = 0
 async function editor() {
   const email = `a${people++}@example.com`
-  const token = new URL(w.invite(email, 'Ana')).searchParams.get('token')!
-  const own = await send(`${w.gate}/signin`, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `token=${token}` })
-  const into = await send(own.headers.location!, { method: 'POST', headers: { ...FORM, origin: w.gate } })
-  const [gate, app] = [cookie(own), cookie(into)]
+  const { gate, app } = await signIn(send, w, w.invite(email, 'Ana'))
   const api = async (op: string, body: object = {}) => {
     const r = await send(`${w.app}/__live/api/${op}`, { method: 'POST', headers: { cookie: app, origin: w.app, 'content-type': 'application/json' }, body: JSON.stringify({ build: manifest.id, ...body }) })
     return { status: r.status, ...(JSON.parse(r.text || '{}') as { id: number; error?: string; state: { version: number; asks: Ask[]; changes: { id: number }[] } }) }
