@@ -412,25 +412,39 @@ pub async fn file(root: &Path, url: &str) -> Option<Response> {
 /// For trying things out on one machine. A real site keeps its own front door.
 async fn proxy(to: String, req: Request) -> Reply {
     let (parts, body) = req.into_parts();
-    let body = to_bytes(body, 4 * 1024 * 1024).await?;
-    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
-    let pick = |n: header::HeaderName| parts.headers.get(n).cloned();
-    let (auth, kind) = (pick(header::AUTHORIZATION), pick(header::CONTENT_TYPE));
-    let (status, kind, bytes) = blocking(move || {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-        let mut r = agent.post(format!("{to}{path}"));
-        if let Some(a) = auth {
-            r = r.header("authorization", a.as_bytes());
+    let body = to_bytes(body, 16 * 1024 * 1024).await?;
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let hop = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "keep-alive", "te", "trailer", "accept-encoding"];
+    let mut out = axum::http::Request::builder().method(parts.method).uri(format!("{to}{path}"));
+    for (k, v) in parts.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str())) {
+        // The app's API has no business seeing the editor's cookie.
+        let v = if k == header::COOKIE { HeaderValue::from_str(&without_ours(v.to_str().unwrap_or("")))? } else { v.clone() };
+        if !v.is_empty() {
+            out = out.header(k, v);
         }
-        if let Some(k) = kind {
-            r = r.header("content-type", k.as_bytes());
-        }
-        let mut res = r.send(&body[..])?;
-        let kind = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
-        Ok((res.status().as_u16(), kind, res.body_mut().read_to_vec()?))
+    }
+    let out = out.body(body.to_vec())?;
+    let (head, bytes) = blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).allow_non_standard_methods(true).build().into();
+        let (head, mut body) = agent.run(out)?.into_parts();
+        Ok((head, body.with_config().limit(64 * 1024 * 1024).read_to_vec()?))
     })
     .await?;
-    Ok((StatusCode::from_u16(status)?, [(header::CONTENT_TYPE, kind)], bytes).into_response())
+    let mut res = Response::new(Body::from(bytes));
+    *res.status_mut() = head.status;
+    for (k, v) in head.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str()) && *k != header::CONTENT_ENCODING) {
+        res.headers_mut().append(k, v.clone());
+    }
+    Ok(res)
+}
+
+fn without_ours(cookies: &str) -> String {
+    cookies
+        .split(';')
+        .map(str::trim)
+        .filter(|c| !["live=", "live-gate=", "__Host-live=", "__Host-live-gate="].iter().any(|n| c.starts_with(n)))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 // ---- the gate's own address ----

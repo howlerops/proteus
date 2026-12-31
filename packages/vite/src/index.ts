@@ -74,8 +74,10 @@ export function live(options: Options = {}): Plugin[] {
       },
       resolveId: {
         order: 'pre',
-        handler(id) {
+        handler(id, importer) {
           if (id === RUNTIME) return RUNTIME_FILE
+          // One React on the page: the app's, wherever this plugin was installed.
+          if (importer === RUNTIME_FILE && /^react(\/|$)/.test(id)) return this.resolve(id, join(config.root, 'index.html'), { skipSelf: true })
         },
       },
       transform: {

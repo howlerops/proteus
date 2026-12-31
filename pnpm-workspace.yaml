@@ -3,5 +3,6 @@ packages:
   - examples/workshop/apps/*
   - examples/workshop/packages/*
   - examples/workshop/api
+  - demo
   - e2e
 onlyBuiltDependencies: []

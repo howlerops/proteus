@@ -11,7 +11,8 @@
     "build": "pnpm build:core && pnpm --filter './packages/*' build",
     "example": "pnpm --filter @workshop/notices build && pnpm --filter @workshop/web build && pnpm --filter @workshop/web build:editor",
     "test": "node --test 'packages/*/test/*.test.ts'",
-    "check": "pnpm -r check"
+    "check": "pnpm -r check",
+    "demo": "pnpm --filter @howlerops/proteus-demo build"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

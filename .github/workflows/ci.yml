@@ -46,6 +46,7 @@ jobs:
           key: web-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: pnpm build
       - run: pnpm example
+      - run: pnpm demo
       - run: pnpm check
       - run: pnpm test
       - run: cargo build --locked -p proteus-gate
