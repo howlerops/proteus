@@ -1,4 +1,6 @@
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import { join } from 'node:path'
 
 export interface Answer {
   status: number
@@ -37,3 +39,14 @@ export async function signIn(ask: Send, at: { app: string; gate: string }, link:
   return { token, pass, own, into, gate, app: cookie(into) }
 }
 export const freshPass = async (ask: Send, gate: string, c: string) => /name="pass" value="([^"]+)"/.exec((await ask(`${gate}/`, { headers: { accept: 'text/html', cookie: c } })).text)?.[1]
+
+/** Changes someone's sessions on disk, to move their clocks. */
+export function ageSessions(data: string, email: string, change: (s: { ends: number; idle: number; turned: number; door: string }) => void) {
+  const dir = join(data, 'sessions')
+  for (const f of readdirSync(dir)) {
+    const s = JSON.parse(readFileSync(join(dir, f), 'utf8'))
+    if (s.email !== email) continue
+    change(s)
+    writeFileSync(join(dir, f), JSON.stringify(s))
+  }
+}

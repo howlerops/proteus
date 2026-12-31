@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import { extname, join } from 'node:path'
 import { Editor, expect, test } from '../helpers.ts'
+import { ageSessions } from '../rules/client.ts'
 
 const heading = (page: import('@playwright/test').Page) => page.getByRole('heading', { level: 1 })
 const built = join(import.meta.dirname, '../../examples/workshop/apps/web/dist-live-edit')
@@ -151,6 +152,37 @@ test('going back after being taken off the list doesn’t bring the editor back'
   await page.goBack()
   await expect(page.locator('live-edit')).toHaveCount(0, { timeout: 4000 })
   await expect(heading(page)).toHaveText('Todays jobs')
+})
+
+test('the cookie is swapped while a page is open, and a copy of the old one ends it', async ({ editor: e, page, w, person, context, playwright }) => {
+  const live = async () => (await context.cookies(w.app)).find((c) => c.name === 'live')!.value
+  const copied = await live()
+  ageSessions(w.data, person, (s) => (s.turned -= 6 * 60))
+  await e.on()
+  await e.change(heading(page), 'Only for me')
+  await expect.poll(live).not.toBe(copied)
+  await expect(e.ui.getByRole('button', { name: /^Changes/ })).toBeVisible()
+  ageSessions(w.data, person, (s) => (s.turned -= 61))
+  const thief = await playwright.request.newContext({ extraHTTPHeaders: { cookie: `live=${copied}` } })
+  expect(await (await thief.get(w.app)).text()).not.toContain('__live')
+  await expect(page.locator('live-edit')).toHaveCount(0, { timeout: 4000 })
+  await thief.dispose()
+})
+
+test('near the end it says so, and one press keeps going with the page left as it is', async ({ editor: e, page, w, person }) => {
+  await e.on()
+  await e.change(heading(page), 'Still here')
+  ageSessions(w.data, person, (s) => s.door === 'app' && (s.ends = Math.floor(Date.now() / 1000) + 300))
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  await expect(e.toast).toContainText('Editing stops in a few minutes')
+  await e.shot('ending')
+  const [tab] = await Promise.all([page.context().waitForEvent('page'), e.toast.getByRole('link', { name: 'Keep going' }).click()])
+  await tab.getByRole('button', { name: 'Edit the site' }).click()
+  await expect(tab.locator('live-edit').getByRole('button', { name: 'Edit page' })).toBeVisible()
+  await tab.close()
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  await expect(e.toast).not.toContainText('Editing stops')
+  await expect(heading(page)).toHaveText('Still here')
 })
 
 test('a site’s own worker can’t keep the editor for the next person', async ({ page, w, person, context }, info) => {

@@ -1,5 +1,7 @@
-//! Who is asking. A cookie is a random name for a session kept here, so it can't be made up, and ending
-//! the session or taking the person off the list works on the very next request.
+//! Who is asking. A cookie names a session kept here, so it can't be made up, and ending the session or
+//! taking the person off the list works on the very next request. While someone works, the cookie is
+//! swapped for a new one every few minutes. An old one coming back means there are two copies, so
+//! everything that person has open ends.
 
 use std::{
     collections::HashMap,
@@ -37,6 +39,12 @@ struct Session {
     ends: u64,
     /// Ends then if it isn't used.
     idle: u64,
+    /// How many times the browser has moved on to a new cookie, and when it last did.
+    turn: u64,
+    turned: u64,
+    /// The session on the gate's address that opened this one. Working in the app keeps that going too.
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 /// Which address a cookie is for. The app's own code can use the app cookie, so it opens fewer doors.
@@ -63,8 +71,15 @@ impl Door {
     }
 }
 
-const HOURS: u64 = 8;
-const IDLE_MINUTES: u64 = 60;
+/// The app's cookie is within reach of more code, so it lasts less. A press of a button on the gate's
+/// page starts it again.
+const APP_HOURS: u64 = 2;
+const GATE_HOURS: u64 = 8;
+const IDLE_MINUTES: u64 = 30;
+/// How old a cookie gets before the next one is handed out.
+const TURN_MINUTES: u64 = 5;
+/// Requests that left just before the browser got its new cookie still count this long, in seconds.
+const OVERLAP: u64 = 60;
 const INVITE_MINUTES: u64 = 15;
 /// How long the button on the gate's page works.
 const PASS_MINUTES: u64 = 10;
@@ -77,10 +92,13 @@ pub struct Auth {
     passes: Mutex<HashMap<String, Pass>>,
     /// The same for a preview's address, by preview.
     tickets: Mutex<HashMap<String, (String, u64)>>,
+    /// Held while a session's file is changed.
+    turning: Mutex<()>,
 }
 
 struct Pass {
     who: Person,
+    parent: Option<String>,
     epoch: String,
     ends: u64,
 }
@@ -126,7 +144,7 @@ impl Auth {
             write_private(&file, &b)?;
         }
         let key = fs::read(&file)?.try_into().ok().context("the key file is damaged")?;
-        Ok(Self { key, dir: dir.into(), app: app.into(), passes: Mutex::default(), tickets: Mutex::default() })
+        Ok(Self { key, dir: dir.into(), app: app.into(), passes: Mutex::default(), tickets: Mutex::default(), turning: Mutex::default() })
     }
     /// The same, for a folder a gate has already used. A mistyped folder must not look like an empty list.
     pub fn existing(dir: &Path, app: &str) -> Result<Self> {
@@ -190,15 +208,32 @@ impl Auth {
         self.people().into_iter().find(|p| p.email == email)
     }
 
+    /// A cookie is the session's name, a turn, and proof that both came from here.
+    fn cookie(&self, id: &str, turn: u64) -> String {
+        format!("{id}.{turn}.{}", B64.encode(self.mac(&format!("cookie\n{id}\n{turn}")).finalize().into_bytes()))
+    }
+    fn open_cookie<'a>(&self, cookie: &'a str) -> Option<(&'a str, u64)> {
+        let mut parts = cookie.splitn(3, '.');
+        let (id, turn, mac) = (parts.next()?, parts.next()?.parse().ok()?, parts.next()?);
+        self.mac(&format!("cookie\n{id}\n{turn}")).verify_slice(&B64.decode(mac).ok()?).ok()?;
+        Some((id, turn))
+    }
+    /// Only a hash is kept, so reading this folder doesn't give anyone a cookie.
+    fn session_name(cookie: &str) -> String {
+        digest(cookie.split('.').next().unwrap_or(""))
+    }
     fn session_file(&self, cookie: &str) -> PathBuf {
-        // Only a hash is kept, so reading this folder doesn't give anyone a cookie.
-        self.dir.join("sessions").join(digest(cookie))
+        self.dir.join("sessions").join(Self::session_name(cookie))
     }
 
     /// The value of a new cookie, and how long it can last in seconds.
     pub fn session(&self, who: &Person, door: Door) -> Result<(String, u64)> {
+        self.child_session(who, door, None)
+    }
+    pub fn child_session(&self, who: &Person, door: Door, parent: Option<String>) -> Result<(String, u64)> {
         self.sweep();
-        let (cookie, life) = (random(), HOURS * 3600);
+        let life = 3600 * if door == Door::App { APP_HOURS } else { GATE_HOURS };
+        let cookie = self.cookie(&random(), 0);
         let s = Session {
             email: who.email.clone(),
             since: who.since.clone(),
@@ -207,26 +242,71 @@ impl Auth {
             door: door.tag().into(),
             ends: now() + life,
             idle: now() + IDLE_MINUTES * 60,
+            turn: 0,
+            turned: now(),
+            parent,
         };
         write_private(&self.session_file(&cookie), &serde_json::to_vec(&s)?)?;
         Ok((cookie, life))
     }
 
-    /// `used` is false for a page that is only keeping watch, so an open tab doesn't stay signed in all day.
-    pub fn check(&self, cookie: &str, door: Door, used: bool) -> Option<Person> {
-        let file = self.session_file(cookie);
-        let mut s: Session = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;
+    fn read_session(&self, file: &Path, door: Door) -> Option<(Session, Person)> {
+        let s: Session = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
         if s.door != door.tag() || s.app != self.app || s.ends <= now() || s.idle <= now() {
             return None;
         }
         let who = self.person(&s.email).filter(|p| p.since == s.since && self.epoch(&p.email) == s.epoch)?;
+        Some((s, who))
+    }
+
+    /// Whether the session behind a cookie that was already checked is still going.
+    pub fn still(&self, cookie: &str, door: Door) -> bool {
+        self.open_cookie(cookie).is_some() && self.read_session(&self.session_file(cookie), door).is_some()
+    }
+
+    /// Seconds until a session ends whatever happens.
+    pub fn left(&self, cookie: &str, door: Door) -> u64 {
+        self.read_session(&self.session_file(cookie), door).map_or(0, |(s, _)| s.ends.saturating_sub(now()))
+    }
+
+    /// `used` is false for a page that is only keeping watch, so an open tab doesn't stay signed in all day.
+    pub fn check(&self, cookie: &str, door: Door, used: bool) -> Option<Person> {
+        let (_, turn) = self.open_cookie(cookie)?;
+        let file = self.session_file(cookie);
+        let _held = self.turning.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut s, who) = self.read_session(&file, door)?;
+        let mut changed = false;
+        if turn == s.turn + 1 {
+            (s.turn, s.turned, changed) = (turn, now(), true);
+        } else if turn + 1 == s.turn && now() <= s.turned + OVERLAP {
+        } else if turn != s.turn {
+            eprintln!("an old copy of {}'s cookie came back, so they were signed out everywhere", who.email);
+            let _ = self.sign_out(&who.email);
+            return None;
+        }
         let idle = now() + IDLE_MINUTES * 60;
         // Not on every request, and never for one that was ended in the meantime.
-        if used && idle > s.idle + 60 && file.exists() {
-            s.idle = idle;
+        if used && idle > s.idle + 60 {
+            (s.idle, changed) = (idle, true);
+            if let Some(p) = s.parent.as_ref().map(|p| self.dir.join("sessions").join(p))
+                && let Some((mut p2, _)) = self.read_session(&p, Door::Gate)
+            {
+                p2.idle = idle;
+                let _ = write_private(&p, &serde_json::to_vec(&p2).ok()?);
+            }
+        }
+        if changed && file.exists() {
             let _ = write_private(&file, &serde_json::to_vec(&s).ok()?);
         }
         Some(who)
+    }
+
+    /// The cookie to hand out next, once this one has been in use for a while. It's the same one however
+    /// many answers carry it, and the old one works until the browser first uses it.
+    pub fn renew(&self, cookie: &str, door: Door) -> Option<(String, u64)> {
+        let (id, turn) = self.open_cookie(cookie)?;
+        let (s, _) = self.read_session(&self.session_file(cookie), door)?;
+        (turn == s.turn && now() >= s.turned + TURN_MINUTES * 60).then(|| (self.cookie(id, turn + 1), s.ends.saturating_sub(now())))
     }
 
     pub fn epoch(&self, email: &str) -> String {
@@ -253,12 +333,12 @@ impl Auth {
         let _ = self.each_session(|s| s.ends <= now() || s.idle <= now());
     }
 
-    /// A token for forms, tied to the cookie it was shown with.
+    /// A token for forms, tied to the session it was shown to.
     pub fn form_token(&self, cookie: &str) -> String {
-        B64.encode(self.mac(&format!("form\n{cookie}")).finalize().into_bytes())
+        B64.encode(self.mac(&format!("form\n{}", Self::session_name(cookie))).finalize().into_bytes())
     }
     pub fn check_form(&self, cookie: &str, token: &str) -> bool {
-        B64.decode(token).is_ok_and(|t| self.mac(&format!("form\n{cookie}")).verify_slice(&t).is_ok())
+        B64.decode(token).is_ok_and(|t| self.mac(&format!("form\n{}", Self::session_name(cookie))).verify_slice(&t).is_ok())
     }
 
     /// A sign-in link's secret. Only its hash is kept, and it works once.
@@ -291,11 +371,15 @@ impl Auth {
         who
     }
 
-    pub fn pass(&self, who: &Person) -> String {
+    /// `cookie` is the one on the gate's address that this was asked for with.
+    pub fn pass(&self, who: &Person, cookie: &str) -> String {
         let token = random();
         let mut all = self.passes.lock().expect("no panics while held");
         all.retain(|_, p| p.ends > now());
-        all.insert(digest(&token), Pass { who: who.clone(), epoch: self.epoch(&who.email), ends: now() + PASS_MINUTES * 60 });
+        all.insert(
+            digest(&token),
+            Pass { who: who.clone(), parent: Some(Self::session_name(cookie)), epoch: self.epoch(&who.email), ends: now() + PASS_MINUTES * 60 },
+        );
         token
     }
 
@@ -312,10 +396,12 @@ impl Auth {
         (ends > now()).then_some(preview)
     }
 
-    pub fn use_pass(&self, token: &str) -> Option<Person> {
+    /// A new session for the app's address.
+    pub fn use_pass(&self, token: &str) -> Option<(String, u64)> {
         let p = self.passes.lock().expect("no panics while held").remove(&digest(token))?;
         let still = p.ends > now() && self.epoch(&p.who.email) == p.epoch;
-        still.then(|| self.person(&p.who.email))?.filter(|x| x.since == p.who.since)
+        let who = still.then(|| self.person(&p.who.email))?.filter(|x| x.since == p.who.since)?;
+        self.child_session(&who, Door::App, p.parent).ok()
     }
 }
 
@@ -382,6 +468,72 @@ mod tests {
         assert!(idle() > now() + 1000);
     }
 
+    /// Moves a session's clock back.
+    fn age(a: &Auth, cookie: &str, secs: u64) {
+        let file = a.session_file(cookie);
+        let mut s: Session = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        s.turned -= secs;
+        fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_working_browser_moves_on_to_new_cookies() {
+        let (_d, a, p) = auth();
+        let (c0, _) = a.session(&p, Door::App).unwrap();
+        assert!(a.renew(&c0, Door::App).is_none(), "too soon");
+        age(&a, &c0, 6 * 60);
+        let (c1, _) = a.renew(&c0, Door::App).unwrap();
+        assert_eq!(a.renew(&c0, Door::App).unwrap().0, c1, "answers that cross give the same one");
+        // An answer that never arrived does no harm: the old one goes on.
+        assert!(a.check(&c0, Door::App, true).is_some());
+        assert!(a.check(&c1, Door::App, true).is_some());
+        assert!(a.check(&c0, Door::App, true).is_some(), "a request that left a moment before");
+        assert!(a.renew(&c0, Door::App).is_none());
+        assert!(a.check(&c1, Door::App, true).is_some());
+        // Nobody can work out the next one, or skip ahead.
+        let id = c1.split('.').next().unwrap();
+        assert!(a.check(&format!("{id}.2.{}", c1.rsplit('.').next().unwrap()), Door::App, true).is_none());
+        assert!(a.check(&c1, Door::App, true).is_some());
+    }
+
+    #[test]
+    fn two_copies_of_a_cookie_end_both() {
+        let (_d, a, p) = auth();
+        let (copied, _) = a.session(&p, Door::App).unwrap();
+        let (other, _) = a.session(&p, Door::Gate).unwrap();
+        age(&a, &copied, 6 * 60);
+        // Whoever moves on first, the owner or the thief, the other one is left with an old copy.
+        let (next, _) = a.renew(&copied, Door::App).unwrap();
+        assert!(a.check(&next, Door::App, true).is_some());
+        age(&a, &next, 61);
+        assert!(a.check(&copied, Door::App, true).is_none());
+        assert!(a.check(&next, Door::App, true).is_none() && a.check(&other, Door::Gate, true).is_none());
+    }
+
+    #[test]
+    fn working_in_the_app_keeps_the_way_to_send_open() {
+        let (_d, a, p) = auth();
+        let (g, _) = a.session(&p, Door::Gate).unwrap();
+        let (c, life) = a.use_pass(&a.pass(&p, &g)).unwrap();
+        assert!(life <= 2 * 3600);
+        let set = |cookie: &str| {
+            let file = a.session_file(cookie);
+            let mut s: Session = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            s.idle = now() + 100;
+            fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+        };
+        let idle = |cookie: &str| serde_json::from_slice::<Session>(&fs::read(a.session_file(cookie)).unwrap()).unwrap().idle;
+        set(&g);
+        set(&c);
+        a.check(&c, Door::App, false).unwrap();
+        assert!(idle(&g) <= now() + 100, "an open tab isn't work");
+        a.check(&c, Door::App, true).unwrap();
+        assert!(idle(&g) > now() + 1000);
+        // It keeps a session going. It never brings one back.
+        a.sign_out(&p.email).unwrap();
+        assert!(a.check(&c, Door::App, true).is_none() && a.check(&g, Door::Gate, true).is_none());
+    }
+
     #[test]
     fn removing_someone_ends_everything_for_good() {
         let (_d, a, p) = auth();
@@ -417,11 +569,11 @@ mod tests {
         assert_eq!(a.peek(&t).unwrap().name, "Ana");
         assert!(a.accept(&t).is_some());
         assert!(a.peek(&t).is_none() && a.accept(&t).is_none());
-        let p = a.pass(&who);
+        let p = a.pass(&who, "");
         assert!(a.use_pass(&p).is_some());
         assert!(a.use_pass(&p).is_none());
         assert!(a.invite("bob@example.com").is_err());
-        let p = a.pass(&who);
+        let p = a.pass(&who, "");
         assert!(a.passes.lock().unwrap().values().all(|p| p.ends <= now() + 10 * 60));
         a.passes.lock().unwrap().values_mut().for_each(|p| p.ends = now());
         assert!(a.use_pass(&p).is_none(), "a pass is good for 10 minutes");
@@ -437,10 +589,10 @@ mod tests {
     #[test]
     fn signing_out_or_removal_also_ends_what_was_on_its_way() {
         let (_d, a, who) = auth();
-        let (p, t) = (a.pass(&who), a.invite("ana@example.com").unwrap());
+        let (p, t) = (a.pass(&who, ""), a.invite("ana@example.com").unwrap());
         a.sign_out("ana@example.com").unwrap();
         assert!(a.use_pass(&p).is_none() && a.accept(&t).is_none());
-        let p = a.pass(&who);
+        let p = a.pass(&who, "");
         a.remove_person("ana@example.com").unwrap();
         a.add_person("ana@example.com", "Ana").unwrap();
         assert!(a.use_pass(&p).is_none());

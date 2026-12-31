@@ -292,12 +292,16 @@ export function start(runtime: Runtime, gate: Transport): void {
     bar.replaceChildren(changes, ...(ask ? [h('i'), ask] : []), h('i'), button(icon('x'), stop, 'icon', 'Stop editing'))
   }
 
+  /** The last ten minutes. A press on the gate's page starts it again, with this page left as it is. */
+  const ending = () => state.left !== undefined && !!state.home && state.left < 600
+  let soon: ReturnType<typeof setTimeout> | undefined
   function drawToast() {
     const c = find(last)
     const news = asks().find((a) => a.step === 'ready') ?? asks().find((a) => a.step === 'working')
-    toast.hidden = open || !!picked || !!asking || !(note || (on && (c || news || !waiting().length)))
+    toast.hidden = open || !!picked || !!asking || !(note || ending() || (on && (c || news || !waiting().length)))
     if (toast.hidden) return
     if (note) toast.replaceChildren(h('span', { class: 'err' }, note), button(icon('x'), () => ((note = undefined), draw()), 'sm icon quiet', 'Dismiss'))
+    else if (ending()) toast.replaceChildren(h('span', {}, 'Editing stops in a few minutes.'), h('a', { class: 'button sm quiet', href: state.home!, target: '_blank', rel: 'noopener' }, 'Keep going'))
     else if (c) toast.replaceChildren(h('span', {}, c.cold ? `${say(c)}. You'll see it once it's live.` : say(c)), ...(c.cold ? [] : [button(without === c.id ? 'After' : 'Before', () => peek(c.id), 'sm quiet')]), button('Undo', () => undo(c.id), 'sm quiet'))
     else if (news) toast.replaceChildren(h('span', {}, news.step === 'ready' ? `Ready to look at: ${news.text}` : `Working on it: ${news.text}`), ...(news.step === 'ready' ? [button('See it', () => ((open = true), draw()), 'sm quiet')] : []))
     else toast.replaceChildren(h('span', {}, 'Tap anything to change it'))
@@ -464,12 +468,17 @@ export function start(runtime: Runtime, gate: Transport): void {
   addEventListener('scroll', place, { capture: true, passive: true })
   addEventListener('resize', place)
   visualViewport?.addEventListener('resize', place)
+  const remind = () => {
+    clearTimeout(soon)
+    if (state.left && state.left >= 600) soon = setTimeout(() => void refresh(), (state.left - 595) * 1000)
+  }
   // Sent, undone or answered in another window.
   const refresh = async () => {
     if (busy) return
     const next = await gate.state().catch((e) => void (e instanceof Gone && leave()))
     if (!next) return
     state = next
+    remind()
     if (applied !== state.version && without === undefined) await patch().catch(() => {})
     // Redrawing a box someone is typing in would take the words and the keyboard away.
     if (picked || asking) drawBar(), drawToast(), place()
@@ -488,6 +497,7 @@ export function start(runtime: Runtime, gate: Transport): void {
       draw()
       void gate.gone?.().then(leave)
       watch()
+      remind()
     },
     (e) => (e instanceof Gone ? leave() : host.remove()),
   )

@@ -89,7 +89,9 @@ pub fn router(gate: G) -> Router {
             if origin::is(&gate.app_origin, host) {
                 app(gate, editor, req).await.into_response()
             } else if origin::is(&gate.gate_origin, host) {
+                let cookie = gate.cookie(req.headers(), Door::Gate);
                 let mut res = own.oneshot(req).await.into_response();
+                gate.turn(cookie, Door::Gate, &mut res);
                 let h = res.headers_mut();
                 let app = &gate.app_origin;
                 // Nothing runs here, nothing frames it, and its forms only post back to it or open the app.
@@ -131,8 +133,10 @@ fn private(h: &mut HeaderMap) {
 async fn app(g: G, editor: Router, req: Request) -> Reply {
     let live = req.uri().path().starts_with("/__live/");
     let who = g.editing(&req);
+    let cookie = who.as_ref().and_then(|_| g.cookie(req.headers(), Door::App));
     if live && who.is_some() {
         let mut res = editor.oneshot(req).await.into_response();
+        g.turn(cookie, Door::App, &mut res);
         private(res.headers_mut());
         res.headers_mut().insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
         return Ok(res);
@@ -186,6 +190,15 @@ impl Gate {
     fn set_cookie(&self, door: Door, value: &str, life: u64) -> String {
         let secure = if self.secure() { "; Secure" } else { "" };
         format!("{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={life}{secure}", door.cookie(self.secure()))
+    }
+    /// Hands out the next cookie with an answer, when it's time. Never over one the answer sets itself.
+    fn turn(&self, cookie: Option<String>, door: Door, res: &mut Response) {
+        if !res.headers().contains_key(header::SET_COOKIE)
+            && let Some((value, life)) = cookie.and_then(|c| self.auth.renew(&c, door))
+            && let Ok(v) = HeaderValue::from_str(&self.set_cookie(door, &value, life))
+        {
+            res.headers_mut().insert(header::SET_COOKIE, v);
+        }
     }
     fn desk(&self) -> Desk<'_, Snapshot> {
         Desk { build: &self.build, base: &self.base, policy: &self.policy }
@@ -246,6 +259,7 @@ impl Gate {
             "asks": list.asks.iter().map(Ask::view).collect::<Vec<_>>(),
             "looks": self.policy.looks,
             "send": self.target.as_ref().map(|_| format!("{}/send", self.gate_origin)),
+            "home": self.gate_origin,
             "local": self.local,
         })
     }
@@ -330,7 +344,7 @@ async fn overlay_js(State(g): State<G>) -> Response {
 async fn alive(State(g): State<G>, headers: HeaderMap) -> StatusCode {
     let Some(cookie) = g.cookie(&headers, Door::App) else { return StatusCode::NOT_FOUND };
     for _ in 0..25 {
-        if g.auth.check(&cookie, Door::App, false).is_none() {
+        if !g.auth.still(&cookie, Door::App) {
             return StatusCode::NOT_FOUND;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -386,12 +400,13 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     let run = move |f: Work| async move {
         blocking(move || {
             g.with_list(&who, |l| {
-                if g.auth.check(&cookie, Door::App, false).is_none() {
+                if !g.auth.still(&cookie, Door::App) {
                     return Ok(Err(String::new()));
                 }
                 Ok(match f(&g, l)? {
                     Ok(mut v) => {
                         v["state"] = g.state(&who, l);
+                        v["state"]["left"] = json!(g.auth.left(&cookie, Door::App));
                         Ok(v)
                     }
                     Err(e) => Err(e),
@@ -492,8 +507,7 @@ async fn look(State(g): State<G>, axum::extract::Path(id): axum::extract::Path<u
 /// Opens the editor, for a form on the gate's own page. A link or form from anyone else doesn't count,
 /// or they could sign a visitor in as themselves. Any miss looks like a missing page.
 fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
-    let who = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
-    let (value, life) = g.auth.session(&who, Door::App).ok()?;
+    let (value, life) = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
     // A page that moves on by itself, not a redirect: the browser would still count the gate as the
     // one asking for the next page, and a site's own service worker can't pass such a request on as ours.
     let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Opening the site</title><link rel=\"icon\" href=\"data:,\"><p><a href=\"/\">Open the site</a></p></html>";
@@ -683,12 +697,13 @@ fn nothing() -> Response {
 }
 
 async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
+    let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
     let Some(who) = g.who(&headers, Door::Gate) else { return Ok(nothing()) };
     let list = {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
     };
-    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, &g.app_origin, &g.auth.pass(&who))).into_response())
+    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, &g.app_origin, &g.auth.pass(&who, &cookie))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -783,7 +798,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
             }
             let Some(target) = &g.target else { return Ok(Err(Stop("Sending isn't set up here.".into()))) };
             let views = g.desk().views(&l.set);
-            let still = || g.auth.check(&cookie2, Door::Gate, false).is_some();
+            let still = || g.auth.still(&cookie2, Door::Gate);
             match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, l, &pick, &views, &who, &still) {
                 Ok(done) => {
                     for c in l.set.changes.iter_mut().filter(|c| pick.contains(&c.id) && c.sent.is_none()) {
@@ -810,7 +825,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
     .await;
     match out {
         Ok(Ok((n, url))) => Ok(view::page("Sent", view::sent(n, url.as_deref(), &g.app_origin)).into_response()),
-        _ if g.auth.check(&cookie, Door::Gate, false).is_none() => Ok(nothing()),
+        _ if !g.auth.still(&cookie, Door::Gate) => Ok(nothing()),
         Ok(Err(stop)) => review(g, who, cookie, Some(pick), Some(stop.0)).await,
         Err(e) => {
             eprintln!("send failed: {e:#}");

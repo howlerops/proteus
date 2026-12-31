@@ -48,6 +48,9 @@ export interface State {
   /** Where Send happens. It is on the gate's own address, out of this page's reach. */
   send: string | null
   local: boolean
+  /** Seconds until this page has to be opened again from the gate's own, and where that is. */
+  left?: number
+  home?: string
   /** Whether an AI agent is set up here. */
   ask?: boolean
   asks?: Ask[]

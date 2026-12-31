@@ -8,7 +8,7 @@ Four rules. Each fails closed: a mistake gives no editor, never one too many.
 
 1. **Off unless asked for twice.** A normal build holds nothing of the editor. An editor build needs both `--mode live-edit` and `PROTEUS_EDITOR_BUILD=yes`. One alone, a misspelling, a second copy of the plugin, a source map or an output folder that could mix with the normal build stops it. Its pages are named so that no web server shows them, its scripts won't start without the gate, and `proteus-gate trace` fails a pipeline on any sign of it.
 2. **The gate decides, on every request.** Nothing in the page counts: no address, storage, script or plugin option. The build's own files, the person's changes and every edit need a session the gate issued, asked for by the page itself.
-3. **Named people only.** The list starts empty. A session lasts 8 hours at most and ends after one idle hour. `proteus-gate remove` works on the next request, stops a Send that is under way, and takes the toolbar off an open page within about a second.
+3. **Named people only.** The list starts empty. Signing in lasts 2 hours on the site and 8 on the gate's own page, and both end after 30 minutes without work. While someone works, their cookie is swapped for a new one every 5 minutes. `proteus-gate remove` works on the next request, stops a Send that is under way, and takes the toolbar off an open page within about a second.
 4. **Everyone else gets what a missing file gives:** the same status, headers and body. The gate's own address says "Nothing here" without a good link.
 
 ### Attacks run
@@ -20,6 +20,7 @@ By the author, and then by a separate reviewer who was given the code and the fo
 | Cookies that are forged, cut, swapped between the two addresses, expired, idle, copied after sign-out, or made by a staging gate | No editor. Sessions are kept on the gate, so there's nothing to forge |
 | Sign-in links and passes used twice, late, after a removal, or from another site to sign a visitor in | Refused. *Got through at first:* an editor could sign a visitor in from a page of their own, and a pass outlived signing out |
 | Someone removed mid-session: open page, back button, held-open request, a Send under way | Ends at once. *Got through at first:* the held request, the Send, and a mistyped `remove` that said nothing |
+| A cookie copied off an editor's device | Whichever of the two moves on first, the other's copy is then an old one. When it comes back, that person is signed out everywhere and the log says so. The site's cookie can't press Send: that takes another one, on another site |
 | A shared cache, a cache that ignores its rules, and a site's own service worker | Editor answers are never to be kept, workers are cleared out, and a visitor who is sent an editor's page gets no toolbar. `probe` catches a cache that breaks the rules. *Got through at first:* the probe itself filled such a cache |
 | The editor build put online, over the normal one, renamed, in part, or compressed | Not served, and found by `trace`. *Got through at first:* files written over the site while the gate ran, and compressed ones |
 | The plugin added twice, misconfigured, or with the bundler's own output settings | Stops. *Got through at first:* the bundler's folder and source map settings, and pages added by other plugins |
@@ -33,10 +34,11 @@ By the author, and then by a separate reviewer who was given the code and the fo
 - **Your CDN or front server.** Proteus marks every editor answer `private, no-store`, and a CDN can be told to ignore that. Leave this site out of any "cache everything" rule, pass cookies and the `Host` and `Sec-Fetch-*` headers through, and run `proteus-gate probe` after each change there. If it fails, turn editing off and empty the cache.
 - **Your pipeline.** Run `proteus-gate trace dist` on every build before it goes online, and set `PROTEUS_EDITOR_BUILD` only in the job that makes the editor build.
 - **Two unrelated domains** for the app and the gate. The gate refuses to start with two names under one.
-- **The devices editors use.** Someone who copies a live session cookie off an editor's device can use it until it ends or they sign out.
+- **The devices editors use.** Someone who copies a cookie off an editor's device can use it until the editor's own browser next asks for something, which an open page does every half minute, once the cookie has been swapped. If the editor has stopped for the day, that can be up to 2 hours on the site, or 8 with the gate's cookie. Signing out ends it at once.
 
 ### Still open
 
+- A sign-in isn't tied to the device itself. Browsers are only starting to offer that. A second check at Send would need a second factor, such as a passkey, and there isn't one yet: Send checks again that the person is still on the list and signed in, when it's pressed and just before anything leaves.
 - Tested on real browser engines, on Linux. Not on a real phone, on Safari itself, or behind a real CDN.
 - A malicious *editor* who also has a hostile script on your site could give a visitor their own session, in browsers that don't yet know the `__Host-Http-` cookie prefix. The visitor would see that editor's private word changes and could not send anything.
 - Anyone who has been sent the editor's files has them. Taking someone off the list can't take back what their browser already loaded.
@@ -68,9 +70,10 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 
 | Threat | What stops it |
 | --- | --- |
-| The agent reads secrets on the gate's machine | It runs with a cleared environment, held by the Linux kernel (Landlock and seccomp) to a copy of the code, its own home folder and system files. The gate's data, tokens and repo are out of reach, and so are other programs on the machine: only the ports you list, over plain TCP. *Got through at first:* UDP, multipath TCP, and programs reached through a file, as Docker is The gate won't take requests on a machine that can't do this |
+| The agent reads secrets on the gate's machine | It runs with a cleared environment, held by the Linux kernel (Landlock and seccomp) to a copy of the code, its own home folder and system files. The gate's data, tokens and repo are out of reach, and so are other programs on the machine: only the ports you list, over plain TCP. *Got through at first:* UDP, multipath TCP, and programs reached through a file, as Docker is. A separate reviewer never got past this The gate won't take requests on a machine that can't do this |
 | The agent sees customers' data | It is told the request, the page's address, and the source lines of what was tapped and what's on screen. Never the text of records |
-| It runs commands, fetches pages or changes settings | It's offered no terminal and no file access through the gate. Of what it asks permission for, only reading, searching and changing files is allowed, once each time |
+| It keeps running, or uses up the machine | Everything it starts ends with the request, whatever group or session it moves to. Memory, programs, file sizes and disk have limits, and going over ends the request. *Got through at first:* the reviewer left a program running, and nothing limited memory |
+| It runs commands, fetches pages or changes settings | It's offered no terminal, and of what it asks permission for, only reading, searching and changing files is allowed, once each time. A hostile agent needn't ask, and can run programs inside its limits. The limits are what holds it |
 | It changes packages, build settings, pipelines or tests of the rules | Only source files under the app's own `src` folders are kept. Anything else fails the whole request |
 | Its code attacks the machine while being built | The build runs in a clean copy, held the same way, with no network |
 | Its code sends out what the page shows | It opens only in the locked preview: a third site, a sandboxed frame, no sign-in, and a browser rule that allows no connection except to the gate. Links, forms, new windows, images, sockets, WebRTC and speculative loading were each tried, with a control run that shows the same attempt working outside the lock |
@@ -79,7 +82,9 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 
 - The lock needs Chrome or Edge 152 or later. Other browsers are told so and shown nothing.
 - **The preview's token decides what an agent's code can show to the person looking.** Give it test data, or no more than every editor may see.
-- **The agent can reach the internet** on the ports you allow, and over UDP so that it can look up names, since it has to reach its model. The code it was given could be sent there. It holds nothing else.
+- **The agent can reach the internet** on the ports you allow, and on the one for looking up names, since it has to reach its model. The code it was given could be sent there. It holds nothing else.
+- **Its home folder stays** between one person's requests, since it holds their sign-in. An agent that was talked into something could leave notes there for that person's next request.
+- Two requests run at once unless you say otherwise, so two slow ones hold up everyone else for up to 10 minutes.
 - **The setup command isn't held.** It runs your own main branch.
 - Each person's agent is signed in from their own home folder on the gate. Whoever controls the gate's machine can read those sign-ins.
 - Tested with a scripted stand-in that does as it's told, good and bad. No real model has been used yet.

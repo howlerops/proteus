@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { gateBinary, type World, world } from '../fixture.ts'
-import { type Answer, freshPass, send, signIn } from './client.ts'
+import { ageSessions, type Answer, cookie, freshPass, send, signIn } from './client.ts'
 
 let w: World
 before(async () => void (w = await world({ port: 4700 })))
@@ -98,16 +98,7 @@ test('forged, swapped, cut and doubled cookies', async () => {
   assert.ok(!isEditor(await page(`xlive=${v}; live-=${v}`)))
 })
 
-/** Changes a session on disk, to move its clock. */
-function age(change: (s: { ends: number; idle: number }) => void, email: string) {
-  const dir = join(w.data, 'sessions')
-  for (const f of readdirSync(dir)) {
-    const s = JSON.parse(readFileSync(join(dir, f), 'utf8'))
-    if (s.email !== email) continue
-    change(s)
-    writeFileSync(join(dir, f), JSON.stringify(s))
-  }
-}
+const age = (change: Parameters<typeof ageSessions>[2], email: string) => ageSessions(w.data, email, change)
 
 test('expired and idle sessions', async () => {
   const past = Math.floor(Date.now() / 1000) - 1
@@ -118,6 +109,45 @@ test('expired and idle sessions', async () => {
   age((s) => (s.idle = past), f.email)
   assert.ok(!isEditor(await page(f.app)))
   assert.equal((await api('state', f.app)).status, 404)
+})
+
+test('cookies are swapped as someone works, and an old copy coming back ends every one of them', async () => {
+  const e = await editor()
+  const next = async (c: string) => (await api('state', c)).headers['set-cookie']?.[0]
+  assert.equal(await next(e.app), undefined)
+  age((s) => (s.turned -= 6 * 60), e.email)
+  const fresh = await next(e.app)
+  assert.match(fresh!, /HttpOnly; SameSite=Lax; Max-Age=/)
+  const swapped = fresh!.split(';')[0]!
+  assert.notEqual(swapped, e.app)
+  // The page that keeps watch swaps too, and answers for a visitor never do.
+  assert.equal((await send(`${w.app}/`, { headers: PAGE })).headers['set-cookie'], undefined)
+  assert.ok(isEditor(await page(swapped)))
+  assert.ok(isEditor(await page(e.app)), 'one that crossed on the way')
+  age((s) => (s.turned -= 61), e.email)
+  assert.ok(isEditor(await page(swapped)))
+  assert.ok(!isEditor(await page(e.app)))
+  assert.ok(!isEditor(await page(swapped)))
+  assert.equal((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: e.gate } })).status, 404)
+})
+
+test('working in the app keeps Send open, and an open tab doesn’t', async () => {
+  const e = await editor()
+  const idles = () => {
+    const out: number[] = []
+    age((s) => void out.push(s.idle), e.email)
+    return out
+  }
+  const soon = Math.floor(Date.now() / 1000) + 100
+  age((s) => (s.idle = soon), e.email)
+  assert.equal(idles().length, 2)
+  assert.equal((await api('state', e.app)).status, 200)
+  assert.ok(idles().every((i) => i > soon + 1000))
+  // Never past the end of either, whatever is done with it.
+  const now = Math.floor(Date.now() / 1000)
+  const ends: number[] = []
+  age((s) => void ends.push(s.ends - now), e.email)
+  assert.deepEqual(ends.map((x) => Math.round(x / 3600)).sort(), [2, 8])
 })
 
 test('a copied cookie stops working when its owner signs out', async () => {
