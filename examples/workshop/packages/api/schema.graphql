@@ -1,0 +1,27 @@
+type Query {
+  jobs(late: Boolean): [Job!]!
+  customers: [Customer!]!
+}
+
+type Mutation {
+  finishJob(id: ID!): Job!
+  deleteCustomer(id: ID!): Boolean!
+}
+
+type Job {
+  id: ID!
+  bike: String!
+  work: String!
+  due: String!
+  daysLate: Int!
+  customer: Customer!
+}
+
+type Customer {
+  id: ID!
+  name: String!
+  phone: String!
+  note: String
+  cardOnFile: String
+  jobs: [Job!]!
+}

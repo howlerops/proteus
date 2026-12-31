@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/howlerops/proteus"
+publish = false
+
+[workspace.dependencies]
+rustix = { version = "1", features = ["process"] }
+proteus-core = { path = "crates/core" }
+oxc_allocator = "0.165.1"
+oxc_ast = "0.165.1"
+oxc_ast_visit = "0.165.1"
+oxc_codegen = "0.165.1"
+oxc_parser = "0.165.1"
+oxc_semantic = "0.165.1"
+oxc_span = "0.165.1"
+oxc_syntax = "0.165.1"
+oxc_transformer = "0.165.1"
+anyhow = "1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "form"] }
+base64 = "0.22"
+brotli = "8"
+clap = { version = "4.6", features = ["derive"] }
+flate2 = "1"
+getrandom = "0.4"
+hmac = "0.13"
+sha2 = "0.11"
+tokio = { version = "1.55", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+ureq = { version = "3.6", features = ["json"] }
+psl = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+panic = "abort"

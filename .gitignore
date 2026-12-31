@@ -9,3 +9,7 @@ dist-*/
 .env*
 playwright-report/
 test-results/
+packages/vite/core.wasm
+*.tsbuildinfo
+*.manifest.json
+.proteus/
