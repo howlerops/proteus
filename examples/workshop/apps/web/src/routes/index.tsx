@@ -18,7 +18,7 @@ function JobsPage() {
       <p className="mb-4 text-muted-foreground">Bikes in the workshop, and who is waiting for them.</p>
       <Card>
         <CardHeader
-          title="Ready for colection"
+          title="Ready for collection"
           description="Tell people when their bike is done."
           action={<Button onClick={() => setOpen(!open)}>{open ? 'Close' : 'Submit'}</Button>}
         />
