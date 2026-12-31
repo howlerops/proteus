@@ -107,6 +107,7 @@ self.addEventListener('fetch', (e) => {
     ports: [],
     confine: confines,
     minutes: 2,
+    megabytes: 1500,
   }))
 
   const app = `http://app.localhost:${options.port}`

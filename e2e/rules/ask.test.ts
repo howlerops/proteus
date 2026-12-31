@@ -1,7 +1,7 @@
 // Asking an agent for a change, over plain HTTP: what it is told, what it may touch, and what is kept.
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { execFile } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { execFile, spawnSync } from 'node:child_process'
 import net from 'node:net'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -90,6 +90,24 @@ test('it can’t get out of its folder', { skip: !confines && !process.env.CI &&
   assert.deepEqual(w.outside, [])
 })
 
+test('nothing it starts outlives it, and it can’t use up the machine', { skip: !confines && !process.env.CI && 'this kernel can’t confine programs' }, async () => {
+  const e = await editor()
+  const left = await e.ask('stay behind')
+  assert.equal(left.note, 'Left something running.')
+  const homes = join(w.data, 'ask/home')
+  const ticks = () => readdirSync(homes).map((h) => join(homes, h, 'ticks')).filter((f) => existsSync(f)).map((f) => statSync(f).size)
+  const before = ticks()
+  assert.equal(before.length, 1)
+  await new Promise((ok) => setTimeout(ok, 500))
+  assert.deepEqual(ticks(), before)
+  for (const text of ['eat the memory', 'start hundreds']) {
+    const a = await e.ask(text)
+    assert.deepEqual([a.step, /more of the machine/.test(a.note)], ['failed', true], `${text}: ${a.note}`)
+  }
+  assert.equal(spawnSync('pgrep', ['-f', '^sleep 60$']).status, 1)
+  assert.equal((await e.ask('show how late')).step, 'ready')
+})
+
 test('with a port to its model open, the rest stays shut', { skip: !confines && !process.env.CI && 'this kernel can’t confine programs' }, async () => {
   const listen = async () => {
     const s = net.createServer((c) => c.end())
@@ -108,6 +126,7 @@ def go(port, *kind):
 I, S = socket.AF_INET, socket.SOCK_STREAM
 t('model', lambda: go(${model.port}, I, S))
 t('names', lambda: socket.getaddrinfo('localhost', 80))
+t('udp', lambda: socket.socket(I, socket.SOCK_DGRAM))
 t('database', lambda: go(${database.port}, I, S))
 t('multipath', lambda: go(${database.port}, I, S, 262))
 t('sctp', lambda: go(${database.port}, I, socket.SOCK_SEQPACKET))
@@ -115,7 +134,7 @@ t('raw', lambda: socket.socket(I, socket.SOCK_RAW, 1))
 t('file', lambda: socket.socket(socket.AF_UNIX, S).connect('${join(w.data, '../socket')}'))
 `
   const out = await new Promise<string>((ok) => execFile(gateBinary, ['confined', '--port', String(model.port), '--', 'python3', '-S', '-c', script], (_, a, b) => ok(a + b)))
-  assert.deepEqual(out.trim().split('\n'), ['model worked', 'names worked', 'database refused', 'multipath refused', 'sctp refused', 'raw refused', 'file refused'])
+  assert.deepEqual(out.trim().split('\n'), ['model worked', 'names worked', 'udp refused', 'database refused', 'multipath refused', 'sctp refused', 'raw refused', 'file refused'])
   for (const s of [model, database]) s.close()
 })
 

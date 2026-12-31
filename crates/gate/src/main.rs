@@ -114,6 +114,13 @@ enum Cmd {
         read: Vec<PathBuf>,
         #[arg(long)]
         port: Vec<u16>,
+        #[arg(long)]
+        udp: bool,
+        #[arg(long, default_value_t = 4096)]
+        megabytes: u64,
+        /// The second of the two programs this starts: the one that is held.
+        #[arg(long)]
+        held: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -253,7 +260,13 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             let s = std::process::Command::new(&command[0]).args(&command[1..]).env("HOME", home).status()?;
             return Ok(if s.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
-        Cmd::Confined { write, read, port, command } => confine::enter(&confine::Bounds { write, read, ports: port }, &command)?,
+        Cmd::Confined { write, read, port, udp, megabytes, held, command } => {
+            let b = confine::Bounds { write, read, ports: port, udp, megabytes };
+            if held {
+                confine::enter(&b, &command)?;
+            }
+            return Ok(ExitCode::from(tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(confine::hold(&b, &command))? as u8));
+        }
         Cmd::Preview { data, owner, dir } => println!("{}", Auth::existing(&data, "")?.add_preview(&owner, dir)?),
         Cmd::Check { repo, base, head } => {
             let repo = Repo { dir: repo };

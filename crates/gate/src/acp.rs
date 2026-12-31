@@ -102,7 +102,11 @@ impl Agent {
             let line = match self.lines.recv_timeout(left.min(Duration::from_millis(250))) {
                 Ok(l) => l,
                 Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => bail!("the agent stopped in the middle of {method}"),
+                Err(RecvTimeoutError::Disconnected) => {
+                    let code = kill(&mut self.child);
+                    ensure!(code != Some(crate::confine::TOO_MUCH), crate::ask::greedy());
+                    bail!("the agent stopped in the middle of {method}")
+                }
             };
             // Agents print the odd stray line. Only messages count.
             let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
@@ -169,12 +173,25 @@ impl Drop for Agent {
     }
 }
 
-/// Ends a program and everything it started.
-pub fn kill(child: &mut Child) {
+/// Ends a program and everything it started, and gives the code it ended with. What holds a confined
+/// one hears the polite request, and clears up.
+pub fn kill(child: &mut Child) -> Option<i32> {
     #[cfg(unix)]
     if let Some(p) = rustix::process::Pid::from_raw(child.id() as i32) {
-        let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
+        use rustix::process::{Signal, kill_process, kill_process_group};
+        if let Ok(None) = child.try_wait() {
+            let _ = kill_process(p, Signal::TERM);
+        }
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(s)) = child.try_wait() {
+                let _ = kill_process_group(p, Signal::KILL);
+                return s.code();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = kill_process_group(p, Signal::KILL);
     }
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait().ok()?.code()
 }

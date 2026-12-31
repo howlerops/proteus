@@ -54,6 +54,12 @@ pub struct Config {
     /// TCP ports the agent may connect to. The build gets none.
     #[serde(default = "https")]
     pub ports: Vec<u16>,
+    /// Lets the agent use UDP, to anywhere. Only for agents that can't look up names without it.
+    #[serde(default)]
+    pub udp: bool,
+    /// Memory for one agent or build, with everything it starts.
+    #[serde(default = "four_gigabytes")]
+    pub megabytes: u64,
     /// Turn off only if these commands start a container or machine of their own.
     #[serde(default = "yes")]
     pub confine: bool,
@@ -68,6 +74,9 @@ fn https() -> Vec<u16> {
 }
 fn yes() -> bool {
     true
+}
+fn four_gigabytes() -> u64 {
+    4096
 }
 fn ten() -> u64 {
     10
@@ -129,6 +138,8 @@ pub struct Asks {
 /// Folders that are made, not written, so changes there mean nothing.
 const MADE: &[&str] = &["node_modules", ".git", "dist", "build", ".turbo", ".tanstack", ".cache", ".vite", "coverage"];
 const KINDS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "css", "graphql", "gql", "svg"];
+/// What an agent may keep in its home folder between requests.
+const HOME: u64 = 2 << 30;
 const FILES: usize = 40;
 const BYTES: usize = 512 * 1024;
 
@@ -142,12 +153,18 @@ impl Asks {
         // Left over from a run that was cut off.
         let _ = fs::remove_dir_all(dir.join("jobs"));
         if config.confine {
-            let b = Bounds { write: vec![], read: vec![], ports: vec![] };
+            let b = Bounds { write: vec![], read: vec![], ports: vec![], udp: false, megabytes: config.megabytes };
             let ok = confine::command(&b, &["true".into()])?.stdin(Stdio::null()).status()?.success();
             ensure!(ok, "agents can't be confined on this machine, so requests stay off");
         }
         let slots = (Mutex::new(config.at_once.max(1)), Condvar::new());
         Ok(Self { config, dir, running: Mutex::default(), slots, ready: Mutex::default() })
+    }
+
+    /// Looking up names takes a port too.
+    fn agent_ports(&self) -> Vec<u16> {
+        let p = &self.config.ports;
+        if p.is_empty() { vec![] } else { p.iter().copied().chain([53]).collect() }
     }
 
     pub fn built(&self, who: &Person, id: u32) -> PathBuf {
@@ -172,13 +189,18 @@ impl Asks {
         let mut c = if self.config.confine {
             let mut write = write;
             write.extend([home.to_path_buf(), tmp.to_path_buf()]);
-            confine::command(&Bounds { write, read: self.config.read.clone(), ports }, run)?
+            confine::command(
+                &Bounds { write, read: self.config.read.clone(), udp: self.config.udp && !ports.is_empty(), ports, megabytes: self.config.megabytes },
+                run,
+            )?
         } else {
             let mut c = Command::new(&run[0]);
             c.args(&run[1..]);
             c
         };
         c.env_clear().env("HOME", home).env("TMPDIR", tmp).env("LANG", "C.UTF-8").env("CI", "1");
+        // Names over TCP, which the limits cover.
+        c.env("RES_OPTIONS", "use-vc");
         if let Some(p) = std::env::var_os("PATH") {
             c.env("PATH", p);
         }
@@ -253,8 +275,10 @@ fn roots(files: &[String]) -> BTreeSet<String> {
         .map(|f| {
             let parts: Vec<&str> = f.split('/').collect();
             let end = parts.iter().position(|p| *p == "src").map_or(parts.len() - 1, |i| i + 1);
-            parts[..end].iter().map(|p| format!("{p}/")).collect()
+            parts[..end].iter().map(|p| format!("{p}/")).collect::<String>()
         })
+        // A file at the very top of the repo would otherwise open all of it.
+        .filter(|r| !r.is_empty())
         .collect()
 }
 
@@ -489,6 +513,7 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     let tmp = job.join("tmp");
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&tmp)?;
+    let _tidy = Tidy(home.clone());
 
     // The agent starts from what the person sees: the release, with their own list on top.
     let shown = mine(g, list)?;
@@ -507,7 +532,7 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     let source = Now { gate: g, shown: &shown };
     let describe = |m: &[String]| describe(m, &source, &g.build.files, &g.policy);
     let mut ask = brief(r, &describe(&r.marks), &describe(&r.seen), &roots);
-    let cmd = asks.command(&asks.config.agent, &home, &tmp, vec![code.clone()], asks.config.ports.clone())?;
+    let cmd = asks.command(&asks.config.agent, &home, &tmp, vec![code.clone()], asks.agent_ports())?;
     let mut agent = Agent::start(cmd, &code, until, stop.clone())?;
     let mut tries = 0;
     loop {
@@ -522,10 +547,12 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
         copy(&base, &clean)?;
         write_pieces(&clean, &shown)?;
         write_pieces(&clean, &pieces)?;
-        match build(asks, &clean, &tmp, until, stop)? {
+        // Nor shares any folder with the agent, which could leave settings there for the build to find.
+        match build(asks, &clean, &job.join(format!("build-tmp-{tries}")), until, stop)? {
             Ok(()) => {
                 let out = clean.join(&asks.config.out);
                 ensure!(out.join("index.html").is_file(), "the build made no index.html in {}", asks.config.out.display());
+                plain(&out)?;
                 let to = asks.built(who, id);
                 fs::create_dir_all(to.parent().expect("has one"))?;
                 let _ = fs::remove_dir_all(&to);
@@ -544,10 +571,42 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     }
 }
 
+/// The home folder stays from one request to the next, so an agent could fill the disk bit by bit.
+struct Tidy(PathBuf);
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        if size(&self.0) > HOME {
+            eprintln!("an agent's home folder grew past {} MB, so it was emptied. They need to sign their agent in again: {}", HOME >> 20, self.0.display());
+            clear(&self.0);
+        }
+    }
+}
+/// Removes a folder an agent could write to, also when it shut parts of it.
+fn clear(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_up(dir: &Path) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        for e in fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            open_up(&e.path());
+        }
+    }
+    if fs::remove_dir_all(dir).is_err() && dir.exists() {
+        open_up(dir);
+        if let Err(e) = fs::remove_dir_all(dir) {
+            eprintln!("{} couldn't be removed: {e}", dir.display());
+        }
+    }
+}
+fn size(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|e| e.metadata().ok().map(|m| if m.is_dir() { size(&e.path()) } else { m.blocks() * 512 })).sum()
+}
+
 struct Gone(PathBuf);
 impl Drop for Gone {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        clear(&self.0);
     }
 }
 
@@ -593,6 +652,23 @@ fn clash() -> Stop {
     Stop("Something you asked for no longer fits, because the same part has changed since. Remove it and ask again.".into())
 }
 
+pub fn greedy() -> Stop {
+    Stop("That used more of the machine than one request may, so it was stopped. Try asking for a smaller part of it.".into())
+}
+
+/// Plain files and folders only. A link in what a build made could point at anything on the machine.
+fn plain(dir: &Path) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let kind = e.file_type()?;
+        ensure!(kind.is_dir() || kind.is_file(), "the build made something that isn't a file: {}", e.path().display());
+        if kind.is_dir() {
+            plain(&e.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs the build with no network. Gives its last lines if it fails.
 fn build(asks: &Asks, dir: &Path, tmp: &Path, until: Instant, stop: &AtomicBool) -> Result<Result<(), String>> {
     let home = tmp.join("home");
@@ -618,7 +694,7 @@ fn build(asks: &Asks, dir: &Path, tmp: &Path, until: Instant, stop: &AtomicBool)
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    kill(&mut child);
+    ensure!(status.code() != Some(confine::TOO_MUCH), greedy());
     if status.success() {
         return Ok(Ok(()));
     }
@@ -635,6 +711,22 @@ mod tests {
 
     fn roots_of() -> BTreeSet<String> {
         roots(&["apps/web/src/routes/index.tsx".into(), "packages/ui/src/card.tsx".into(), "tools/x.ts".into()])
+    }
+
+    #[test]
+    fn a_shut_folder_is_removed_too_and_a_top_level_file_opens_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().join("job");
+        fs::create_dir_all(top.join("a/b")).unwrap();
+        fs::write(top.join("a/b/c"), "x").unwrap();
+        fs::set_permissions(top.join("a"), fs::Permissions::from_mode(0o0)).unwrap();
+        clear(&top);
+        assert!(!top.exists());
+        assert!(roots(&["main.tsx".into()]).is_empty());
+        assert!(off_limits("scripts/x.ts", &roots(&["main.tsx".into()])));
+        std::os::unix::fs::symlink("/etc/passwd", d.path().join("out")).unwrap();
+        assert!(plain(d.path()).is_err());
     }
 
     #[test]

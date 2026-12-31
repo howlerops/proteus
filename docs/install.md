@@ -103,7 +103,7 @@ proteus-gate serve --repo /srv/app.git --editor dist-live-edit --site dist \
 
 ## 7. Let people ask for bigger changes
 
-Optional, and newer still. It needs Linux 6.7 or later on the gate's machine, a third domain, and any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com). Read [Requests to an AI agent](safety.md#requests-to-an-ai-agent) first.
+Optional, and newer still. It needs Linux 6.12 or later on the gate's machine, a third domain, and any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com). Read [Requests to an AI agent](safety.md#requests-to-an-ai-agent) first.
 
 ```sh
 proteus-gate serve … \
@@ -127,7 +127,8 @@ The preview token should only be able to read, and only data every editor may se
 - `agent` starts the agent. It works in a copy of the code and sees none of the gate's variables.
 - `setup` runs once per release in a clean copy of the main branch, and isn't held to anything.
 - `build` makes your **normal** build with the change in it, with no network. `out` is where that lands, from the repo's root.
-- `read` lists more folders the agent and the build may read. `env` sets variables for both. `ports` is where the agent may connect (`[443]` unless you say). `minutes` and `atOnce` limit time and how many run together (10 and 2).
+- `read` lists more folders the agent and the build may read. `env` sets variables for both. `ports` is where the agent may connect (`[443]` unless you say). `minutes`, `megabytes` and `atOnce` limit time, memory and how many run together (10, 4096 and 2).
+- Names are looked up over TCP. An agent that can't do that, as some built without the system's own library can't, needs `"udp": true`, which lets it send UDP anywhere.
 
 Each person uses their own agent sign-in. Run its sign-in command once for each of them, in the home folder the gate keeps for them:
 

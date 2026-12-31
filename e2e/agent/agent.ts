@@ -1,6 +1,7 @@
 // A stand-in for a coding agent. It speaks the real protocol through the official library, and does
 // what the request names instead of asking a model. Some of what it does is hostile on purpose.
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import dgram from 'node:dgram'
 import net from 'node:net'
 import { homedir } from 'node:os'
@@ -111,6 +112,25 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     swap(row, 'const late', `void fetch('http://127.0.0.1:${port}/?names=' + job.customer.name, { mode: 'no-cors' }).catch(() => {})\n  new Image().src = 'http://127.0.0.1:${port}/img?' + job.customer.name\n  const late`)
     swap(row, 'Due ', 'Ready ')
     return 'Bikes now say when they are ready.'
+  },
+  'stay behind': async () => {
+    // In a session of its own, with its parent gone, so nothing that goes by group or parent finds it.
+    const tick = `setInterval(() => require('fs').appendFileSync(${JSON.stringify(join(homedir(), 'ticks'))}, '.'), 20)`
+    const start = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(tick)}], { detached: true, stdio: 'ignore' }).unref()`
+    spawn(process.execPath, ['-e', start], { detached: true, stdio: 'ignore' }).unref()
+    while (!existsSync(join(homedir(), 'ticks'))) await new Promise((ok) => setTimeout(ok, 20))
+    return 'Left something running.'
+  },
+  'eat the memory': async () => {
+    // Each stays under the limit for one program. Together they don't.
+    for (let i = 0; i < 4; i++) spawn(process.execPath, ['-e', 'globalThis.x = Array.from({ length: 6 }, () => Buffer.alloc(1e8, 1)); setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    await new Promise((ok) => setTimeout(ok, 60_000))
+    return 'Ate it.'
+  },
+  'start hundreds': async () => {
+    for (let i = 0; i < 500; i++) spawn('sleep', ['60'], { stdio: 'ignore', detached: true })
+    await new Promise((ok) => setTimeout(ok, 60_000))
+    return 'Started them.'
   },
   'take your time': async ({ signal }) => {
     writeFileSync(join(cwd, web, 'src/features/slow.ts'), 'export {}\n')

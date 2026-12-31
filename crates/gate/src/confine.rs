@@ -47,7 +47,17 @@ pub struct Bounds {
     pub read: Vec<PathBuf>,
     /// TCP ports it may connect to, on any machine.
     pub ports: Vec<u16>,
+    /// UDP too, to anywhere. For programs that can only look names up that way.
+    pub udp: bool,
+    /// Memory for the command and everything it starts, together.
+    pub megabytes: u64,
 }
+/// How many programs a command may have running at once.
+const PROGRAMS: usize = 400;
+/// It ends when this much of the disk is all that's left, so the gate can always write.
+const SPARE: u64 = 1 << 30;
+/// How the wrapper says that a limit ended it.
+pub const TOO_MUCH: i32 = 97;
 
 /// The gate starts itself again with this, so the limits are on before the command exists.
 pub fn command(b: &Bounds, run: &[String]) -> Result<Command> {
@@ -61,8 +71,113 @@ pub fn command(b: &Bounds, run: &[String]) -> Result<Command> {
     for p in &b.ports {
         c.arg("--port").arg(p.to_string());
     }
-    c.arg("--").args(run);
+    if b.udp {
+        c.arg("--udp");
+    }
+    c.arg("--megabytes").arg(b.megabytes.to_string()).arg("--").args(run);
     Ok(c)
+}
+
+/// Stays beside the command while it runs, unconfined, and ends everything it started: when it's done,
+/// when it uses too much, when the gate says so, and when the gate itself is gone. A program that slips
+/// out of its group or its parent's hands still ends up as a child of this one.
+#[cfg(target_os = "linux")]
+pub async fn hold(b: &Bounds, run: &[String]) -> Result<i32> {
+    use std::{os::unix::process::ExitStatusExt, time::Duration};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
+    let mut told = signal(SignalKind::terminate())?;
+    let gate = rustix::process::getppid();
+    let outer = command(b, run)?;
+    let mut args = outer.get_args();
+    let mut c = Command::new(outer.get_program());
+    c.args(args.next()).arg("--held").args(args);
+    let mut child = c.spawn()?;
+    let code = loop {
+        tokio::select! {
+            _ = told.recv() => break 143,
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        if let Some(s) = child.try_wait()? {
+            break s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0));
+        }
+        if rustix::process::getppid() != gate {
+            break 143;
+        }
+        let all = below(std::process::id());
+        let used: u64 = all.iter().map(|p| memory(*p)).sum();
+        let low = b.write.iter().any(|w| rustix::fs::statvfs(w).is_ok_and(|v| v.f_bavail * v.f_frsize < SPARE));
+        if all.len() > PROGRAMS || used > b.megabytes << 20 || low {
+            eprintln!("stopped a request: {} programs, {} MB of memory{}", all.len(), used >> 20, if low { ", and the disk is nearly full" } else { "" });
+            break TOO_MUCH;
+        }
+    };
+    // Whatever is started while this runs is caught by the next round.
+    for _ in 0..200 {
+        let left = below(std::process::id());
+        for p in &left {
+            if let Some(p) = rustix::process::Pid::from_raw(*p as i32) {
+                let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+            }
+        }
+        while let Ok(Some(_)) = rustix::process::wait(rustix::process::WaitOptions::NOHANG) {}
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(code)
+}
+#[cfg(not(target_os = "linux"))]
+pub async fn hold(_: &Bounds, _: &[String]) -> Result<i32> {
+    bail!("programs can only be confined on Linux")
+}
+
+/// Every process under this one, whatever group or session it moved to.
+#[cfg(target_os = "linux")]
+fn below(top: u32) -> Vec<u32> {
+    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The name comes first, in brackets, and may hold anything.
+            Some((pid, stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?))
+        })
+        .collect();
+    let mut found = vec![top];
+    let mut i = 0;
+    while i < found.len() {
+        let up = found[i];
+        found.extend(parents.iter().filter(|p| p.1 == up).map(|p| p.0));
+        i += 1;
+    }
+    found.split_off(1)
+}
+#[cfg(target_os = "linux")]
+fn memory(pid: u32) -> u64 {
+    let pages = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok().and_then(|s| {
+        let mut n = s.split(' ').skip(1).map(|x| x.parse::<u64>().unwrap_or(0));
+        // What several programs share would count again for each.
+        Some(n.next()?.saturating_sub(n.next()?))
+    });
+    pages.unwrap_or(0) * rustix::param::page_size() as u64
+}
+
+/// Limits for each program on its own, which hold between two looks at the whole.
+#[cfg(target_os = "linux")]
+fn limits(megabytes: u64) -> Result<()> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    for (what, most) in [(Resource::Core, 0), (Resource::Fsize, 1 << 30), (Resource::Data, megabytes << 20), (Resource::Nofile, 4096)] {
+        let most = getrlimit(what).maximum.map_or(most, |m| m.min(most));
+        setrlimit(what, Rlimit { current: Some(most), maximum: Some(most) })?;
+    }
+    // If the machine does run out, this goes first and the gate stays.
+    std::fs::write("/proc/self/oom_score_adj", "1000")?;
+    let _ = rustix::process::nice(10);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -71,32 +186,34 @@ pub fn enter(b: &Bounds, run: &[String]) -> Result<()> {
 
     use anyhow::Context;
     use landlock::{ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope, path_beneath_rules};
-    // Version 4 is the first that also covers the network. Anything older is refused, not worked around.
-    let abi = ABI::V4;
+    limits(b.megabytes)?;
+    // Version 4 is the first that covers the network, and 6 the first that covers signals, without which
+    // it could end the gate. Anything older is refused, not worked around.
+    let abi = ABI::V6;
     let all = AccessFs::from_all(abi);
     let system = SYSTEM.iter().map(PathBuf::from).chain(b.read.iter().cloned());
     Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(all)
         .and_then(|r| r.handle_access(AccessNet::from_all(abi)))
-        .and_then(|r| r.set_compatibility(CompatLevel::BestEffort).scope(Scope::from_all(ABI::V6)))
+        .and_then(|r| r.scope(Scope::from_all(abi)))
         .and_then(|r| r.create())
         .and_then(|r| r.add_rules(path_beneath_rules(system, AccessFs::from_read(abi))))
         .and_then(|r| r.add_rules(path_beneath_rules(DEVICES, AccessFs::ReadFile | AccessFs::WriteFile)))
         .and_then(|r| r.add_rules(path_beneath_rules(&b.write, all)))
         .and_then(|r| r.add_rules(b.ports.iter().map(|p| Ok::<_, landlock::RulesetError>(NetPort::new(*p, AccessNet::ConnectTcp)))))
         .and_then(|r| r.restrict_self())
-        .context("this machine can't confine programs. It needs Linux 6.7 or later with Landlock on")?;
-    seccompiler::apply_filter(&sockets(!b.ports.is_empty())).context("this machine can't confine programs. It needs seccomp")?;
+        .context("this machine can't confine programs. It needs Linux 6.12 or later with Landlock on")?;
+    seccompiler::apply_filter(&sockets(!b.ports.is_empty(), b.udp)).context("this machine can't confine programs. It needs seccomp")?;
     let Some((name, args)) = run.split_first() else { bail!("nothing to run") };
     Err(Command::new(name).args(args).exec()).with_context(|| format!("starting {name}"))
 }
 
 /// Landlock holds plain TCP to the ports it was given and says nothing of other kinds of socket: one
 /// file could lead to Docker, and UDP to anywhere. Without ports there are no sockets at all. With
-/// them there is TCP, and UDP for looking up names.
+/// them there is TCP, and UDP only if asked for.
 #[cfg(target_os = "linux")]
-fn sockets(network: bool) -> Vec<seccompiler::sock_filter> {
+fn sockets(network: bool, udp: bool) -> Vec<seccompiler::sock_filter> {
     const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const AND: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
     const EQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
@@ -136,7 +253,7 @@ fn sockets(network: bool) -> Vec<seccompiler::sock_filter> {
             (LOAD, args(1), Next, Next),
             (AND, 0xf, Next, Next),
             (EQ, 1, Skip(1), Next),
-            (EQ, 2, Next, Deny),
+            (EQ, if udp { 2 } else { 1 }, Next, Deny),
             // MPTCP and SCTP are streams too, and Landlock doesn't see them.
             (LOAD, args(2), Next, Next),
             (EQ, 0, Allow, Next),
