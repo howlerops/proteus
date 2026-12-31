@@ -263,3 +263,23 @@ test('it won’t start with addresses or builds that undo the rules', () => {
   no({ editor: copy((d) => writeFileSync(join(d, 'assets/a.js.map'), '{}')) }, /a web server would show/)
   no({ editor: join(web, 'dist') }, /reading/)
 })
+
+test('local mode signs in too, and can’t send', async () => {
+  const data = join(tmp, 'local')
+  const p = spawn(gateBinary, ['local', '--repo', root, '--editor', built, '--overlay', join(root, 'packages/overlay/dist/overlay.js'), '--data', data, '--port', '4715'], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const link = await new Promise<string>((ok) => {
+    let text = ''
+    p.stdout!.on('data', (d) => ((text += d), text.includes('minutes') && ok(/http\S+/.exec(text)![0])))
+  })
+  await new Promise<void>((ok) => setTimeout(ok, 200))
+  const [here, own] = ['http://localhost:4715', 'http://127.0.0.1:4715']
+  assert.equal((await send(`${here}/`, { headers: PAGE })).status, 404)
+  const a = await send(`${own}/signin`, { method: 'POST', headers: { ...FORM, origin: own }, body: `token=${new URL(link).searchParams.get('token')}` })
+  const b = await send(a.headers.location!, { method: 'POST', headers: { ...FORM, origin: own } })
+  assert.match((await send(`${here}/`, { headers: { ...PAGE, cookie: cookie(b) } })).text, SIGNS)
+  const id = JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')).id
+  const state = JSON.parse((await send(`${here}/__live/api/state`, { method: 'POST', headers: { cookie: cookie(b), origin: here, 'content-type': 'application/json' }, body: JSON.stringify({ build: id }) })).text).state
+  assert.deepEqual([state.local, state.send], [true, null])
+  assert.notEqual(w.cli('remove', '--data', join(tmp, 'data'), 'you@localhost').code, 0)
+  p.kill()
+})
