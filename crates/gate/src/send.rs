@@ -17,7 +17,11 @@ use crate::{
 pub enum Host {
     /// Pushes the branch and stops there.
     None,
-    Github { api: String, repo: String, token: PathBuf },
+    Github {
+        api: String,
+        repo: String,
+        token: PathBuf,
+    },
 }
 
 pub struct Target {
@@ -43,49 +47,61 @@ pub struct Done {
     pub url: Option<String>,
 }
 
-/// `base` is the deployed version the list was made on. The branch starts from the newest code,
-/// so the changes are moved there first and stop if someone has changed the same words.
-pub fn send(target: &Target, list: &List, pick: &[u32], views: &[View], base: &Snapshot, allowed: &Arc<HashSet<String>>, policy: &Policy, who: &Person) -> Result<Done> {
-    let mut set = list.set.clone();
-    set.changes.retain(|c| pick.contains(&c.id) && c.sent.is_none());
-    ensure!(!set.changes.is_empty(), Stop("Pick at least one change to send.".into()));
-    ensure!(set.changes.iter().all(|c| c.status == Status::Ready), Stop("Settle the flagged change first.".into()));
+/// The version people are editing.
+pub struct Deployed<'a> {
+    pub base: &'a Snapshot,
+    pub allowed: &'a Arc<HashSet<String>>,
+    pub policy: &'a Policy,
+}
 
-    let tip = target.repo.fetch(&target.remote, &target.branch).context("the newest code couldn't be fetched")?;
-    let newest = Snapshot::new(target.repo.clone(), tip.clone(), allowed.clone());
-    set.rebase(&tip, base, &newest, policy);
-    ensure!(!set.changes.is_empty(), Stop("Someone has already made these changes. They'll show with the next release.".into()));
-    if let Some(c) = set.changes.iter().find(|c| c.status != Status::Ready) {
-        bail!(Stop(format!("A developer has changed the same part since this version went live, so {} can't be sent yet. It will be flagged for you when the next version is out.", title(c))));
-    }
+impl Target {
+    /// The branch starts from the newest code, so the changes are moved there first, and stop if
+    /// someone has changed the same words.
+    pub fn send(&self, live: &Deployed, list: &List, pick: &[u32], views: &[View], who: &Person) -> Result<Done> {
+        let mut set = list.set.clone();
+        set.changes.retain(|c| pick.contains(&c.id) && c.sent.is_none());
+        ensure!(!set.changes.is_empty(), Stop("Pick at least one change to send.".into()));
+        ensure!(set.changes.iter().all(|c| c.status == Status::Ready), Stop("Settle the flagged change first.".into()));
 
-    let mut parent = tip.clone();
-    let mut done = vec![];
-    for c in &set.changes {
-        let before = set.render(&newest, policy, Some(&done));
-        done.push(c.id);
-        let after = set.render(&newest, policy, Some(&done));
-        ensure!(after.skipped.is_empty(), Stop(format!("{} doesn't fit the newest code.", title(c))));
-        let files = after.files.into_iter().filter(|(p, t)| before.files.get(p).cloned().or_else(|| newest.read(p)).as_ref() != Some(t)).collect();
-        let message = format!("{}\n\nMade on {} with Proteus.\n", title(c), line(&c.route));
-        parent = target.repo.commit(&parent, &files, &message, (&who.name, &who.email))?;
-    }
-    // Check the finished branch from Git itself, not from what we meant to write.
-    let level = check(&target.repo, &tip, &parent, policy)?;
-    ensure!(level.level <= Level::Looks, "the branch holds more than words and styles: {}", level.why.unwrap_or_default());
-
-    let id = random().chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>().to_lowercase();
-    let branch = format!("proteus/{id}");
-    target.repo.push(&target.remote, &parent, &branch).context("the branch couldn't be pushed")?;
-    let picked: Vec<&View> = views.iter().filter(|v| done.contains(&v.id)).collect();
-    let url = match &target.host {
-        Host::None => None,
-        Host::Github { api, repo, token } => {
-            let title = if picked.len() == 1 { title(&set.changes[0]) } else { format!("{} changes to words and looks", picked.len()) };
-            Some(open_pull_request(api, repo, token, &title, &branch, &target.branch, &body(&picked, who))?)
+        let tip = self.repo.fetch(&self.remote, &self.branch).context("the newest code couldn't be fetched")?;
+        let newest = Snapshot::new(self.repo.clone(), tip.clone(), live.allowed.clone());
+        set.rebase(&tip, live.base, &newest, live.policy);
+        ensure!(!set.changes.is_empty(), Stop("Someone has already made these changes. They'll show with the next release.".into()));
+        if let Some(c) = set.changes.iter().find(|c| c.status != Status::Ready) {
+            bail!(Stop(format!(
+                "A developer has changed the same part since this version went live, so {} can't be sent yet. It will be flagged for you when the next version is out.",
+                title(c)
+            )));
         }
-    };
-    Ok(Done { id, branch, url })
+
+        let mut parent = tip.clone();
+        let mut done = vec![];
+        for c in &set.changes {
+            let before = set.render(&newest, live.policy, Some(&done));
+            done.push(c.id);
+            let after = set.render(&newest, live.policy, Some(&done));
+            ensure!(after.skipped.is_empty(), Stop(format!("{} doesn't fit the newest code.", title(c))));
+            let files = after.files.into_iter().filter(|(p, t)| before.files.get(p).cloned().or_else(|| newest.read(p)).as_ref() != Some(t)).collect();
+            let message = format!("{}\n\nMade on {} with Proteus.\n", title(c), line(&c.route));
+            parent = self.repo.commit(&parent, &files, &message, (&who.name, &who.email))?;
+        }
+        // Check the finished branch from Git itself, not from what we meant to write.
+        let level = check(&self.repo, &tip, &parent, live.policy)?;
+        ensure!(level.level <= Level::Looks, "the branch holds more than words and styles: {}", level.why.unwrap_or_default());
+
+        let id = random().chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>().to_lowercase();
+        let branch = format!("proteus/{id}");
+        self.repo.push(&self.remote, &parent, &branch).context("the branch couldn't be pushed")?;
+        let picked: Vec<&View> = views.iter().filter(|v| done.contains(&v.id)).collect();
+        let url = match &self.host {
+            Host::None => None,
+            Host::Github { api, repo, token } => {
+                let title = if picked.len() == 1 { title(&set.changes[0]) } else { format!("{} changes to words and looks", picked.len()) };
+                Some(open_pull_request(api, repo, token, &title, &branch, &self.branch, &body(&picked, who))?)
+            }
+        };
+        Ok(Done { id, branch, url })
+    }
 }
 
 pub struct Checked {
@@ -142,7 +158,10 @@ fn code_span(s: &str) -> String {
 }
 
 fn body(views: &[&View], who: &Person) -> String {
-    let mut out = format!("{} made these on the live page. They change words and approved styles only, checked by comparing the code before and after.\n\n| Page | Before | After |\n| --- | --- | --- |\n", code_span(&who.name));
+    let mut out = format!(
+        "{} made these on the live page. They change words and approved styles only, checked by comparing the code before and after.\n\n| Page | Before | After |\n| --- | --- | --- |\n",
+        code_span(&who.name)
+    );
     for v in views {
         let look = v.look.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
         let shared = if v.shared { " (shared with other apps)" } else { "" };

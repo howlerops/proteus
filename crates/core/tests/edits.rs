@@ -131,7 +131,9 @@ fn looks_change_add_and_clear() {
     let mut s = ChangeSet::new("a");
     let i = look(&f, &["0.1"], &["Todays jobs"]);
     assert_eq!(i.looks[0].now.as_deref(), Some("text-2xl"));
-    let set = |s: &mut ChangeSet, look: &str, to: Option<&str>| s.add(Edit::Look { at: i.look_at.clone().unwrap(), look: look.into(), from: None, to: to.map(Into::into) }, "/", &f, &p);
+    let set = |s: &mut ChangeSet, look: &str, to: Option<&str>| {
+        s.add(Edit::Look { at: i.look_at.clone().unwrap(), look: look.into(), from: None, to: to.map(Into::into) }, "/", &f, &p)
+    };
     let size = set(&mut s, "Text size", Some("text-lg")).unwrap().unwrap();
     set(&mut s, "Alignment", Some("text-center")).unwrap();
     assert!(src(&s, &f, "src/jobs.tsx").contains(r#"<h1 className="text-lg font-bold text-center">"#));
@@ -180,7 +182,10 @@ fn refuses_a_stale_or_forged_edit() {
     let l = at(&look(&f, &["0.1"], &["Todays jobs"]));
     let p = Policy::default();
     assert_eq!(s.add(Edit::Words { at: l.clone(), from: "Other".into(), to: "x".into() }, "/", &f, &p), Err(EditError::Gone));
-    assert_eq!(s.add(Edit::Words { at: Loc { path: "../../etc/passwd".into(), ..l.clone() }, from: "Todays jobs".into(), to: "x".into() }, "/", &f, &p), Err(EditError::Gone));
+    assert_eq!(
+        s.add(Edit::Words { at: Loc { path: "../../etc/passwd".into(), ..l.clone() }, from: "Todays jobs".into(), to: "x".into() }, "/", &f, &p),
+        Err(EditError::Gone)
+    );
     assert!(matches!(s.add(Edit::Words { at: l, from: "Todays jobs".into(), to: "a\u{202e}b".into() }, "/", &f, &p), Err(EditError::BadWords(_))));
 }
 

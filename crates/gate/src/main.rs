@@ -39,9 +39,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve the editor to signed-in people.
-    Serve(Serve),
+    Serve(Box<Serve>),
     /// Try the editor on this machine only. No sign-in, and nothing can be sent.
-    Local(Local),
+    Local(Box<Local>),
     /// Let someone edit, and print their sign-in link. It works once, for 15 minutes.
     Invite {
         #[arg(long)]
@@ -144,8 +144,8 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> Result<ExitCode> {
     match cmd {
-        Cmd::Serve(s) => serve(s)?,
-        Cmd::Local(l) => local(l)?,
+        Cmd::Serve(s) => serve(*s)?,
+        Cmd::Local(l) => local(*l)?,
         Cmd::Invite { data, gate_origin, email, name } => {
             let auth = Auth::open(&data)?;
             auth.add_person(Person { email: email.clone(), name })?;
@@ -193,7 +193,10 @@ fn load(c: &Common, working: bool) -> Result<Loaded> {
 }
 
 fn proxies(c: &Common) -> Result<Vec<(String, String)>> {
-    c.proxy.iter().map(|p| p.split_once('=').map(|(a, b)| (a.to_string(), b.trim_end_matches('/').to_string())).context("write --proxy as /path=http://host:port")).collect()
+    c.proxy
+        .iter()
+        .map(|p| p.split_once('=').map(|(a, b)| (a.to_string(), b.trim_end_matches('/').to_string())).context("write --proxy as /path=http://host:port"))
+        .collect()
 }
 
 fn serve(s: Serve) -> Result<()> {
@@ -213,48 +216,54 @@ fn serve(s: Serve) -> Result<()> {
         _ => Host::None,
     };
     let target = Target { repo: Repo { dir: s.common.repo.clone() }, remote: s.remote, branch: s.branch, host };
-    start(s.listen, Gate {
-        auth: Auth::open(&s.common.data)?,
-        store: Store(s.common.data.clone()),
-        overlay: fs::read_to_string(&s.common.overlay).context("reading the overlay")?,
-        proxy: proxies(&s.common)?,
-        app_csp: s.common.app_csp,
-        editor: s.common.editor,
-        site: s.site,
-        build: l.build,
-        policy: l.policy,
-        base: l.base,
-        allowed: l.allowed,
-        target: Some(target),
-        locks: Mutex::new(HashMap::new()),
-        app_origin: s.app_origin,
-        gate_origin: s.gate_origin,
-        local: None,
-    })
+    start(
+        s.listen,
+        Gate {
+            auth: Auth::open(&s.common.data)?,
+            store: Store(s.common.data.clone()),
+            overlay: fs::read_to_string(&s.common.overlay).context("reading the overlay")?,
+            proxy: proxies(&s.common)?,
+            app_csp: s.common.app_csp,
+            editor: s.common.editor,
+            site: s.site,
+            build: l.build,
+            policy: l.policy,
+            base: l.base,
+            allowed: l.allowed,
+            target: Some(target),
+            locks: Mutex::new(HashMap::new()),
+            app_origin: s.app_origin,
+            gate_origin: s.gate_origin,
+            local: None,
+        },
+    )
 }
 
 fn local(l: Local) -> Result<()> {
     let loaded = load(&l.common, true)?;
     let origin = format!("http://localhost:{}", l.port);
     println!("Open {origin}. Only this machine can.");
-    start(SocketAddr::from(([127, 0, 0, 1], l.port)), Gate {
-        auth: Auth::open(&l.common.data)?,
-        store: Store(l.common.data.clone()),
-        overlay: fs::read_to_string(&l.common.overlay).context("reading the overlay")?,
-        proxy: proxies(&l.common)?,
-        app_csp: l.common.app_csp,
-        editor: l.common.editor,
-        site: None,
-        build: loaded.build,
-        policy: loaded.policy,
-        base: loaded.base,
-        allowed: loaded.allowed,
-        target: None,
-        locks: Mutex::new(HashMap::new()),
-        app_origin: origin,
-        gate_origin: format!("http://127.0.0.1:{}", l.port),
-        local: Some(Person { email: "you@localhost".into(), name: "You".into() }),
-    })
+    start(
+        SocketAddr::from(([127, 0, 0, 1], l.port)),
+        Gate {
+            auth: Auth::open(&l.common.data)?,
+            store: Store(l.common.data.clone()),
+            overlay: fs::read_to_string(&l.common.overlay).context("reading the overlay")?,
+            proxy: proxies(&l.common)?,
+            app_csp: l.common.app_csp,
+            editor: l.common.editor,
+            site: None,
+            build: loaded.build,
+            policy: loaded.policy,
+            base: loaded.base,
+            allowed: loaded.allowed,
+            target: None,
+            locks: Mutex::new(HashMap::new()),
+            app_origin: origin,
+            gate_origin: format!("http://127.0.0.1:{}", l.port),
+            local: Some(Person { email: "you@localhost".into(), name: "You".into() }),
+        },
+    )
 }
 
 fn start(listen: SocketAddr, gate: Gate) -> Result<()> {

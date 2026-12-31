@@ -107,7 +107,13 @@ pub fn inspect(tap: &Tapped, files: &impl Files, paths: &[String], near: &impl F
 
 type Load<'l> = dyn FnMut(&str, &mut Vec<(String, Scan)>) -> Result<Option<usize>, ParseError> + 'l;
 
-fn find(text: &str, chain: &[(usize, u32)], scans: &mut Vec<(String, Scan)>, load: &mut Load, near: &impl Fn(&str) -> Vec<String>) -> Result<TextState, ParseError> {
+fn find(
+    text: &str,
+    chain: &[(usize, u32)],
+    scans: &mut Vec<(String, Scan)>,
+    load: &mut Load,
+    near: &impl Fn(&str) -> Vec<String>,
+) -> Result<TextState, ParseError> {
     let hit = |i: usize, s: &Site, scans: &[(String, Scan)]| TextState::Words { text: text.into(), at: scans[i].1.loc(&scans[i].0, s) };
     // Outwards from the tap: the first element that holds these words wins.
     for (n, &(i, ord)) in chain.iter().enumerate() {
@@ -132,7 +138,9 @@ fn find(text: &str, chain: &[(usize, u32)], scans: &mut Vec<(String, Scan)>, loa
             involved.push(i);
         }
     }
-    let lists = |i: usize, scans: &[(String, Scan)]| -> Vec<Site> { scans[i].1.sites.iter().filter(|s| matches!(s.place, Place::Prop(_)) && same(&s.value, text)).cloned().collect() };
+    let lists = |i: usize, scans: &[(String, Scan)]| -> Vec<Site> {
+        scans[i].1.sites.iter().filter(|s| matches!(s.place, Place::Prop(_)) && same(&s.value, text)).cloned().collect()
+    };
     let pick = |found: Vec<(usize, Site)>, scans: &[(String, Scan)]| match &found[..] {
         [] => None,
         [(i, s)] => Some(hit(*i, s, scans)),

@@ -1,0 +1,124 @@
+// A whole setup on one machine: the sample app's API, a Git remote, and a gate in front of both builds.
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { serve } from '@workshop/server'
+
+const root = join(import.meta.dirname, '..')
+const web = 'examples/workshop/apps/web'
+export const gateBinary = process.env.PROTEUS_GATE ?? join(root, 'target/debug/proteus-gate')
+/** A strict policy, so the tests fail if the editor ever needs a looser one. */
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; object-src 'none'"
+
+export interface World {
+  app: string
+  gate: string
+  /** Bare repo standing in for the code host. */
+  remote: string
+  api: Awaited<ReturnType<typeof serve>>
+  /** What was asked of the stand-in for GitHub. */
+  pulls: { title: string; body: string; head: string; base: string }[]
+  invite(email: string, name: string): string
+  cli(...args: string[]): { code: number; out: string }
+  git(...args: string[]): string
+  /** Edits a file on main, as a developer would. */
+  develop(path: string, change: (text: string) => string): string
+  /** Serves a new release made from a commit. */
+  release(commit: string): Promise<void>
+  close(): void
+}
+
+export async function world(options: { port: number }): Promise<World> {
+  for (const need of [gateBinary, join(root, web, 'dist-live-edit'), join(root, web, 'dist'), join(root, 'packages/overlay/dist/overlay.js')]) {
+    if (!existsSync(need)) throw new Error(`${need} is missing. Run pnpm build, pnpm example and cargo build first.`)
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'proteus-e2e-'))
+  const work = join(dir, 'work')
+  const remote = join(dir, 'remote.git')
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  mkdirSync(work)
+  const tracked = run(root, 'ls-files', '--cached', '--others', '--exclude-standard', 'examples/workshop').split('\n')
+  for (const f of tracked) if (existsSync(join(root, f))) cpSync(join(root, f), join(work, f), { recursive: true })
+  run(work, 'init', '-q', '-b', 'main')
+  run(work, 'add', '-A')
+  run(work, 'commit', '-qm', 'Workshop')
+  run(dir, 'clone', '-q', '--bare', work, remote)
+  run(work, 'remote', 'add', 'origin', remote)
+  run(dir, 'clone', '-q', remote, 'clone')
+
+  const api = await serve(0)
+  const pulls: World['pulls'] = []
+  const github = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c
+    const ok = req.method === 'POST' && req.url === '/repos/workshop/app/pulls' && req.headers.authorization === 'Bearer sample-github-token'
+    if (ok) pulls.push(JSON.parse(body))
+    res.writeHead(ok ? 201 : 401, { 'content-type': 'application/json' }).end(JSON.stringify(ok ? { html_url: `http://127.0.0.1/workshop/app/pull/${pulls.length}` } : { message: 'Bad credentials' }))
+  })
+  await new Promise<void>((ok) => github.listen(0, '127.0.0.1', ok))
+  const githubPort = (github.address() as { port: number }).port
+  writeFileSync(join(dir, 'token'), 'sample-github-token\n')
+
+  const app = `http://app.localhost:${options.port}`
+  const gate = `http://gate.localhost:${options.port}`
+  const data = join(dir, 'data')
+  let child: ChildProcess | undefined
+  const start = async (commit: string) => {
+    child?.kill()
+    if (child) await new Promise((ok) => child!.once('exit', ok))
+    const editor = join(dir, `editor-${commit}`)
+    if (!existsSync(editor)) cpSync(join(root, web, 'dist-live-edit'), editor, { recursive: true })
+    const manifest = JSON.parse(readFileSync(join(root, web, 'dist-live-edit.manifest.json'), 'utf8'))
+    writeFileSync(`${editor}.manifest.json`, JSON.stringify({ ...manifest, commit, dirty: false }))
+    child = spawn(gateBinary, [
+      'serve', '--repo', join(dir, 'clone'), '--editor', editor, '--site', join(root, web, 'dist'), '--overlay', join(root, 'packages/overlay/dist/overlay.js'),
+      '--data', data, '--listen', `127.0.0.1:${options.port}`, '--app-origin', app, '--gate-origin', gate, '--proxy', `/graphql=http://127.0.0.1:${api.port}`,
+      '--app-csp', CSP, '--github', 'workshop/app', '--github-token-file', join(dir, 'token'), '--github-api', `http://127.0.0.1:${githubPort}`,
+    ], { stdio: ['ignore', 'ignore', 'pipe'] })
+    await new Promise<void>((ok, fail) => {
+      child!.stderr!.on('data', (d: Buffer) => {
+        const s = d.toString()
+        if (s.includes('listening')) ok()
+        else process.stderr.write(`[gate] ${s}`)
+      })
+      child!.once('exit', (c) => fail(new Error(`the gate stopped with ${c}`)))
+    })
+  }
+  await start(run(work, 'rev-parse', 'HEAD'))
+
+  const cli = (...args: string[]) => {
+    try {
+      return { code: 0, out: execFileSync(gateBinary, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) }
+    } catch (e) {
+      const x = e as { status: number; stdout: string }
+      return { code: x.status, out: x.stdout }
+    }
+  }
+  return {
+    app, gate, remote, api, pulls, cli,
+    invite: (email, name) => cli('invite', '--data', data, '--gate-origin', gate, '--name', name, email).out.trim(),
+    git: (...args) => run(remote, ...args),
+    develop(path, change) {
+      run(work, 'pull', '-q', 'origin', 'main')
+      const file = join(work, path)
+      const next = change(readFileSync(file, 'utf8'))
+      writeFileSync(file, next)
+      run(work, 'commit', '-qam', 'A developer change')
+      run(work, 'push', '-q', 'origin', 'main')
+      return run(work, 'rev-parse', 'HEAD')
+    },
+    async release(commit) {
+      run(join(dir, 'clone'), 'fetch', '-q', 'origin')
+      await start(commit)
+    },
+    close() {
+      child?.removeAllListeners('exit')
+      child?.kill()
+      api.close()
+      github.close()
+      rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}

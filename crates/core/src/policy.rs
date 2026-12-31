@@ -45,11 +45,38 @@ impl Default for Policy {
     /// Words React apps commonly pass as props, and a small set of Tailwind choices.
     fn default() -> Self {
         let words = [
-            "title", "alt", "placeholder", "aria-label", "aria-description", "label", "heading", "header", "subtitle",
-            "description", "caption", "message", "hint", "helperText", "emptyText", "tooltip", "text", "children",
+            "title",
+            "alt",
+            "placeholder",
+            "aria-label",
+            "aria-description",
+            "label",
+            "heading",
+            "header",
+            "subtitle",
+            "description",
+            "caption",
+            "message",
+            "hint",
+            "helperText",
+            "emptyText",
+            "tooltip",
+            "text",
+            "children",
         ];
         let looks: [(&str, &[(&str, &str)]); 6] = [
-            ("Text size", &[("Extra small", "text-xs"), ("Small", "text-sm"), ("Normal", "text-base"), ("Large", "text-lg"), ("Extra large", "text-xl"), ("Heading", "text-2xl"), ("Big heading", "text-3xl")]),
+            (
+                "Text size",
+                &[
+                    ("Extra small", "text-xs"),
+                    ("Small", "text-sm"),
+                    ("Normal", "text-base"),
+                    ("Large", "text-lg"),
+                    ("Extra large", "text-xl"),
+                    ("Heading", "text-2xl"),
+                    ("Big heading", "text-3xl"),
+                ],
+            ),
             ("Text weight", &[("Normal", "font-normal"), ("Medium", "font-medium"), ("Semibold", "font-semibold"), ("Bold", "font-bold")]),
             ("Text color", &[("Default", "text-foreground"), ("Muted", "text-muted-foreground"), ("Warning", "text-destructive")]),
             ("Alignment", &[("Left", "text-left"), ("Center", "text-center"), ("Right", "text-right")]),

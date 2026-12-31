@@ -23,7 +23,10 @@ pub fn signed_out() -> String {
 }
 
 pub fn signin(token: &str) -> String {
-    format!("<h1>Edit the site</h1><p>You'll see the site as usual, with a small toolbar for changing words and looks. Nothing goes live until you send it and someone checks it.</p><form method=\"post\" action=\"/signin\"><input type=\"hidden\" name=\"token\" value=\"{}\"><button>Start editing</button></form>", esc(token))
+    format!(
+        "<h1>Edit the site</h1><p>You'll see the site as usual, with a small toolbar for changing words and looks. Nothing goes live until you send it and someone checks it.</p><form method=\"post\" action=\"/signin\"><input type=\"hidden\" name=\"token\" value=\"{}\"><button>Start editing</button></form>",
+        esc(token)
+    )
 }
 
 pub fn expired() -> String {
@@ -39,7 +42,10 @@ fn what(v: &View) -> String {
 pub fn send(views: &[View], pick: Option<&[u32]>, version: u64, token: &str, app: &str, note: Option<&str>) -> String {
     let note = note.map(|n| format!("<p class=\"note\" role=\"alert\">{}</p>", esc(n))).unwrap_or_default();
     if views.is_empty() {
-        return format!("<h1>Nothing to send</h1>{note}<p>Changes you make on the site are listed here.</p><p><a class=\"button\" href=\"{}\">Back to the site</a></p>", esc(app));
+        return format!(
+            "<h1>Nothing to send</h1>{note}<p>Changes you make on the site are listed here.</p><p><a class=\"button\" href=\"{}\">Back to the site</a></p>",
+            esc(app)
+        );
     }
     let rows: String = views
         .iter()
@@ -65,7 +71,11 @@ pub fn send(views: &[View], pick: Option<&[u32]>, version: u64, token: &str, app
 
 pub fn sent(n: usize, url: Option<&str>, app: &str) -> String {
     let link = url.map(|u| format!(" <a href=\"{}\" rel=\"noopener\">See the request</a>.", esc(u))).unwrap_or_default();
-    format!("<h1>Sent</h1><p>{} with a developer now.{link}</p><p>You'll keep seeing your version until it's live for everyone.</p><p><a class=\"button\" href=\"{}\">Back to the site</a></p>", if n == 1 { "Your change is".into() } else { format!("Your {n} changes are") }, esc(app))
+    format!(
+        "<h1>Sent</h1><p>{} with a developer now.{link}</p><p>You'll keep seeing your version until it's live for everyone.</p><p><a class=\"button\" href=\"{}\">Back to the site</a></p>",
+        if n == 1 { "Your change is".into() } else { format!("Your {n} changes are") },
+        esc(app)
+    )
 }
 
 pub fn home(who: &Person, list: &List, views: &[View]) -> String {
@@ -79,7 +89,12 @@ pub fn home(who: &Person, list: &List, views: &[View]) -> String {
         .map(|s| {
             let live = !views.iter().any(|v| v.sent.as_deref() == Some(&s.id));
             let link = s.url.as_ref().map(|u| format!(" <a href=\"{}\" rel=\"noopener\">See the request</a>", esc(u))).unwrap_or_default();
-            format!("<li>{} {}, {}.{link}</li>", s.changes.len(), if s.changes.len() == 1 { "change" } else { "changes" }, if live { "live" } else { "with a developer" })
+            format!(
+                "<li>{} {}, {}.{link}</li>",
+                s.changes.len(),
+                if s.changes.len() == 1 { "change" } else { "changes" },
+                if live { "live" } else { "with a developer" }
+            )
         })
         .collect();
     let sends = if sends.is_empty() { String::new() } else { format!("<h2>Sent before</h2><ul class=\"plain\">{sends}</ul>") };

@@ -46,7 +46,12 @@ pub fn classify(before: &str, after: &str, path: &str, policy: &Policy) -> Resul
     }
     for e in &a.elements {
         let tokens = |s: &Scan| -> Vec<Vec<String>> {
-            let v: Vec<_> = s.sites.iter().filter(|s| s.ord == Some(e.ord) && s.place == Place::Class).map(|s| s.value.split_whitespace().map(String::from).collect()).collect();
+            let v: Vec<_> = s
+                .sites
+                .iter()
+                .filter(|s| s.ord == Some(e.ord) && s.place == Place::Class)
+                .map(|s| s.value.split_whitespace().map(String::from).collect())
+                .collect();
             if v.is_empty() { vec![vec![]] } else { v }
         };
         for (x, y) in tokens(&a).iter().zip(&tokens(&b)) {

@@ -87,7 +87,10 @@ impl<F: Files> Desk<'_, F> {
                 let path = c.edit.at().path.clone();
                 let name = |look: &str, class: &Option<String>| -> String {
                     let l = self.policy.look(look);
-                    class.as_ref().map_or_else(|| "None".into(), |c| l.and_then(|l| l.options.iter().find(|o| o.class == *c)).map_or_else(|| c.clone(), |o| o.name.clone()))
+                    class.as_ref().map_or_else(
+                        || "None".into(),
+                        |c| l.and_then(|l| l.options.iter().find(|o| o.class == *c)).map_or_else(|| c.clone(), |o| o.name.clone()),
+                    )
                 };
                 let (from, to, look) = match &c.edit {
                     Edit::Words { from, to, .. } => (from.clone(), to.clone(), None),
@@ -97,7 +100,19 @@ impl<F: Files> Desk<'_, F> {
                     Status::Ready => None,
                     Status::Clash { now } => Some(now.clone().unwrap_or_default()),
                 };
-                View { id: c.id, kind: c.edit.level(), from, to, look, route: c.route.clone(), shared: self.shared(&path), clash, path, sent: c.sent.clone(), cold: self.cold(set, c.id) }
+                View {
+                    id: c.id,
+                    kind: c.edit.level(),
+                    from,
+                    to,
+                    look,
+                    route: c.route.clone(),
+                    shared: self.shared(&path),
+                    clash,
+                    path,
+                    sent: c.sent.clone(),
+                    cold: self.cold(set, c.id),
+                }
             })
             .collect()
     }

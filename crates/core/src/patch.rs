@@ -50,7 +50,9 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
     let known: HashSet<String> = top_level(&old).into_iter().map(|n| n.0).collect();
     let was: HashMap<Vec<String>, String> = pieces(&before, &old).into_iter().map(|p| (p.names, p.text)).collect();
     let mut out = Patch::default();
-    let imports = |src: &str, p: &Program| -> Vec<String> { p.body.iter().filter(|s| matches!(s, Statement::ImportDeclaration(_))).map(|s| text(src, s.span())).collect() };
+    let imports = |src: &str, p: &Program| -> Vec<String> {
+        p.body.iter().filter(|s| matches!(s, Statement::ImportDeclaration(_))).map(|s| text(src, s.span())).collect()
+    };
     if imports(&before, &old) != imports(&after, &new) {
         out.cold.push("imports".into());
         return Ok(out);
@@ -91,11 +93,7 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
     let body = into_scope(&refreshed, &known)?;
     // Anything new that the page's copy has no name for stays local to the patch.
     out.names.retain(|n| known.contains(n));
-    out.code = format!(
-        "{}const $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\nreturn {{{}}}",
-        lowered.jsx,
-        out.names.join(",")
-    );
+    out.code = format!("{}const $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\nreturn {{{}}}", lowered.jsx, out.names.join(","));
     Ok(out)
 }
 
@@ -107,7 +105,9 @@ fn pieces(src: &str, p: &Program) -> Vec<Piece> {
     let mut out = vec![];
     let mut decl = |d: &Declaration, whole: Span| {
         out.push(match d {
-            Declaration::FunctionDeclaration(f) => Piece { names: f.id.iter().map(|i| i.name.to_string()).collect(), text: text(src, f.span), swap: Swap::Component },
+            Declaration::FunctionDeclaration(f) => {
+                Piece { names: f.id.iter().map(|i| i.name.to_string()).collect(), text: text(src, f.span), swap: Swap::Component }
+            }
             Declaration::VariableDeclaration(v) => {
                 let names: Vec<String> = v.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()).map(|i| i.name.to_string()).collect();
                 let kinds: Vec<Swap> = v.declarations.iter().map(|d| d.init.as_ref().map_or(Swap::No, swap_of)).collect();
@@ -120,7 +120,9 @@ fn pieces(src: &str, p: &Program) -> Vec<Piece> {
                 };
                 Piece { names, text: text(src, v.span), swap }
             }
-            Declaration::TSEnumDeclaration(_) | Declaration::ClassDeclaration(_) => Piece { names: d.id().iter().map(|i| i.name.to_string()).collect(), text: text(src, whole), swap: Swap::No },
+            Declaration::TSEnumDeclaration(_) | Declaration::ClassDeclaration(_) => {
+                Piece { names: d.id().iter().map(|i| i.name.to_string()).collect(), text: text(src, whole), swap: Swap::No }
+            }
             // Types disappear.
             _ => return,
         });

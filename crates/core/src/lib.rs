@@ -5,8 +5,8 @@
 //! Nothing in this crate knows about a router, a data library or a bundler.
 
 mod changes;
-mod desk;
 mod classify;
+mod desk;
 mod edit;
 mod instrument;
 mod js;
@@ -19,15 +19,15 @@ mod trace;
 mod wasm;
 
 pub use changes::{Change, ChangeSet, Edit, Files, Rendered, Status};
-pub use desk::{Build, Desk, Unshown, View};
 pub use classify::{Diff, Level, classify};
+pub use desk::{Build, Desk, Unshown, View};
 pub use edit::{EditError, check_words, set_look, set_words};
 pub use instrument::instrument;
 pub use mark::mark;
 pub use patch::{Patch, patch};
 pub use policy::{Look, LookOption, Policy};
 pub use scan::{Element, Loc, Place, Scan, Site, scan};
-pub use trace::{Inspect, LookState, MarkId, TextState, Tapped, inspect};
+pub use trace::{Inspect, LookState, MarkId, Tapped, TextState, inspect};
 
 /// The source did not parse. Holds the first parser message.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -24,7 +24,7 @@ use tower::ServiceExt;
 use crate::{
     auth::{Auth, Door, Person, now},
     repo::Snapshot,
-    send::{self, Stop, Target},
+    send::{Deployed, Stop, Target},
     store::{List, Sent, Store},
     view,
 };
@@ -109,7 +109,12 @@ impl Gate {
     }
     fn cookie(&self, headers: &HeaderMap, door: Door) -> Option<String> {
         let name = door.cookie(self.secure());
-        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('=').map(String::from))
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('=').map(String::from))
     }
     fn who(&self, headers: &HeaderMap, door: Door) -> Option<Person> {
         self.local.clone().or_else(|| self.auth.check(&self.cookie(headers, door)?, door))
@@ -213,7 +218,9 @@ struct PatchQuery {
 }
 async fn patch_js(State(g): State<G>, Query(q): Query<PatchQuery>, headers: HeaderMap) -> Reply {
     let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let Ok(have) = serde_json::from_str::<BTreeMap<u32, Vec<String>>>(if q.have.is_empty() { "{}" } else { &q.have }) else { return Ok(StatusCode::BAD_REQUEST.into_response()) };
+    let Ok(have) = serde_json::from_str::<BTreeMap<u32, Vec<String>>>(if q.have.is_empty() { "{}" } else { &q.have }) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    };
     let code = blocking(move || g.with_list(&who, |l| g.desk().script(&l.set, &have, q.without).map(|r| r.0).map_err(anyhow::Error::msg))).await?;
     Ok(script(code))
 }
@@ -243,6 +250,9 @@ struct One {
     id: u32,
 }
 
+/// Work on one person's list. The inner error is a sentence for them.
+type Step = Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>;
+
 async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<String>, headers: HeaderMap, body: Body) -> Reply {
     let Some(who) = g.who(&headers, Door::App) else { return Ok(refuse(StatusCode::UNAUTHORIZED, "Sign in again to keep editing.")) };
     // Only the app's own page may ask, and only in a way a plain form can't.
@@ -253,14 +263,19 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     }
     let Ok(body) = to_bytes(body, 64 * 1024).await else { return Ok(refuse(StatusCode::PAYLOAD_TOO_LARGE, "That's too much at once.")) };
     let bad = || Ok(refuse(StatusCode::BAD_REQUEST, "That request didn't make sense."));
-    let run = move |f: Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>| async move {
-        blocking(move || g.with_list(&who, |l| Ok(match f(&g, l)? {
-            Ok(mut v) => {
-                v["state"] = g.state(&who, l);
-                Ok(v)
-            }
-            Err(e) => Err(e),
-        }))).await
+    let run = move |f: Step| async move {
+        blocking(move || {
+            g.with_list(&who, |l| {
+                Ok(match f(&g, l)? {
+                    Ok(mut v) => {
+                        v["state"] = g.state(&who, l);
+                        Ok(v)
+                    }
+                    Err(e) => Err(e),
+                })
+            })
+        })
+        .await
     };
     let out = match op.as_str() {
         "inspect" => {
@@ -281,7 +296,10 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
         "undo" | "keep" => {
             let Ok(One { id }) = serde_json::from_slice::<One>(&body) else { return bad() };
             let undo = op == "undo";
-            run(Box::new(move |_, l| Ok(if if undo { l.set.undo(id) } else { l.set.keep_mine(id) } { Ok(json!({})) } else { Err("That change isn't in your list any more.".into()) }))).await?
+            run(Box::new(move |_, l| {
+                Ok(if if undo { l.set.undo(id) } else { l.set.keep_mine(id) } { Ok(json!({})) } else { Err("That change isn't in your list any more.".into()) })
+            }))
+            .await?
         }
         _ => return Ok(StatusCode::NOT_FOUND.into_response()),
     };
@@ -348,7 +366,9 @@ async fn site(State(g): State<G>, req: Request) -> Reply {
     let mut res = match file(root, &path).await {
         Some(r) => r,
         // A page address the router handles. A missing script must stay missing.
-        None if req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html")) => file(root, "/index.html").await.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+        None if req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html")) => {
+            file(root, "/index.html").await.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     };
     let h = res.headers_mut();
@@ -504,7 +524,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
             }
             let Some(target) = &g.target else { return Ok(Err(Stop("Sending isn't set up here.".into()))) };
             let views = g.desk().views(&l.set);
-            match send::send(target, l, &pick, &views, &g.base, &g.allowed, &g.policy, &who) {
+            match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, l, &pick, &views, &who) {
                 Ok(done) => {
                     for c in l.set.changes.iter_mut().filter(|c| pick.contains(&c.id) && c.sent.is_none()) {
                         c.sent = Some(done.id.clone());

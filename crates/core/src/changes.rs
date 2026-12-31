@@ -53,7 +53,9 @@ impl Edit {
 pub enum Status {
     Ready,
     /// The deployed version now says something else here.
-    Clash { now: Option<String> },
+    Clash {
+        now: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,7 +261,8 @@ impl ChangeSet {
                         c.status = Status::Clash { now: None };
                         return !sent;
                     }
-                    let on: Vec<&str> = s.sites.iter().filter(|x| x.ord == at.ord && x.place == Place::Class).flat_map(|x| x.value.split_whitespace()).collect();
+                    let on: Vec<&str> =
+                        s.sites.iter().filter(|x| x.ord == at.ord && x.place == Place::Class).flat_map(|x| x.value.split_whitespace()).collect();
                     let now = policy.look(look).and_then(|l| l.options.iter().rev().find(|o| on.contains(&o.class.as_str()))).map(|o| o.class.clone());
                     if now == *to {
                         return false;

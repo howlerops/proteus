@@ -4,11 +4,20 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": { "source": "./src/index.ts", "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "files": ["dist", "core.wasm", "runtime.js"],
+  "files": [
+    "dist",
+    "core.wasm",
+    "runtime.js"
+  ],
   "scripts": {
-    "build": "tsc -p ."
+    "build": "tsc -p .",
+    "check": "tsc --noEmit -p ."
   },
   "dependencies": {
     "react-refresh": "^0.19.0"

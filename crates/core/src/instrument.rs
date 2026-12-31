@@ -41,16 +41,15 @@ pub fn instrument(js: &str, path: &str, file: u32, runtime: &str) -> Result<Stri
         }
     }
     let runtime = serde_json::to_string(runtime).expect("a string");
-    Ok(format!(
-        "import {runtime};\nconst $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\n__LE__.m({file},{{{scope}}});\n"
-    ))
+    Ok(format!("import {runtime};\nconst $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\n__LE__.m({file},{{{scope}}});\n"))
 }
 
 /// Names declared or imported at the top of a module, and whether each is an import.
 pub(crate) fn top_level(program: &Program) -> Vec<(String, bool)> {
     let sem = SemanticBuilder::new().build(program).semantic;
     let sc = sem.scoping();
-    let mut names: Vec<(String, bool)> = sc.iter_bindings_in(sc.root_scope_id()).map(|s| (sc.symbol_name(s).to_string(), sc.symbol_flags(s).is_import())).collect();
+    let mut names: Vec<(String, bool)> =
+        sc.iter_bindings_in(sc.root_scope_id()).map(|s| (sc.symbol_name(s).to_string(), sc.symbol_flags(s).is_import())).collect();
     names.sort();
     names
 }
@@ -61,7 +60,13 @@ mod tests {
 
     #[test]
     fn opens_the_module() {
-        let out = instrument("import { useState } from 'react';\nexport const a = 1;\nexport function Card() { const [x] = useState(0); return x }\n", "src/a.tsx", 4, "rt").unwrap();
+        let out = instrument(
+            "import { useState } from 'react';\nexport const a = 1;\nexport function Card() { const [x] = useState(0); return x }\n",
+            "src/a.tsx",
+            4,
+            "rt",
+        )
+        .unwrap();
         assert!(out.contains("export let a = 1"), "{out}");
         assert!(out.contains("get Card(){return Card},set Card(v){Card=v}"), "{out}");
         assert!(out.contains("get useState(){return useState},}") || out.contains("get useState(){return useState},"), "{out}");
