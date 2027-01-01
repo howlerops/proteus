@@ -295,7 +295,8 @@ mod tests {
         let top = d.path().join("deep");
         fs::create_dir(&top).unwrap();
         let mut at = openat(CWD, &top, FOLDER, Mode::empty()).unwrap();
-        for _ in 0..20_000 {
+        // macOS goes all the way up for each one it makes or moves, and agents don't run there.
+        for _ in 0..if cfg!(target_os = "macos") { 1_000 } else { 20_000 } {
             rustix::fs::mkdirat(&at, "d", Mode::RWXU).unwrap();
             at = openat(&at, "d", FOLDER, Mode::empty()).unwrap();
         }
