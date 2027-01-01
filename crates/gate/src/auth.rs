@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +18,7 @@ use proteus_core::plain;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{company::Who, log};
+use crate::{company::Who, log, tree::clear};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -206,44 +205,6 @@ pub fn private_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?)
-}
-
-/// Removes a folder an agent could write to, also when it shut parts of it. Whatever an agent left there, and
-/// even if it's still at work, this changes nothing outside the folder. `rm` takes folders of any depth, where
-/// Rust's own way needs room for each.
-pub fn clear(dir: &Path) {
-    let rm = || {
-        let _ = Command::new("rm").arg("-rf").arg("--").arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        fs::symlink_metadata(dir).is_err()
-    };
-    if fs::symlink_metadata(dir).is_err() || rm() {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    if let Ok(top) = folder(rustix::fs::CWD, dir.as_os_str()) {
-        open_up(&top, 0);
-    }
-    if !rm() {
-        eprintln!("{} couldn't be removed", dir.display());
-    }
-}
-/// A folder itself, and never what a link in its place leads to.
-#[cfg(target_os = "linux")]
-fn folder(at: impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> rustix::io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags};
-    rustix::fs::openat(at, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-}
-/// Goes by the open folder and not by its path, where an agent could put something else in the meantime.
-#[cfg(target_os = "linux")]
-fn open_up(dir: &std::os::fd::OwnedFd, deep: u32) {
-    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
-    let here = format!("/proc/self/fd/{}", dir.as_raw_fd());
-    let _ = fs::set_permissions(&here, fs::Permissions::from_mode(0o700));
-    for e in fs::read_dir(&here).into_iter().flatten().flatten().filter(|_| deep < 500) {
-        if let Ok(next) = folder(dir, &e.file_name()) {
-            open_up(&next, deep + 1);
-        }
-    }
 }
 
 impl Auth {
@@ -1031,53 +992,6 @@ mod tests {
         assert!(!home.exists() && !out.exists());
         a.add_person("ana@example.com", "Ana", None).unwrap();
         assert_ne!(a.person("ana@example.com").unwrap().key(), old.key());
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn clearing_a_folder_never_reaches_past_it() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let d = tempfile::tempdir().unwrap();
-        let (own, other) = (d.path().join("own"), d.path().join("other"));
-        fs::create_dir(&other).unwrap();
-        fs::write(other.join("kept"), "x").unwrap();
-        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
-        let mode = || fs::metadata(&other).unwrap().permissions().mode() & 0o777;
-        for round in 0..40 {
-            fs::create_dir_all(own.join("a/b")).unwrap();
-            fs::create_dir(own.join("real")).unwrap();
-            symlink(&other, own.join("link")).unwrap();
-            fs::set_permissions(own.join("a"), fs::Permissions::from_mode(0o500)).unwrap();
-            let over = std::sync::atomic::AtomicBool::new(false);
-            std::thread::scope(|s| {
-                // An agent that keeps putting a link where a folder was.
-                s.spawn(|| {
-                    while !over.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ =
-                            rustix::fs::renameat_with(rustix::fs::CWD, own.join("real"), rustix::fs::CWD, own.join("link"), rustix::fs::RenameFlags::EXCHANGE);
-                    }
-                });
-                for _ in 0..50 {
-                    open_up(&folder(rustix::fs::CWD, own.as_os_str()).unwrap(), 0);
-                }
-                over.store(true, std::sync::atomic::Ordering::Relaxed);
-            });
-            assert_eq!(mode(), 0o755, "round {round}");
-            clear(&own);
-            assert!(!own.exists());
-        }
-        symlink(&other, &own).unwrap();
-        clear(&own);
-        assert!(mode() == 0o755 && other.join("kept").exists() && !own.exists());
-        // Deeper than any path can say.
-        fs::create_dir(&own).unwrap();
-        let mut at = folder(rustix::fs::CWD, own.as_os_str()).unwrap();
-        for _ in 0..20_000 {
-            rustix::fs::mkdirat(&at, "d", rustix::fs::Mode::from(0o700)).unwrap();
-            at = folder(&at, "d".as_ref()).unwrap();
-        }
-        clear(&own);
-        assert!(!own.exists());
     }
 
     #[test]

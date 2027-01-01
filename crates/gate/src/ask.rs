@@ -24,12 +24,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     acp::{Agent, kill},
-    auth::{Person, clear, now, random},
+    auth::{Person, now, random},
     confine::{self, Bounds},
     http::Gate,
     repo::{Repo, trouble},
     send::Stop,
     store::List,
+    tree::{Kind, Tree, clear, over},
 };
 
 /// Set by whoever runs the gate, in a file outside the repo, because it names commands to run.
@@ -157,6 +158,8 @@ const KINDS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "mjs", "css", "graphql
 const HOME: u64 = 2 << 30;
 const FILES: usize = 40;
 const BYTES: usize = 512 * 1024;
+/// How much all of a copy of the code may hold, which is read through before and after.
+const ALL: u64 = 4 << 30;
 
 impl Asks {
     pub fn open(config: Config, data: &Path) -> Result<Self> {
@@ -282,30 +285,38 @@ fn tail(b: &[u8]) -> String {
 }
 
 /// Every written file below a folder, without following links.
-fn walk(root: &Path) -> Result<BTreeMap<String, [u8; 32]>> {
+fn walk(tree: &Tree, until: Instant) -> Result<BTreeMap<String, [u8; 32]>> {
     let mut out = BTreeMap::new();
-    let mut todo = vec![PathBuf::new()];
-    while let Some(rel) = todo.pop() {
-        for e in fs::read_dir(root.join(&rel))? {
-            let e = e?;
-            let name = e.file_name();
-            let path = rel.join(&name);
-            let kind = e.file_type()?;
-            if MADE.iter().any(|m| name == *m) {
-                continue;
-            }
-            let shown = path.to_str().with_context(|| format!("{} has an odd name", path.display()))?.to_string();
-            if kind.is_dir() {
-                todo.push(path);
-            } else if kind.is_file() {
-                out.insert(shown, Sha256::digest(fs::read(root.join(&path))?).into());
-            } else {
-                // A link or a pipe. Marked so that a new one is noticed and refused.
-                out.insert(shown, [0; 32]);
-            }
-            ensure!(out.len() < 200_000, "too many files");
+    let mut room = ALL;
+    tree.each(|path, kind, _| {
+        let name = path.file_name().unwrap_or_default();
+        if MADE.iter().any(|m| name == *m) {
+            return Ok(false);
         }
-    }
+        let shown = path.to_str().with_context(|| format!("{} has an odd name", path.display()))?.to_string();
+        match kind {
+            Kind::Folder => {}
+            Kind::File => {
+                // It may be something else by now, which then fails here.
+                let mut f = tree.file(path)?;
+                let (mut hash, mut part) = (Sha256::new(), vec![0; 256 * 1024]);
+                loop {
+                    let n = f.read(&mut part)?;
+                    if n == 0 {
+                        break;
+                    }
+                    room = room.checked_sub(n as u64).ok_or_else(|| Stop(BIG.into()).because("there's too much in its folder"))?;
+                    ensure!(Instant::now() < until, Stop(LATE.into()));
+                    hash.update(&part[..n]);
+                }
+                out.insert(shown, hash.finalize().into());
+            }
+            // A link or a pipe. Marked so that a new one is noticed and refused.
+            Kind::Other => _ = out.insert(shown, [0; 32]),
+        }
+        ensure!(out.len() < 200_000, "too many files");
+        Ok(true)
+    })?;
     Ok(out)
 }
 
@@ -344,8 +355,14 @@ fn loads(css: &str) -> BTreeSet<&str> {
 }
 
 /// What changed between two walks of the same folder, if all of it is allowed.
-fn collect(dir: &Path, before: &BTreeMap<String, [u8; 32]>, texts: &dyn Fn(&str) -> Option<String>, roots: &BTreeSet<String>) -> Result<Vec<Piece>> {
-    let after = walk(dir)?;
+fn collect(
+    tree: &Tree,
+    until: Instant,
+    before: &BTreeMap<String, [u8; 32]>,
+    texts: &dyn Fn(&str) -> Option<String>,
+    roots: &BTreeSet<String>,
+) -> Result<Vec<Piece>> {
+    let after = walk(tree, until)?;
     let paths: BTreeSet<&String> = before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).collect();
     // Made again by every build, so whatever an agent did to them doesn't matter.
     let paths: Vec<&String> = paths.into_iter().filter(|p| !p.contains(".gen.") && !p.ends_with(".tsbuildinfo")).collect();
@@ -359,7 +376,7 @@ fn collect(dir: &Path, before: &BTreeMap<String, [u8; 32]>, texts: &dyn Fn(&str)
         let new = match after.get(p) {
             None => None,
             Some(_) => {
-                let b = read_plain(&dir.join(p))?;
+                let b = read_plain(tree, p)?;
                 ensure!(b.len() <= BYTES, Stop(BIG.into()).because(format!("it made {p} too big")));
                 Some(String::from_utf8(b).map_err(|_| refuse(p))?)
             }
@@ -376,13 +393,9 @@ fn collect(dir: &Path, before: &BTreeMap<String, [u8; 32]>, texts: &dyn Fn(&str)
 }
 
 /// Reads a file only if it still is one: the agent may have left something running.
-fn read_plain(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let f = fs::OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path)?;
-    ensure!(f.metadata()?.is_file(), "{} isn't a plain file", path.display());
+fn read_plain(tree: &Tree, path: &str) -> Result<Vec<u8>> {
     let mut out = vec![];
-    f.take(BYTES as u64 + 1).read_to_end(&mut out)?;
+    tree.file(Path::new(path))?.take(BYTES as u64 + 1).read_to_end(&mut out)?;
     Ok(out)
 }
 
@@ -613,7 +626,8 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
         copy(&base, &code)?
     }
     write_pieces(&code, &shown)?;
-    let before = walk(&code)?;
+    let tree = Tree::open(&code)?;
+    let before = walk(&tree, until)?;
     let old = |p: &str| shown.iter().find(|x| x.path == p).map_or_else(|| g.base.repo.read(&g.build.commit, p), |x| x.after.clone());
     // A reply goes on from the earlier result. What comes out is still one change, all of it checked again.
     let mut earlier = vec![];
@@ -634,7 +648,7 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     let mut tries = 0;
     loop {
         let said = agent.prompt(&ask)?;
-        let pieces = collect(&code, &before, &old, &roots)?;
+        let pieces = collect(&tree, until, &before, &old, &roots)?;
         if pieces.is_empty() || pieces == earlier {
             let why = if said.is_empty() { "The AI didn't change anything. Try saying more about what you'd like.".into() } else { said };
             bail!(Stop(why));
@@ -649,7 +663,7 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
             Ok(()) => {
                 let out = clean.join(&asks.config.out);
                 ensure!(out.join("index.html").is_file(), "the build made no index.html in {}", asks.config.out.display());
-                plain(&out)?;
+                plain(&Tree::open(&clean)?.inside(&asks.config.out)?)?;
                 let to = asks.built(who, id);
                 fs::create_dir_all(to.parent().expect("has one"))?;
                 clear(&to);
@@ -673,18 +687,16 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
 struct Tidy(PathBuf);
 impl Drop for Tidy {
     fn drop(&mut self) {
-        if size(&self.0) > HOME {
-            eprintln!("an agent's home folder grew past {} MB, so it was emptied. They need to sign their agent in again: {}", HOME >> 20, self.0.display());
+        if over(&self.0, HOME) {
+            eprintln!(
+                "an agent's home folder grew past {} MB, or couldn't be looked through, so it was emptied. They need to sign their agent in again: {}",
+                HOME >> 20,
+                self.0.display()
+            );
             clear(&self.0);
         }
     }
 }
-fn size(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let files = fs::read_dir(dir).into_iter().flatten().flatten();
-    files.filter_map(|e| e.metadata().ok().map(|m| if m.is_dir() { size(&e.path()) } else { m.blocks() * 512 })).sum()
-}
-
 struct Gone(PathBuf);
 impl Drop for Gone {
     fn drop(&mut self) {
@@ -737,22 +749,18 @@ fn clash() -> Stop {
     Stop("Something you asked for no longer fits, because the same part has changed since. Remove it and ask again.".into())
 }
 
+pub const LATE: &str = "That took too long, so it was stopped. Ask for a smaller part.";
 pub const BIG: &str = "That was too big for one go. Ask for a smaller part.";
 pub fn greedy() -> anyhow::Error {
     Stop(BIG.into()).because("it used more of the machine than one request may")
 }
 
 /// Plain files and folders only. A link in what a build made could point at anything on the machine.
-fn plain(dir: &Path) -> Result<()> {
-    for e in fs::read_dir(dir)? {
-        let e = e?;
-        let kind = e.file_type()?;
-        ensure!(kind.is_dir() || kind.is_file(), "the build made something that isn't a file: {}", e.path().display());
-        if kind.is_dir() {
-            plain(&e.path())?;
-        }
-    }
-    Ok(())
+fn plain(made: &Tree) -> Result<()> {
+    made.each(|path, kind, _| {
+        ensure!(kind != Kind::Other, "the build made something that isn't a file: {}", path.display());
+        Ok(true)
+    })
 }
 
 /// Runs the build with no network. Gives its last lines if it fails.
@@ -776,7 +784,7 @@ fn build(asks: &Asks, dir: &Path, tmp: &Path, until: Instant, stop: &AtomicBool)
         let late = Instant::now() > until;
         if late || stop.load(Ordering::Relaxed) {
             kill(&mut child);
-            bail!(Stop(if late { "That took too long, so it was stopped. Ask for a smaller part." } else { "You stopped this one." }.into()));
+            bail!(Stop(if late { LATE } else { "You stopped this one." }.into()));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -812,7 +820,7 @@ mod tests {
         assert!(roots(&["main.tsx".into()]).is_empty());
         assert!(off_limits("scripts/x.ts", &roots(&["main.tsx".into()])));
         std::os::unix::fs::symlink("/etc/passwd", d.path().join("out")).unwrap();
-        assert!(plain(d.path()).is_err());
+        assert!(plain(&Tree::open(d.path()).unwrap()).is_err());
     }
 
     #[test]
@@ -849,9 +857,11 @@ mod tests {
         put("apps/web/src/a.tsx", "one");
         put("apps/web/src/s.css", "@import 'tailwindcss';\nb{}");
         put("apps/web/vite.config.ts", "x");
-        let before = walk(d).unwrap();
+        let tree = Tree::open(d).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let before = walk(&tree, until).unwrap();
         let texts = |p: &str| Some(if p.ends_with("css") { "@import 'tailwindcss';\nb{}".to_string() } else { "one".into() });
-        let go = || collect(d, &before, &texts, &roots_of());
+        let go = || collect(&tree, until, &before, &texts, &roots_of());
         assert!(go().unwrap().is_empty());
         put("apps/web/src/a.tsx", "two");
         put("apps/web/src/b.tsx", "new");

@@ -16,6 +16,7 @@ mod send;
 mod serve;
 mod store;
 mod trace;
+mod tree;
 mod view;
 
 use std::{

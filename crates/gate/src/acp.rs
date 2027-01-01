@@ -98,7 +98,7 @@ impl Agent {
                 bail!(Stop("You stopped this one.".into()));
             }
             let left = self.until.saturating_duration_since(Instant::now());
-            ensure!(!left.is_zero(), Stop("That took too long, so it was stopped. Ask for a smaller part.".into()));
+            ensure!(!left.is_zero(), Stop(crate::ask::LATE.into()));
             let line = match self.lines.recv_timeout(left.min(Duration::from_millis(250))) {
                 Ok(l) => l,
                 Err(RecvTimeoutError::Timeout) => continue,

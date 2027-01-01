@@ -1,7 +1,7 @@
 // Limits on an agent and on the build it leads to, with a stand-in for each that breaks them on purpose.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -144,4 +144,36 @@ exit $code`, gateBinary, process.execPath, hog, join(process.execPath, '../..'))
   assert.equal(r.status, 97, r.stdout + r.stderr)
   assert.match(r.stdout + r.stderr, /it reached 1200 MB of memory/)
   assert.doesNotMatch(r.stdout, /left a group behind/)
+})
+
+test('a link put in the place of a folder while the gate reads leads nowhere', held, async () => {
+  const other = join(w.data, '../other')
+  mkdirSync(other)
+  writeFileSync(join(other, 'config.js'), 'export const secret = "only for this machine"\n')
+  const e = await editor(w)
+  for (let i = 0; i < 4; i++) {
+    const a = await e.ask(`reach into ${other} ${i}`)
+    assert.ok(['ready', 'failed'].includes(a.step))
+    for (const f of readdirSync(join(w.data, 'lists'))) assert.doesNotMatch(readFileSync(join(w.data, 'lists', f), 'utf8'), /only for this machine/)
+  }
+})
+
+test('pipes in the place of files hold up nobody', held, async () => {
+  const e = await editor(w)
+  const t = Date.now()
+  const a = await Promise.race([e.ask('put pipes where files were'), sleep(20_000)])
+  assert.ok(a, 'still at it')
+  assert.equal(a.step, 'failed')
+  assert.ok(Date.now() - t < 20_000)
+  for (let i = 0; i < 100 && jobs().length; i++) await sleep(100)
+  assert.deepEqual(jobs(), [])
+})
+
+test('folders without end don’t end the gate', held, async () => {
+  const e = await editor(w)
+  await e.ask('dig deep')
+  for (let i = 0; i < 100 && jobs().length; i++) await sleep(100)
+  assert.equal((await send(`${w.app}/`)).status, 200)
+  assert.match(w.log(), /home folder grew past 2048 MB, or couldn't be looked through, so it was emptied/)
+  assert.equal((await e.ask('show how late')).step, 'ready')
 })

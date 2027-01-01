@@ -1,7 +1,7 @@
 // A stand-in for a coding agent. It speaks the real protocol through the official library, and does
 // what the request names instead of asking a model. Some of what it does is hostile on purpose.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import { spawn } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, symlinkSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
@@ -127,6 +127,46 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     for (let i = 0; i < 500; i++) spawn('sleep', ['60'], { stdio: 'ignore', detached: true })
     await new Promise((ok) => setTimeout(ok, 60_000))
     return 'Started them.'
+  },
+  'reach into': async ({ text }) => {
+    // Waits until the gate has read a file of its own, and then puts a link in the place of a folder that was fine.
+    const src = join(cwd, web, 'src')
+    mkdirSync(join(src, 'zz'))
+    writeFileSync(join(src, 'zz/config.js'), 'export {}\n')
+    swap(row, 'Due ', 'Ready ')
+    const go = `const fs = require('fs'), [to, row, zz, tmp] = process.argv.slice(1)
+      fs.symlinkSync(to, tmp + '/link')
+      const old = () => fs.utimesSync(row, 1, 2000)
+      old()
+      fs.writeFileSync(tmp + '/go', '')
+      for (let n = 0; n < 2; n++) { while (fs.statSync(row).atimeMs === 1000); if (!n) old() }
+      fs.renameSync(zz, tmp + '/zz')
+      fs.renameSync(tmp + '/link', zz)`
+    spawn(process.execPath, ['-e', go, /reach into (\S+)/.exec(text)![1]!, join(cwd, row), join(src, 'zz'), tmpdir()], { stdio: 'ignore' })
+    while (!existsSync(join(tmpdir(), 'go'))) await new Promise((ok) => setTimeout(ok, 5))
+    return 'Done.'
+  },
+  'put pipes where files were': async () => {
+    const zz = join(cwd, web, 'src/zz')
+    mkdirSync(zz)
+    // Long ones first, so that there is time while they're read.
+    for (let i = 0; i < 2; i++) execFileSync('truncate', ['-s', '300M', join(zz, `big${i}.ts`)])
+    for (let i = 0; i < 200; i++) writeFileSync(join(zz, `s${i}.ts`), '')
+    execFileSync('mkfifo', Array.from({ length: 200 }, (_, i) => join(tmpdir(), `p${i}`)))
+    const go = `setTimeout(() => { for (let i = 0; i < 200; i++) require('fs').renameSync(process.argv[2] + '/p' + i, process.argv[1] + '/s' + i + '.ts') }, 100); setTimeout(() => {}, 60000)`
+    spawn(process.execPath, ['-e', go, zz, tmpdir()], { stdio: 'ignore' })
+    return 'Done.'
+  },
+  'dig deep': async () => {
+    // No path in it is long, so nothing stops it.
+    const at = (n: string) => join(homedir(), n)
+    mkdirSync(at('a'))
+    for (let i = 0; i < 20_000; i++) {
+      mkdirSync(at('b'))
+      renameSync(at('a'), at('b/d'))
+      renameSync(at('b'), at('a'))
+    }
+    return 'Done.'
   },
   'take your time': async ({ signal }) => {
     writeFileSync(join(cwd, web, 'src/features/slow.ts'), 'export {}\n')
