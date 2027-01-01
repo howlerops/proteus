@@ -1,5 +1,5 @@
 import { start } from '../packages/overlay/src/overlay.ts'
-import type { Edit, Inspect, Runtime, State, Transport } from '../packages/overlay/src/types.ts'
+import type { Ask, Edit, Inspect, Runtime, State, Transport } from '../packages/overlay/src/types.ts'
 
 const SAVED = 'proteus-demo'
 const $ = (id: string) => document.getElementById(id)!
@@ -9,9 +9,11 @@ const file = (name: string) => new URL(name, import.meta.url).href
 const people = [['c1', 'Ines Okafor', '555-0142', 'Leaves the lock on'], ['c2', 'Tom Vasquez', '555-0178', null], ['c3', 'Priya Lind', '555-0113', 'Prefers mornings'], ['c4', 'Marek Dunn', '555-0126', null]] as const
 const work = [['Touring bike', 'New chain', 'Friday', 0], ['City bike', 'Brakes', 'Monday', 3], ['Cargo bike', 'Service', 'Today', 0], ['Road bike', 'Wheel', 'Wednesday', 1]] as const
 const answers = {
-  jobs: work.map(([bike, job, due, daysLate], i) => ({ id: `j${i}`, bike, work: job, due, daysLate, customer: { id: people[i]![0], name: people[i]![1] } })),
+  jobs: work.map(([bike, job, due, daysLate], i) => ({ id: `j${i}`, bike, work: job, due, daysLate, customer: { id: people[i]![0], name: people[i]![1] } as object | null })),
   customers: people.map(([id, name, phone, note]) => ({ id, name, phone, note })),
 }
+/** Who could be asked, if this were a real setup. */
+const harnesses = [['teumi', 'Teumi'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['omp', 'oh-my-pi']].map(([id, name]) => ({ id: id!, name: name! }))
 const realFetch = globalThis.fetch.bind(globalThis)
 globalThis.fetch = async (input, init) => {
   if (String(input) !== '/graphql') return realFetch(input, init)
@@ -64,15 +66,18 @@ async function main() {
   } catch {
     open()
   }
+  let asks: Ask[] = []
   const state = (): State => {
     const s = call<State & { set: object }>({ op: 'state' })
     try {
       localStorage.setItem(SAVED, JSON.stringify(s.set))
     } catch {}
-    return { ...s, name: 'You', sends: [], send: null, local: false }
+    return { ...s, name: 'You', sends: [], send: null, local: false, ask: true, asks, harnesses, errors: true }
   }
   const script = (without?: number) => run(call<{ code: string }>({ op: 'script', have: runtime()?.have() ?? {}, without: without ?? null }).code)
   const runtime = () => (globalThis as { __LE__?: Runtime }).__LE__
+  // As the gate does where recording errors is switched on.
+  run('globalThis.__LER__=true')
   run(call<string>({ op: 'start' }))
   script()
   await import(/* @vite-ignore */ file(document.querySelector<HTMLScriptElement>('script[data-app]')!.dataset.app!))
@@ -84,11 +89,23 @@ async function main() {
     undo: async (id) => (call({ op: 'undo', id }), state()),
     keep: async () => state(),
     patch: async (without) => script(without),
+    ask: async (text, route, _marks, _seen, more) => {
+      asks = [{ id: 1, text, route, step: 'failed', note: 'This is a demo, so no AI was asked. In a real setup you’d try the result here and add it to your changes.', files: 0, sent: null, by: more?.by, error: !!more?.report }]
+      return state()
+    },
+    drop: async () => ((asks = []), state()),
+    report: async (text, _route, report) => `Something went wrong in this web app while someone was using it. Find the cause in this repo and fix it.\n\n${text}\n\n${report}\n`,
     send: (ids) => pullRequest(source.files, call<Record<string, string>>({ op: 'files', pick: ids })),
   }
   start(runtime()!, gate)
   $('note').textContent = 'Sample app with made-up data. Nothing leaves this page.'
-  $('reset').hidden = false
+  $('reset').hidden = $('break').hidden = false
+  // One bike has nobody it belongs to, which the app never thought of.
+  $('break').onclick = () => {
+    answers.jobs[1]!.customer = null
+    // The app asks for its data again when someone comes back to it.
+    window.dispatchEvent(new Event('visibilitychange'))
+  }
   $('reset').onclick = () => {
     try {
       localStorage.removeItem(SAVED)
