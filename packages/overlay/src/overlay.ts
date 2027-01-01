@@ -2,7 +2,7 @@ import { Clock } from './clock.ts'
 import { render } from './dom.ts'
 import { Gone, Said } from './http.ts'
 import { layer } from './layer.ts'
-import { dark, kind, linkOf, looksLike, nameOf, pageName, spot, why, words } from './page.ts'
+import { dark, kind, linkOf, looksLike, nameOf, spot, why, words } from './page.ts'
 import { report, sameAs, vocabulary } from './report.ts'
 import { css } from './style.ts'
 import { Tally } from './tally.ts'
@@ -341,7 +341,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     if (!key || heard.has(key)) return
     const say = () => {
       if (left || m.out || heard.has(key)) return
-      if (e.kind === 'asked' && rec!.all().some((x) => x.at > e.at && x.kind === 'asked' && !x.bad && x.status && sameAs(x, e))) return
+      if (e.kind === 'asked' && rec!.all().some((x) => x.at > e.at && x.kind === 'asked' && !x.bad && x.status && sameAs(rec!, x, e))) return
       heard.add(key)
       // An error says more than the request it came from.
       if (m.problem?.kind !== 'error' || e.kind === 'error') m.problem = e
@@ -357,9 +357,15 @@ export function start(runtime: Runtime, gate: Transport): void {
     draw()
     // Now, before reading the app's scripts adds anything to it.
     const all = rec!.all()
-    const code = await vocabulary()
+    let made: Asking['recorded']
+    try {
+      made = report(rec!, all, await vocabulary(), a.error)
+    } catch {
+      // Their own words still do some good without it.
+    }
     if (m.asking !== a || a.recorded !== 'soon') return
-    a.recorded = report(rec!, all, code, a.error)
+    a.recorded = made
+    if (!made) fail('What happened couldn’t be put together. You can still ask, in your own words.')
     draw()
   }
 
@@ -614,7 +620,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     take() {
       const a = m.asking!
       if (!a.recorded || a.recorded === 'soon') return
-      const text = gate.report!(m.draft.trim(), location.pathname, a.recorded.text)
+      const text = gate.report!(m.draft.trim(), a.error?.route ?? location.pathname, a.recorded.text)
       void work(async () => {
         // Handed over at once, because some browsers only let a press copy something, and this takes a moment.
         if (globalThis.ClipboardItem) await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((t) => new Blob([t], { type: 'text/plain' })) })])
@@ -636,11 +642,13 @@ export function start(runtime: Runtime, gate: Transport): void {
     request() {
       const a = m.asking!
       const along = a.recorded
+      // They may have gone on to another page since.
+      const here = !a.error || a.error.route === location.pathname
       if (along === 'soon') return complain(0, 'One moment: this is still looking at what happened.')
-      const text = m.draft.trim() || (a.error ? `Fix what went wrong on the ${pageName(location.pathname)}`.replace(/ the Home page$/, ' the home page') : '')
+      const text = m.draft.trim() || (a.error && along ? 'Fix what went wrong on this page' : '')
       if (!text) return complain(0, m.asking!.to ? 'There are no words here yet. Say what should be different.' : 'There are no words here yet. Say what you would like.')
       void work(async () => {
-        await gets(() => gate.ask!(text, location.pathname, a.marks, seen(), { after: a.to?.id, by: a.to ? undefined : m.by, report: along?.text }))
+        await gets(() => gate.ask!(text, a.error?.route ?? location.pathname, a.marks, here ? seen() : [], { after: a.to?.id, by: a.to ? undefined : m.by, report: along?.text }))
         if (a.error && a.error === m.problem) m.problem = undefined
         m.asking = m.latest = undefined
         m.draft = ''

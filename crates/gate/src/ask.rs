@@ -516,7 +516,7 @@ fn brief(r: &Request, first: Option<&Ask>, report: &str, marks: &[Spot], seen: &
     } else {
         "Something went wrong in this web app while someone who doesn't write code was using it. They asked for a fix.\n\n"
     });
-    let quote = |s: &str| format!("\"\"\"\n{}\n\"\"\"", s.trim());
+    let quote = |s: &str| format!("\"\"\"\n{}\n\"\"\"", report::unquoted(s.trim()));
     if let Some(a) = first {
         let _ = writeln!(t, "What they asked for first, in their own words:\n{}\n", quote(&a.text));
         for s in &a.replies {

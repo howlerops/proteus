@@ -221,7 +221,7 @@ export function views(m: Model, a: Acts): Kid[] {
   /** Exactly what goes along, for whoever wants to see it. */
   const recording = (r: Report | 'soon'): V =>
     r === 'soon' ? h('p', { key: 'rec', class: 'hint' }, 'Looking at what happened…') : h('details', { key: 'rec', on: { toggle: a.sized } }, h('summary', { key: 'name' }, 'See what goes along'), h('pre', { key: 'text', class: 'data', tabIndex: 0 }, r.text))
-  const LEFT_OUT = 'It gets what the page recorded just now: what was pressed, loaded and logged. Names, numbers and other values are left out.'
+  const LEFT_OUT = 'It gets what the page recorded just now: what was pressed, loaded and logged, and the page’s address. Names, numbers and other values are left out of the rest.'
   const who = () => {
     const all = s.harnesses ?? []
     if (all.length < 2) return

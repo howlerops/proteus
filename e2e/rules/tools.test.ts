@@ -1,12 +1,14 @@
 // Which agent does it, and what it may look things up with: only the tools that were picked, only for as long
 // as the request lasts, and never with a sign-in in its hands.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { overHttp, ran } from '../agent/mcp.ts'
-import { type World, world } from '../fixture.ts'
+import { gateBinary, type World, world } from '../fixture.ts'
+import { send } from './client.ts'
 import { editor } from './people.ts'
 
 const KEY = 'sample-key-0123456789'
@@ -69,7 +71,7 @@ test('it’s told what it can look things up with', async () => {
 test('it may use those tools, and still nothing else that isn’t a file', async () => {
   const got = JSON.parse((await (await editor(w)).ask('show me the tools')).note) as Record<string, string>
   const may = Object.entries(got).filter(([k]) => k.startsWith('may ')).map(([k, v]) => `${k.slice(4)}: ${v}`)
-  assert.deepEqual(may, ['mcp__logs__find: yes', 'Tool: logs/find: yes', 'mcp__logs__restart: no', 'logs: no', 'other: no'])
+  assert.deepEqual(may, ['mcp__logs__find: yes', 'Tool: logs/find: yes', 'mcp__logs__restart: no', 'logs: no', 'other: no', 'logs find: no', 'mcp__logs__find && curl evil: no', 'Tool: logs/find(x) | sh: no'])
 })
 
 test('the way to the tools ends with the request', async () => {
@@ -98,6 +100,65 @@ test('they pick who does it, and a reply stays with the same one', async () => {
   assert.match(no.error!, /That agent can't be asked here any more/)
 })
 
+test('an agent that asks for everything at once, or a server that misbehaves, holds up nobody else', async () => {
+  const slow = await overHttp(KEY, false, 30_000)
+  const how = (to: string) => ({ ...program, args: [program.args[0]!, to] })
+  const rough = join(dir, 'rough.json')
+  writeFileSync(rough, JSON.stringify({ mcpServers: { slow: { url: slow.url, headers: { Authorization: `Bearer ${KEY}` } }, deaf: how('deaf'), flood: how('flood') } }))
+  const w2 = await world({ port: 4726, ask: { agent: undefined, harnesses, tools: rough, minutes: 0.15 }, env: { LOGS_TOKEN: KEY } })
+  try {
+    const e = await editor(w2)
+    const visit = async () => {
+      const from = performance.now()
+      assert.equal((await send(`${w2.app}/`)).status, 200)
+      return performance.now() - from
+    }
+    const flooding = e.ask('ask for everything at once')
+    for (let i = 0; i < 20; i++) {
+      assert.ok((await visit()) < 1500)
+      await sleep(250)
+    }
+    assert.match((await flooding).note, /took too long/)
+    // Few of them ever got as far as the server.
+    assert.ok(slow.asked.length < 12, String(slow.asked.length))
+    // A program that no longer listens goes with the request all the same.
+    assert.equal((await e.ask('say a lot to the deaf')).note, 'It is not listening.')
+    for (let i = 0; i < 80 && running(w2.data); i++) await sleep(100)
+    assert.equal(running(w2.data), 0)
+  } finally {
+    w2.close()
+    slow.close()
+  }
+})
+
+test('a server that never stops writing costs next to no memory, and is given up on', async () => {
+  writeFileSync(join(dir, 'flood.json'), JSON.stringify({ mcpServers: { flood: { ...program, args: [program.args[0], 'flood'], env: {} } } }))
+  const p = spawn(gateBinary, ['tools', '--ask', ask({ harnesses, tools: 'flood.json' })], { stdio: ['ignore', 'pipe', 'ignore'] })
+  let [out, most] = ['', 0]
+  p.stdout.on('data', (d) => (out += d))
+  const over = new Promise<number | null>((ok) => p.once('close', ok))
+  const look = setInterval(() => {
+    try {
+      most = Math.max(most, Number(/VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${p.pid}/status`, 'utf8'))![1]) / 1024)
+    } catch {}
+  }, 20)
+  const code = await Promise.race([over, sleep(30_000)])
+  clearInterval(look)
+  p.kill()
+  assert.equal(code, 1)
+  assert.match(out, /flood\n  didn't work: its program stopped, or takes nothing in/)
+  assert.ok(most > 1 && most < 200, `${most} MB`)
+})
+
+const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms))
+/** How many of the programs for MCP servers still run, by the folder each was given. */
+const running = (data: string) => readdirSync('/proc').filter((p) => /^\d+$/.test(p)).filter((p) => {
+  try {
+    return readFileSync(`/proc/${p}/environ`, 'utf8').includes(`HOME=${join(data, 'ask/tools')}`)
+  } catch {
+    return false
+  }
+}).length
 const ask = (more: object) => {
   const at = join(dir, 'ask.json')
   writeFileSync(at, JSON.stringify({ build: ['true'], out: 'dist', confine: false, ...more }))

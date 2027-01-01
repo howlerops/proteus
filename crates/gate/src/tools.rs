@@ -7,11 +7,11 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -37,6 +37,8 @@ const ANSWER: usize = 256 * 1024;
 const MESSAGE: usize = 4 * 1024 * 1024;
 /// How many calls one request may make.
 const CALLS: usize = 200;
+/// How many of them may wait at once.
+const WAITING: usize = 8;
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// One server, in the shape that Claude Code, Cursor and others keep theirs in, and with `tools` on top.
@@ -61,6 +63,8 @@ pub struct Server {
     pub name: String,
     how: How,
     only: Option<Vec<String>>,
+    /// What mustn't come back in an answer.
+    secrets: Vec<String>,
 }
 #[derive(Clone)]
 enum How {
@@ -75,14 +79,23 @@ pub fn read(text: &[u8], env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Ser
         #[serde(rename = "mcpServers")]
         servers: BTreeMap<String, Value>,
     }
-    let f: File = serde_json::from_slice(text)?;
+    let f: File = serde_json::from_slice(text).map_err(mild)?;
     f.servers.into_iter().map(|(name, v)| server(&name, v, env).with_context(|| format!("the MCP server {name:?}"))).collect()
 }
 
 fn server(name: &str, v: Value, env: &dyn Fn(&str) -> Option<String>) -> Result<Server> {
     let fine = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     ensure!(!name.is_empty() && name.len() <= 32 && name.chars().all(fine) && !name.contains("__"), "its name needs to be letters, digits and hyphens");
-    let e: Entry = serde_json::from_value(v)?;
+    let e: Entry = serde_json::from_value(v).map_err(mild)?;
+    // Whatever comes from a variable, goes by the name of a sign-in or looks like one.
+    let used = std::cell::RefCell::new(vec![]);
+    let fill = |text: &str, env: &dyn Fn(&str) -> Option<String>| {
+        fill(text, &|k| {
+            let v = env(k);
+            used.borrow_mut().extend(v.clone());
+            v
+        })
+    };
     let how = match (e.r#type.as_deref(), e.command, e.url) {
         (None | Some("stdio"), Some(c), None) => {
             let args = e.args.iter().map(|a| fill(a, env)).collect::<Result<Vec<_>>>()?;
@@ -99,7 +112,72 @@ fn server(name: &str, v: Value, env: &dyn Fn(&str) -> Option<String>) -> Result<
         (Some("sse"), ..) => bail!("it uses the old SSE transport, which isn't supported. Ask its maker for its newer address"),
         _ => bail!("it needs either a \"command\" or a \"url\""),
     };
-    Ok(Server { name: name.into(), how, only: e.tools })
+    let mut secrets = used.into_inner();
+    match &how {
+        How::Http { url, headers } => {
+            secrets.extend(headers.iter().filter(|(k, v)| secret(k, v)).map(|x| x.1.clone()));
+            let query = url.split_once('?').map_or("", |x| x.1).split('&').filter_map(|p| p.split_once('='));
+            secrets.extend(query.filter(|(k, v)| secret(k, v)).map(|x| x.1.into()));
+            secrets.push(url.clone());
+        }
+        How::Program { run, env } => {
+            secrets.extend(env.iter().filter(|(k, v)| secret(k, v)).map(|x| x.1.clone()));
+            secrets.extend(run.iter().skip(1).flat_map(|a| a.rsplit('=').next()).filter(|v| secret("", v)).map(Into::into));
+        }
+    }
+    Ok(Server { name: name.into(), how, only: e.tools, secrets: parts(secrets) })
+}
+
+/// What's wrong with a file, without what stands there, which could be a sign-in.
+fn mild(e: serde_json::Error) -> anyhow::Error {
+    let said = e.to_string();
+    match said.split_once("unknown field `").and_then(|x| x.1.split_once('`')) {
+        Some((name, _)) => anyhow::anyhow!("unknown field `{}`", plain(name, 40)),
+        None if e.is_data() => anyhow::anyhow!("one of its settings isn't of the kind it should be, such as text in place of a list"),
+        None => anyhow::anyhow!("it isn't valid JSON, in line {}", e.line()),
+    }
+}
+
+/// Whether a setting is a sign-in, by its name or by its looks.
+fn secret(name: &str, value: &str) -> bool {
+    const NAMES: [&str; 12] = ["key", "token", "secret", "pass", "pwd", "auth", "cookie", "cred", "session", "dsn", "signature", "private"];
+    let n = name.to_lowercase();
+    let looks = value.len() >= 20
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || "_-.~+=".contains(c))
+        && value.contains(|c: char| c.is_ascii_digit())
+        && value.contains(|c: char| c.is_ascii_alphabetic());
+    let inside = value.split_once("://").is_some_and(|x| x.1.split('/').next().is_some_and(|h| h.contains('@')));
+    NAMES.iter().any(|x| n.contains(x)) || n.split(['-', '_']).any(|x| x == "pat") || looks || inside
+}
+/// Each sign-in, and what it's made of: a name and a password, in an address or behind "Basic".
+fn parts(all: Vec<String>) -> Vec<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut out = vec![];
+    for v in all {
+        let last = v.rsplit(' ').next().unwrap_or(&v).to_string();
+        if let Some(b) = v.strip_prefix("Basic ").and_then(|b| STANDARD.decode(b.trim()).ok()).and_then(|b| String::from_utf8(b).ok()) {
+            out.extend(b.split_once(':').map(|x| x.1.to_string()));
+        }
+        if let Some((who, _)) = v.split_once("://").and_then(|x| x.1.split_once('@')) {
+            out.extend(who.split_once(':').map(|x| x.1.to_string()));
+        }
+        out.extend([v, last]);
+    }
+    // Shorter ones would be found in nearly any answer.
+    out.retain(|v| v.len() >= 8);
+    out.sort();
+    out.dedup();
+    out
+}
+/// Whether one of these is anywhere in an answer, also in its names.
+fn holds(v: &Value, secrets: &[String]) -> bool {
+    let has = |t: &str| secrets.iter().any(|s| t.contains(s.as_str()));
+    match v {
+        Value::String(t) => has(t),
+        Value::Array(a) => a.iter().any(|x| holds(x, secrets)),
+        Value::Object(o) => o.iter().any(|(k, x)| has(k) || holds(x, secrets)),
+        _ => false,
+    }
 }
 
 /// Puts in `${NAME}` and `${NAME:-otherwise}`, as Claude Code does. One that isn't set stops the gate, or a
@@ -128,7 +206,10 @@ pub struct Tools {
 }
 
 struct Job {
-    links: HashMap<String, Mutex<Link>>,
+    links: HashMap<String, Arc<tokio::sync::Mutex<Link>>>,
+    /// Programs that run for it, apart from the links, so that a busy one can be ended.
+    running: Vec<Running>,
+    waiting: tokio::sync::Semaphore,
     /// The tools an agent was told of, by server.
     offered: Mutex<HashMap<String, Vec<String>>>,
     left: AtomicUsize,
@@ -147,14 +228,13 @@ impl Pass<'_> {
         let port = self.tools.port.get().expect("open before any request");
         self.tools.servers.iter().map(|s| (s.name.clone(), format!("http://127.0.0.1:{port}/{}/{}", self.key, s.name))).collect()
     }
-    /// Whether this is what a harness calls one of the allowed tools when it asks for permission.
+    /// Whether this is what a harness calls one of the allowed tools when it asks for permission. Nothing may
+    /// come after the name: harnesses that run commands put those in the same place.
     pub fn names(&self, title: &str) -> bool {
         let t = title.strip_prefix("Tool: ").or_else(|| title.strip_prefix("mcp__")).unwrap_or(title);
         self.job.offered.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(server, tools)| {
-            let Some(rest) = t.strip_prefix(server.as_str()) else { return false };
-            let Some(rest) = ["__", "/", " ", ".", ": "].iter().find_map(|s| rest.strip_prefix(s)) else { return false };
-            let tool = rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
-            tools.iter().any(|t| t == tool)
+            let rest = t.strip_prefix(server.as_str()).and_then(|r| ["__", "/", ".", ": "].iter().find_map(|s| r.strip_prefix(s)));
+            rest.is_some_and(|r| tools.iter().any(|t| t == r))
         })
     }
 }
@@ -162,9 +242,10 @@ impl Drop for Pass<'_> {
     fn drop(&mut self) {
         self.tools.passes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
         self.job.over.store(true, Ordering::Relaxed);
-        // A call may still be waiting for a server, and the request needn't.
+        self.job.waiting.close();
+        // Ending one politely takes a moment, and the request needn't wait.
         let job = self.job.clone();
-        std::thread::spawn(move || job.links.values().for_each(|l| l.lock().unwrap_or_else(|e| e.into_inner()).end()));
+        std::thread::spawn(move || job.running.iter().for_each(end));
     }
 }
 
@@ -187,8 +268,11 @@ impl Tools {
 
     pub fn pass(&self, hold: Hold) -> Result<Pass<'_>> {
         let over = Arc::new(AtomicBool::new(false));
-        let links = self.servers.iter().map(|s| Ok((s.name.clone(), Mutex::new(Link::new(s, hold, over.clone())?)))).collect::<Result<_>>()?;
-        let (key, job) = (random(), Arc::new(Job { links, offered: Mutex::default(), left: AtomicUsize::new(CALLS), over }));
+        let links: Vec<Link> = self.servers.iter().map(|s| Link::new(s, hold, over.clone())).collect::<Result<_>>()?;
+        let running = links.iter().map(|l| l.running.clone()).collect();
+        let links = links.into_iter().map(|l| (l.name.clone(), Arc::new(tokio::sync::Mutex::new(l)))).collect();
+        let waiting = tokio::sync::Semaphore::new(WAITING);
+        let (key, job) = (random(), Arc::new(Job { links, running, waiting, offered: Mutex::default(), left: AtomicUsize::new(CALLS), over }));
         self.passes.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), job.clone());
         Ok(Pass { tools: self, key, job })
     }
@@ -203,6 +287,8 @@ async fn asked(State(passes): State<Passes>, Part((pass, name)): Part<(String, S
     let Some(job) = job.filter(|j| j.links.contains_key(&name) && !headers.contains_key(header::ORIGIN)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Held until the answer is there. One agent can't keep more than these busy, whatever it sends.
+    let Ok(_held) = job.waiting.try_acquire() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
     let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 1024 * 1024)).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -227,12 +313,11 @@ async fn asked(State(passes): State<Passes>, Part((pass, name)): Part<(String, S
             out
         }
         "tools/call" => {
-            let counted = job.clone();
+            let room = job.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
             let out = in_line(&job, &name, move |l| {
+                ensure!(room.is_ok(), Told("that was the last call for this request"));
                 let tool = params["name"].as_str().unwrap_or_default();
                 ensure!(l.allowed()?.iter().any(|t| t["name"] == tool), Told("that tool isn't offered here"));
-                let room = counted.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-                ensure!(room.is_ok(), Told("that was the last call for this request"));
                 eprintln!("an agent used {}: {}", l.name, plain(tool, 80));
                 l.tool(tool, &params["arguments"])
             });
@@ -260,8 +345,9 @@ impl std::error::Error for Told {}
 
 /// One call at a time for each server, away from the threads that answer visitors.
 async fn in_line(job: &Arc<Job>, name: &str, f: impl FnOnce(&mut Link) -> Result<Value> + Send + 'static) -> Result<Value, String> {
-    let (job, n) = (job.clone(), name.to_string());
-    let out = blocking(move || f(&mut job.links[&n].lock().unwrap_or_else(|e| e.into_inner())));
+    // The wait takes none of the threads that visitors need. Only the one call at a time does.
+    let mut link = job.links[name].clone().lock_owned().await;
+    let out = blocking(move || f(&mut link));
     out.await.map_err(|e| match e.downcast::<Told>() {
         Ok(t) => t.0.into(),
         Err(e) => {
@@ -284,46 +370,42 @@ struct Link {
     kept_back: Vec<(String, &'static str)>,
     next: u64,
     over: Arc<AtomicBool>,
+    /// It didn't say hello as it should, or took too long. It isn't asked again.
+    broken: bool,
+    running: Running,
 }
 enum To {
     Http { url: String, headers: Vec<(String, String)>, session: Option<String>, version: Option<String> },
-    Program { start: Option<Command>, run: Option<Running> },
+    Program { start: Option<Command>, pipes: Option<Pipes> },
 }
-struct Running {
-    child: Child,
-    input: ChildStdin,
+/// What goes in and out of a program, each on a thread of its own, since it may stop reading or never stop
+/// writing. Only a few lines wait.
+struct Pipes {
+    input: SyncSender<String>,
     lines: Receiver<String>,
+}
+type Running = Arc<Mutex<Option<Child>>>;
+fn end(r: &Running) {
+    if let Some(mut c) = r.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        kill(&mut c);
+    }
 }
 
 impl Link {
     fn new(s: &Server, hold: Hold, over: Arc<AtomicBool>) -> Result<Self> {
-        let secret = |k: &str| ["key", "token", "secret", "pass", "auth", "cookie"].iter().any(|x| k.to_lowercase().contains(x));
-        let of = |all: &mut dyn Iterator<Item = (&String, &String)>| -> Vec<String> {
-            all.filter(|(k, _)| secret(k)).map(|(_, v)| v.rsplit(' ').next().unwrap_or(v).to_string()).filter(|v| v.len() >= 8).collect()
+        let to = match &s.how {
+            How::Http { url, headers } => To::Http { url: url.clone(), headers: headers.clone(), session: None, version: None },
+            How::Program { run, env } => To::Program { start: Some(hold(&s.name, run, env)?), pipes: None },
         };
-        let (to, secrets) = match &s.how {
-            How::Http { url, headers } => {
-                let secrets = of(&mut headers.iter().map(|(k, v)| (k, v)));
-                (To::Http { url: url.clone(), headers: headers.clone(), session: None, version: None }, secrets)
-            }
-            How::Program { run, env } => (To::Program { start: Some(hold(&s.name, run, env)?), run: None }, of(&mut env.iter())),
-        };
-        Ok(Self { name: s.name.clone(), only: s.only.clone(), to, secrets, tools: None, kept_back: vec![], next: 1, over })
-    }
-
-    fn end(&mut self) {
-        self.over.store(true, Ordering::Relaxed);
-        if let To::Program { run, start } = &mut self.to {
-            *start = None;
-            if let Some(mut r) = run.take() {
-                kill(&mut r.child);
-            }
-        }
+        let (only, secrets) = (s.only.clone(), s.secrets.clone());
+        Ok(Self { name: s.name.clone(), only, to, secrets, tools: None, kept_back: vec![], next: 1, over, broken: false, running: Running::default() })
     }
 
     /// Says hello the first time, and finds out what it has.
     fn allowed(&mut self) -> Result<&[Value]> {
         if self.tools.is_none() {
+            ensure!(!self.broken, "it didn't answer before, so it wasn't asked again");
+            self.broken = true;
             let hello = self.call(
                 "initialize",
                 json!({ "protocolVersion": VERSIONS[1], "capabilities": {}, "clientInfo": { "name": "proteus", "version": env!("CARGO_PKG_VERSION") } }),
@@ -343,13 +425,14 @@ impl Link {
             }
             self.kept_back.clear();
             all.retain(|t| {
-                let why = refused(t, self.only.as_deref());
+                let why = refused(t, self.only.as_deref()).or(holds(t, &self.secrets).then_some("it holds a sign-in"));
                 if let Some(why) = why {
                     self.kept_back.push((t["name"].as_str().unwrap_or("?").into(), why));
                 }
                 why.is_none()
             });
             self.tools = Some(all);
+            self.broken = false;
         }
         Ok(self.tools.as_deref().expect("just set"))
     }
@@ -357,9 +440,11 @@ impl Link {
     fn tool(&mut self, name: &str, arguments: &Value) -> Result<Value> {
         let args = if arguments.is_null() { json!({}) } else { arguments.clone() };
         let out = self.call("tools/call", json!({ "name": name, "arguments": args }))?;
-        let text = out.to_string();
-        ensure!(text.len() <= ANSWER, Told("that answer was too long. Ask for less"));
-        ensure!(!self.secrets.iter().any(|s| text.contains(s.as_str())), Told("that answer held a sign-in, so it wasn't passed on"));
+        ensure!(out.to_string().len() <= ANSWER, Told("that answer was too long. Ask for less"));
+        if holds(&out, &self.secrets) {
+            eprintln!("an answer of {} held something that looks like a sign-in from its settings", self.name);
+        }
+        ensure!(!holds(&out, &self.secrets), Told("that answer held a sign-in, so it wasn't passed on"));
         Ok(out)
     }
 
@@ -368,8 +453,8 @@ impl Link {
         self.next += 1;
         let m = self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }), Some(id))?;
         if let Some(e) = m.get("error").filter(|e| !e.is_null()) {
-            let e = e.to_string();
-            bail!("it answered {method} with {}", if self.secrets.iter().any(|s| e.contains(s.as_str())) { "an error that holds its own sign-in" } else { &e });
+            let e = if holds(e, &self.secrets) { "an error that holds its own sign-in".into() } else { e.to_string() };
+            bail!("it answered {method} with {e}");
         }
         Ok(m["result"].clone())
     }
@@ -423,33 +508,24 @@ impl Link {
                 }
                 bail!("its answer broke off")
             }
-            To::Program { start, run } => {
-                if run.is_none() {
-                    let mut c = start.take().context("its program has stopped")?;
-                    std::os::unix::process::CommandExt::process_group(&mut c, 0);
-                    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting its program")?;
-                    let (input, out) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-                    let (tx, lines) = channel();
-                    std::thread::spawn(move || {
-                        let mut out = BufReader::new(out);
-                        loop {
-                            let mut line = String::new();
-                            match out.by_ref().take(MESSAGE as u64).read_line(&mut line) {
-                                Ok(n) if n > 0 && line.ends_with('\n') && tx.send(line).is_ok() => {}
-                                _ => break,
-                            }
-                        }
-                    });
-                    *run = Some(Running { child, input, lines });
+            To::Program { start, pipes } => {
+                if pipes.is_none() {
+                    let c = start.take().context("its program has stopped")?;
+                    *pipes = Some(begin(c, &self.running, &self.over)?);
                 }
-                let r = run.as_mut().expect("just started");
-                writeln!(r.input, "{m}")?;
-                r.input.flush()?;
+                let p = pipes.as_ref().expect("just started");
+                let put = |v: &Value| p.input.try_send(format!("{v}\n")).map_err(|_| anyhow::anyhow!("its program stopped, or takes nothing in"));
+                put(m)?;
                 let Some(id) = id else { return Ok(Value::Null) };
                 loop {
                     ensure!(!self.over.load(Ordering::Relaxed), "the request is over");
-                    ensure!(Instant::now() < until, "its program took too long");
-                    let line = match r.lines.recv_timeout(Duration::from_millis(250)) {
+                    if Instant::now() > until {
+                        // Its answer could still come, and be taken for the next one's.
+                        end(&self.running);
+                        *pipes = None;
+                        bail!("its program took too long");
+                    }
+                    let line = match p.lines.recv_timeout(Duration::from_millis(250)) {
                         Ok(l) => l,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => bail!("its program stopped"),
@@ -460,12 +536,36 @@ impl Link {
                     }
                     // It wants something of us. There's nothing for it here.
                     if !v["method"].is_null() && !v["id"].is_null() {
-                        writeln!(r.input, "{}", json!({ "jsonrpc": "2.0", "id": v["id"], "error": { "code": -32601, "message": "not offered here" } }))?;
+                        put(&json!({ "jsonrpc": "2.0", "id": v["id"], "error": { "code": -32601, "message": "not offered here" } }))?;
                     }
                 }
             }
         }
     }
+}
+
+/// Starts a program, unless the request ended meanwhile.
+fn begin(mut c: Command, running: &Running, over: &AtomicBool) -> Result<Pipes> {
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let mut held = running.lock().unwrap_or_else(|e| e.into_inner());
+    ensure!(!over.load(Ordering::Relaxed), "the request is over");
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting its program")?;
+    let (mut to, from) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
+    *held = Some(child);
+    let (input, todo) = sync_channel::<String>(8);
+    std::thread::spawn(move || todo.iter().all(|m| to.write_all(m.as_bytes()).and_then(|_| to.flush()).is_ok()));
+    let (tx, lines) = sync_channel(4);
+    std::thread::spawn(move || {
+        let mut out = BufReader::new(from);
+        loop {
+            let mut line = String::new();
+            match out.by_ref().take(MESSAGE as u64).read_line(&mut line) {
+                Ok(n) if n > 0 && line.ends_with('\n') && tx.send(line).is_ok() => {}
+                _ => break,
+            }
+        }
+    });
+    Ok(Pipes { input, lines })
 }
 
 /// Why a tool isn't offered, if it isn't. What a server says about itself only counts because someone chose
@@ -499,7 +599,7 @@ pub fn list(servers: &[Server], hold: Hold) -> Result<bool> {
                 println!("{}\n  didn't work: {}", s.name, plain(&format!("{e:#}"), 300));
             }
         }
-        l.end();
+        end(&l.running);
     }
     Ok(fine)
 }
@@ -614,6 +714,40 @@ mod tests {
         assert_eq!((&run[..], env["K"].as_str()), (&["x".to_string(), "--at=here".into(), "b".into()][..], "vbw"));
         let e = format!("{:#}", one(r#"{ "a": { "url": "https://x.test", "headers": { "k": "secret-${NO}" } } }"#, &[]).err().unwrap());
         assert!(e.contains("the variable NO") && !e.contains("secret-"), "{e}");
+    }
+
+    #[test]
+    fn a_sign_in_is_known_wherever_it_stands() {
+        let all = r#"{ "web": { "url": "https://x.test/mcp?api_key=in-the-address", "headers": { "Authorization": "Basic dTpwYXNzd29yZDEyMw==", "X-PAT": "personal-one", "X-Team": "workshop-team" } },
+            "db": { "command": "db", "args": ["--mode=readonly", "--to", "postgres://me:pw-in-args@h/x"], "env": { "AT": "${AT}", "REGION": "eu-central-1", "ODD": "a1b2c3d4e5f6a7b8c9d0e1f2" } } }"#;
+        let got = one(all, &[("AT", "from-a-variable")]).unwrap();
+        for (server, text, held) in [
+            (1, "x in-the-address y", true),
+            (1, "password123", true),
+            (1, "personal-one", true),
+            (1, "workshop-team", false),
+            (0, "pw-in-args", true),
+            (0, "from-a-variable", true),
+            (0, "a1b2c3d4e5f6a7b8c9d0e1f2", true),
+            (0, "eu-central-1", false),
+            (0, "--mode=readonly", false),
+        ] {
+            assert_eq!(holds(&json!({ "a": [{ "text": text }] }), &got[server].secrets), held, "{text}");
+        }
+        assert!(holds(&json!({ "password123": 1 }), &got[1].secrets));
+    }
+
+    #[test]
+    fn a_mistake_is_named_without_what_stands_there() {
+        for json in [
+            r#"{ "a": { "url": "https://x.test", "headers": "Bearer sk-SECRET" } }"#,
+            r#"{ "a": "sk-SECRET" }"#,
+            r#""sk-SECRET""#,
+            r#"{ "a": { "command": "x", "env": "T=sk-SECRET" } }"#,
+        ] {
+            let e = format!("{:#}", one(json, &[]).err().unwrap());
+            assert!(!e.contains("SECRET") && e.contains("isn't of the kind"), "{e}");
+        }
     }
 
     #[test]

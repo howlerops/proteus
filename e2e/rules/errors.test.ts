@@ -69,5 +69,5 @@ test('a recording is never longer than one can be', async () => {
   const e = await editor(w)
   const { text } = (await e.api('report', { route: '/', report: `${'job '.repeat(200)}\n`.repeat(75) })) as unknown as { text: string }
   assert.ok(text.length < 26_000, String(text.length))
-  assert.ok((await e.api('report', { route: '/', report: 'x'.repeat(10_000_000) })).status >= 400)
+  assert.ok((await e.api('report', { route: '/', report: 'x'.repeat(65_536) })).status >= 400)
 })

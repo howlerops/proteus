@@ -120,14 +120,26 @@ interface Thrown {
 /** One thing that happened on the page. Raw, so it never leaves it: see `report.ts`. */
 export type Entry = { at: number; route: string } & (
   | { kind: 'error'; how: string; error: Thrown; cause?: Thrown; parts: { id: string; times: number; props?: string; state?: string[] }[] }
-  | { kind: 'asked'; method: string; to: URL; body?: string; answer?: string; status?: number; failed?: boolean; took?: number; bad?: boolean }
+  | { kind: 'asked'; method: string; to: URL; body?: string; sent?: object[]; answer?: string; status?: number; failed?: boolean; took?: number; bad?: boolean }
   | { kind: 'log'; level: string; text: string }
   | { kind: 'did'; what: string; tag: string; mark?: string }
   | { kind: 'went'; to: string }
 )
+/** What was in requests, answers and fields: texts as they are, names, and the words of logins in small letters. */
+export interface Told {
+  whole: Set<string>
+  names: Set<string>
+  logins: Set<string>
+  /** Something couldn't be looked at, so there may be more. */
+  unsure: boolean
+}
 export interface Recorder {
   /** The kinds of values in something, and none of the values. */
   shape(v: unknown): string
+  /** All that may be somebody's. */
+  told(): Told
+  /** The query in what was sent, if it's GraphQL. */
+  op(body?: string): { name: string; query: string; variables?: unknown } | undefined
   /** Whether presses are for the app, and not for the editor. */
   presses: boolean
   all(): Entry[]

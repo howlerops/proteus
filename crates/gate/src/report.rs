@@ -17,7 +17,7 @@ pub fn read(text: &str, files: &impl Files, paths: &[String], policy: &Policy) -
     let mut out = String::new();
     for l in text.lines().take(LINES) {
         // Nothing in it may look like the end of the quote it's put in.
-        let l = plain(l, LINE).replace("\"\"\"", "\"\"");
+        let l = unquoted(&plain(l, LINE));
         if out.len() + l.len() > ALL {
             break;
         }
@@ -55,9 +55,18 @@ fn made(text: &str, name: &str) -> Option<usize> {
 pub fn handoff(said: &str, route: &str, report: &str) -> String {
     let mut t = String::from("Something went wrong in this web app while someone was using it. Find the cause in this repo and fix it.\n\n");
     if !said.is_empty() {
-        let _ = writeln!(t, "What they said about it:\n\"\"\"\n{}\n\"\"\"\n", said.replace("\"\"\"", "\"\""));
+        let _ = writeln!(t, "What they said about it:\n\"\"\"\n{}\n\"\"\"\n", unquoted(said));
     }
     let _ = writeln!(t, "They were on the page {route}.\n\n{}{FIX}", quoted(report));
+    t
+}
+
+/// Text that can't end the quote it's put in. Four quotes in a row are three once one is gone.
+pub fn unquoted(text: &str) -> String {
+    let mut t = text.to_string();
+    while t.contains("\"\"\"") {
+        t = t.replace("\"\"\"", "\"\"");
+    }
     t
 }
 
@@ -90,6 +99,10 @@ mod tests {
         assert!(got.contains("- [0 JobRow] is the component JobRow, in src/row.tsx:3\n"), "{got}");
         assert_eq!(got.matches("\n- [").count(), 2, "{got}");
         assert!(!got.contains("\"\"\"") && !got.contains('\u{202e}'), "{got}");
+        for n in 3..12 {
+            let got = handoff(&"\"".repeat(n), "/", &read(&"\"".repeat(n), &files, &paths, &Policy::default()));
+            assert_eq!(got.matches("\"\"\"").count(), 4, "{n}: {got}");
+        }
         assert!(read(&"x\n".repeat(5000), &files, &paths, &Policy::default()).lines().count() <= LINES);
     }
 }

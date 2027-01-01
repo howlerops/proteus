@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { at, open } from './kit.ts'
 import type { Entry, State } from '../src/types.ts'
 
-const { shape } = await import('../../vite/recorder.js' as string)
+const { op, shape, tell } = await import('../../vite/recorder.js' as string)
 const g = globalThis as any
 // The app's scripts, which is where its words come from.
 g.performance.getEntriesByType = () => [{ name: 'http://app/assets/index.js' }]
@@ -19,7 +19,7 @@ const two = [{ id: 'teumi', name: 'Teumi' }, { id: 'claude', name: 'Claude Code'
 function setup(state: Partial<State> = {}, before: Entry[] = [], on = true) {
   const all = [...before]
   const hear: ((e: Entry) => void)[] = []
-  const recorder = { shape, presses: true, all: () => [...all], on: (f: (e: Entry) => void) => void hear.push(f) }
+  const recorder = { shape, op, told: () => tell(all), presses: true, all: () => [...all], on: (f: (e: Entry) => void) => void hear.push(f) }
   const happens = (e: Entry) => (all.push(e), (e.kind === 'error' || (e.kind === 'asked' && e.bad)) && hear.forEach((f) => f(e)))
   return open({ recorder, state: { errors: true, harnesses: two.slice(0, 1), ...state }, on }).then((t) => ({ ...t, recorder, happens, toast: () => t.$('.toast')?.textContent ?? '' }))
 }
@@ -38,7 +38,7 @@ test('an error is told of, and can be fixed from there', async () => {
   await t.press('Ask for a fix')
   assert.ok(t.g.calls.includes('ask'))
   assert.equal(t.g.more!.report, shown)
-  assert.equal(t.g.s.asks![0]!.text, 'Fix what went wrong on the home page')
+  assert.equal(t.g.s.asks![0]!.text, 'Fix what went wrong on this page')
   assert.match(t.toast(), /^Working on it/)
 })
 
@@ -155,4 +155,26 @@ test('with one harness there is nothing to pick', async () => {
   await t.wait()
   await t.press('Get it fixed')
   assert.ok(!t.has('.pop .who'))
+})
+
+test('it’s about the page it happened on, also when they’ve gone on', async () => {
+  const t = await setup()
+  t.happens({ ...boom(), route: '/jobs' } as Entry)
+  await t.wait()
+  g.location.pathname = '/customers/ines-okafor'
+  await t.press('Get it fixed')
+  await t.press('Ask for a fix')
+  assert.deepEqual([t.g.s.asks![0]!.text, t.g.route], ['Fix what went wrong on this page', '/jobs'])
+})
+
+test('if what happened can’t be put together they can still ask', async () => {
+  const t = await setup()
+  t.recorder.told = () => { throw new Error('no') }
+  t.happens(boom())
+  await t.wait()
+  await t.press('Get it fixed')
+  assert.match(t.$('.pop').textContent, /couldn’t be put together/)
+  await t.type('The list is empty')
+  await t.press('Ask for a fix')
+  assert.deepEqual([t.g.s.asks![0]!.text, t.g.more!.report], ['The list is empty', undefined])
 })

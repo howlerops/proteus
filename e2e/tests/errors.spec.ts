@@ -37,8 +37,9 @@ test('an error is told of, with what led to it and none of the names, and somebo
   // Each browser says it in its own words.
   await expect(along).toContainText(/TypeError: .*(null|undefined)/)
   await expect(along).toContainText(/asked POST \/graphql for Jobs: 200/)
-  await expect(along).toContainText('customer: null | {name: string}')
+  await expect(along).toContainText('customer: null | {id: string, name: string}')
   await expect(along).toContainText(/component \[\d+ JobRow\], made \d+ times with \{job: /)
+  await expect(along).not.toContainText('bottom_frame')
   await expect(along).not.toContainText(/Ines|Okafor/)
   await e.shot('error-box')
   await e.pop.getByRole('button', { name: 'The second' }).click()

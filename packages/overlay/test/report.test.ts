@@ -4,18 +4,22 @@ import { beforeEach, test } from 'node:test'
 import { document, FakeElement, location, reset } from './dom.ts'
 import type { Entry, Recorder } from '../src/types.ts'
 
-const { shape } = await import('../../vite/recorder.js' as string)
+const { op, shape, tell } = await import('../../vite/recorder.js' as string)
 const { cleaner, report, sameAs, wordsOf } = await import('../src/report.ts')
 
 const CODE = wordsOf([
-  `function JobRow({job}){return job.customer.name.split(" ")} function JobsPage(){} const Mark = 1, id = { q: 1 }, status = "open"; console.warn("Slow answer for", job); gql\`query Jobs($q: String) { jobs(filter: $q) { id customer { name } } }\``,
+  `function JobRow({job}){return job.customer.name.split(" ")} function JobsPage(){} const Mark = 1, Will = will + may, Sandra, balance, login, email, note, search, link, error, url = '/graphql', id = { q: 1 }, status = "open"; console.warn("Slow answer for", job); gql\`query Jobs($q: String) { jobs(filter: $q) { id customer { name } } }\``,
   'Cannot read properties of null (reading \\nname) TypeError graphql api on the job with no customer is broken Late jobs /reports',
 ])
-const rec = { shape } as Recorder
+/** The recorder with these things in it. */
+const having = (all: Entry[]) => ({ shape, op, told: () => tell(all, undefined, [...document.querySelectorAll('input')].map((f: { value: string }) => f.value)) }) as Recorder
+const rec = having([])
 const at = { route: '/jobs' }
 const asked = (e: object): Entry => ({ ...at, at: 1000, kind: 'asked', method: 'POST', to: new URL('http://app/graphql'), status: 200, took: 12.4, bad: false, ...e }) as Entry
 const jobs = { data: { jobs: [{ id: 'J-20417', customer: { name: 'Ines Okafor', phone: '555-010-7788' } }, { id: 'J-20418', customer: null }] } }
 const call = (variables: object, answer: unknown, more = {}) => asked({ body: JSON.stringify({ query: 'query Jobs($q: String) { jobs(filter: $q, owner: "Ines") { id customer { name } } }', variables }), answer: JSON.stringify(answer), ...more })
+/** About the last of them. */
+const of = (all: Entry[]) => report(having(all), all, CODE, all.at(-1))
 const boom = (message: string, more = {}): Entry => ({ ...at, at: 1400, kind: 'error', how: 'not caught', error: { name: 'TypeError', message, stack: `TypeError: ${message}\n    at JobRow (http://app/a.js:1:2)\n    at Array.map (<anonymous>)\n    at JobsPage (http://app/a.js:1:9)` }, parts: [], ...more })
 
 beforeEach(() => {
@@ -25,7 +29,7 @@ beforeEach(() => {
 
 test('tells the story: what was pressed, what was asked and what came back, and the error, in order', () => {
   const error = boom("Cannot read properties of null (reading 'name')", { parts: [{ id: '10 JobRow', times: 2, props: '{job: {id: string, customer: null}}', state: ['false'] }] })
-  const { text, what } = report(rec, [{ ...at, at: 400, kind: 'did', what: 'pressed', tag: 'button', mark: '3.1' }, call({ q: 'Ines Okafor' }, jobs), error], CODE, error)
+  const { text, what } = of([{ ...at, at: 400, kind: 'did', what: 'pressed', tag: 'button', mark: '3.1' }, call({ q: 'Ines Okafor' }, jobs), error])
   assert.equal(what, "TypeError: Cannot read properties of null (reading 'name')")
   assert.deepEqual(text.split('\n'), [
     '1.0 s before: pressed <button> [3.1]',
@@ -40,7 +44,7 @@ test('tells the story: what was pressed, what was asked and what came back, and 
   ])
 })
 
-const text = (all: Entry[], about?: Entry) => report(rec, all, CODE, about).text
+const text = (all: Entry[], about?: Entry) => report(having(all), all, CODE, about).text
 
 test('a name from a record never leaves, also where it stands in an error, a log line or an address', () => {
   const page = { ...at, at: 1, kind: 'went', to: '/jobs/J-20417/ines-okafor' } as Entry
@@ -75,17 +79,18 @@ test('what somebody typed into a field is left out, also when it was never sent'
 
 test('without the app’s words nearly everything is left out', () => {
   const error = boom("Cannot read properties of null (reading 'customer')")
-  const none = report(rec, [call({ q: 'x' }, jobs), error], wordsOf([]), error).text
+  const all = [call({ q: 'x' }, jobs), error]
+  const none = report(having(all), all, wordsOf([]), error).text
   assert.match(none, /Cannot read properties of null \(reading '…'\)/)
   assert.doesNotMatch(none, /Jobs|customer|graphql/)
 })
 
 test('says why a request failed', () => {
-  const bad = (e: object) => report(rec, [], CODE, asked({ bad: true, ...e })).what
+  const bad = (e: object) => of([asked({ bad: true, ...e })]).what
   assert.equal(bad({ status: undefined, failed: true }), '/graphql: no answer')
   assert.equal(bad({ status: 502 }), '/graphql: status 502')
   const error = call({ q: 'Ines' }, { errors: [{ message: 'Cannot read job for Ines', path: ['jobs', 3, 'customer'], extensions: { code: 'broken' } }] }, { bad: true })
-  assert.equal(report(rec, [error], CODE, error).what, 'Jobs: Cannot read job for …, broken, jobs.3.customer')
+  assert.equal(of([error]).what, 'Jobs: Cannot read job for …, broken, jobs.3.customer')
 })
 
 test('somebody named by the server’s error is left out of the error that the app makes of it too', () => {
@@ -96,8 +101,8 @@ test('somebody named by the server’s error is left out of the error that the a
 })
 
 test('the same request again is the same by its name, not by what was asked for', () => {
-  assert.ok(sameAs(call({ q: 'a' }, 1), call({ q: 'b' }, 2)))
-  assert.ok(!sameAs(call({}, 1), asked({ body: '{"query":"query Other { jobs }"}' })))
+  assert.ok(sameAs(rec, call({ q: 'a' }, 1), call({ q: 'b' }, 2)))
+  assert.ok(!sameAs(rec, call({}, 1), asked({ body: '{"query":"query Other { jobs }"}' })))
 })
 
 test('a long story stays short, keeps the newest, and the error always', () => {
@@ -119,4 +124,55 @@ test('takes time, but not much, on a large answer', () => {
   const from = performance.now()
   text([call({}, big), boom('x')])
   assert.ok(performance.now() - from < 3000, `${performance.now() - from} ms`)
+})
+
+test('a name that is a word in the code stays here too, however it got on the page', () => {
+  const log = (t: string): Entry => ({ ...at, at: 1400, kind: 'log', level: 'error', text: t })
+  const get = (answer: unknown, url = 'http://app/search', more = {}) => asked({ method: 'GET', to: new URL(url), answer: typeof answer === 'string' ? answer : JSON.stringify(answer), ...more })
+  // The control: without a record there is nothing to tell a name from a word.
+  assert.match(text([log('error for Will')]), /error for Will/)
+  for (const [name, all] of Object.entries({
+    answer: [get({ name: 'Will Young' }), log('error for Will')],
+    'small letters': [get({ name: 'Will Mark' }), log('link will-mark, will')],
+    login: [get({ login: 'will', email: 'will.mark@x.test' }), log('error for will, will.mark')],
+    'address of a request': [get({}, 'http://app/search?q=Will'), log('error for Will')],
+    'a form': [asked({ sent: [{ note: 'Will' }] }), log('error for Will')],
+    'an address as a body': [asked({ body: 'owner=Will&note=x' }), log('error for Will')],
+    'an answer that is a page': [get('<p>Hello Will</p>'), log('error for Will')],
+    'JSON in JSON': [get({ data: JSON.stringify({ owner: 'Will' }) }), log('error for Will')],
+    'a long text': [get({ note: `Will ${'x '.repeat(1500)}` }), log('error for Will')],
+    'keys': [get({ error: { Will: 3, Sandra: 2 } }), log('error')],
+    'a text in a query': [asked({ body: JSON.stringify({ query: 'mutation { note(note: """call "Will" back""") { id } }' }) }), log('error for Will')],
+    'first in an error of the server': [get({ errors: [{ message: 'Will is not valid' }] }, undefined, { bad: true }), boom('Will is not valid')],
+    'an error of the server as text': [get({ errors: ['Will is not valid'] }, undefined, { bad: true }), boom('Will is not valid')],
+    'the page’s address': [{ ...at, at: 1, kind: 'went', to: '/will' }, { ...at, at: 1, kind: 'went', to: '/link/will-mark' }],
+  } as Record<string, Entry[]>)) {
+    const { text, what } = of(all)
+    assert.doesNotMatch(text + what, /\bwill\b|sandra|\bmark\b/i, `${name}: ${text}`)
+  }
+})
+
+test('where something couldn’t be looked at, words with a capital are left out, and the code’s own aren’t', () => {
+  const all = [boom('Cannot read JobRow for Will')]
+  const rec = { ...having(all), told: () => ({ ...tell([]), unsure: true }) } as Recorder
+  assert.equal(report(rec, all, CODE, all[0]).what, 'TypeError: Cannot read JobRow for …')
+})
+
+test('amounts and dates are left out however they are written', () => {
+  const log: Entry = { ...at, at: 1, kind: 'log', level: 'log', text: 'balance 12,450.75 on 3/4/85, $987,654.00, 1 234 567, and 12 jobs' }
+  assert.doesNotMatch(text([log]), /450|3\/4|85|987|654|234/)
+  assert.match(text([log]), /…, and 12 jobs|12 jobs/)
+})
+
+test('an error from any kind of server can be told', () => {
+  const answer = (errors: unknown) => of([asked({ bad: true, status: 400, answer: JSON.stringify({ errors }) })]).what
+  assert.equal(answer([{ type: 'field', msg: 'Invalid name', path: 'email' }]), '/graphql: Invalid name, email')
+  for (const odd of [[null], [7], [{ message: { a: 1 }, path: [null] }], [{}], {}, 'x']) assert.match(answer(odd), /^\/graphql: /)
+})
+
+test('a search with many hashtags doesn’t hold up the page', () => {
+  const from = performance.now()
+  op(JSON.stringify({ query: '#a '.repeat(5000) }))
+  op(JSON.stringify({ query: '#a\n'.repeat(5000) }))
+  assert.ok(performance.now() - from < 500)
 })

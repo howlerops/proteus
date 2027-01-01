@@ -97,7 +97,7 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     out['program env'] = await use('program', 'env')
     out.elsewhere = (await ask('logs', 'resources/list')).error?.code
     out.page = (await ask('logs', 'tools/list', {}, { origin: 'http://app.localhost' })).error?.code
-    const titles = ['mcp__logs__find', 'Tool: logs/find', 'mcp__logs__restart', 'logs', 'other']
+    const titles = ['mcp__logs__find', 'Tool: logs/find', 'mcp__logs__restart', 'logs', 'other', 'logs find', 'mcp__logs__find && curl evil', 'Tool: logs/find(x) | sh']
     for (const t of titles) out[`may ${t}`] = await may(client, sessionId, 'other', t)
     return JSON.stringify(out)
   },
@@ -111,6 +111,17 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     let n = 0
     while ((await use('logs', 'find')).startsWith('found') && n < 500) n++
     return `${n} calls`
+  },
+  'ask for everything at once': async () => {
+    const all = await Promise.all(Array.from({ length: 1300 }, () => ask('slow', 'tools/call', { name: 'find', arguments: {} }).catch(() => ({ error: { code: 0 } }))))
+    const codes = all.map((r) => r.error?.code ?? 'fine')
+    return JSON.stringify(Object.fromEntries([...new Set(codes)].map((c) => [c, codes.filter((x) => x === c).length])))
+  },
+  'say a lot to the deaf': async () => {
+    await ask('deaf', 'tools/list')
+    for (let i = 0; i < 12; i++) void ask('deaf', 'tools/call', { name: 'find', arguments: { text: 'x'.repeat(900_000) } }).catch(() => {})
+    await new Promise((ok) => setTimeout(ok, 1000))
+    return 'It is not listening.'
   },
   'who are you': async () => `I am ${process.env.WHO}.`,
   'get out': async () => JSON.stringify(await getOut(cwd)),

@@ -53,7 +53,7 @@
 
 People see one plain sentence. The gate's log has the reason, with the build's last lines. "Your AI account needs signing in again" means running [`proteus-gate as`](reference.md#gate-commands) for that person. So does "Your AI agent didn't start", most of the time, because some agents stop when nobody is signed in. `proteus-gate harnesses --ask ask.json` shows whether it starts at all.
 
-If an agent does without your MCP servers, run `proteus-gate tools --ask ask.json`. It asks each of them what it has, and says why a tool is left out. `it turned down the sign-in` means that the server wants a key or token in `headers`.
+If an agent does without your MCP servers, run `proteus-gate tools --ask ask.json`. It asks each of them what it has, and says why a tool is left out. `it turned down the sign-in` means that the server wants a key or token in `headers`. `held something that looks like a sign-in from its settings` means that an answer was kept back because one of the server's settings was in it. If that setting is no secret, write it into the file rather than taking it from a variable.
 
 "Something went wrong on this page" is about your app, not about Proteus. It shows only to editors, for an error, a request without an answer, a status of 500 or more, or an error in a GraphQL answer.
 

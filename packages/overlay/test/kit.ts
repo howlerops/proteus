@@ -30,7 +30,7 @@ export async function open(options: { state?: Partial<State>; texts?: (text: str
   }
   /** What the toolbar asked the gate for. */
   const calls: string[] = []
-  const g = { s, calls, labels: [] as unknown[], more: undefined as Parameters<NonNullable<Transport['ask']>>[4], offline: false, gone: false, end: () => {}, style: {} as Record<string, string>, ends: Date.now() + (s.left ?? 1e6) * 1000, lasts: (seconds: number) => void (g.ends = Date.now() + seconds * 1000) }
+  const g = { s, calls, labels: [] as unknown[], route: '', more: undefined as Parameters<NonNullable<Transport['ask']>>[4], offline: false, gone: false, end: () => {}, style: {} as Record<string, string>, ends: Date.now() + (s.left ?? 1e6) * 1000, lasts: (seconds: number) => void (g.ends = Date.now() + seconds * 1000) }
   const answer = <T>(name: string, v: () => T): Promise<T> => {
     calls.push(name)
     if (g.offline) return Promise.reject(new Said('You seem to be offline. Nothing changed.'))
@@ -64,7 +64,7 @@ export async function open(options: { state?: Partial<State>; texts?: (text: str
     undo: (id) => answer('undo', () => ((s.changes = s.changes.filter((c) => c.id !== id)), s.version++, s)),
     keep: (id) => answer('keep', () => ((s.changes.find((c) => c.id === id)!.clash = null), s)),
     back: (id) => answer('back', () => ((s.changes = s.changes.filter((c) => c.id !== id)), s)),
-    ask: (text, _r, _m, _s, more) => (g.more = more, answer(more?.after ? `ask after ${more.after}` : 'ask', () => (s.asks!.push(request({ text, after: more?.after, by: more?.by, error: !!more?.report })), s))),
+    ask: (text, route, _m, _s, more) => (g.more = more, g.route = route, answer(more?.after ? `ask after ${more.after}` : 'ask', () => (s.asks!.push(request({ text, after: more?.after, by: more?.by, error: !!more?.report })), s))),
     report: (text, _r, report) => answer('report', () => `For your agent: ${text}\n${report}`),
     accept: (id) => answer('accept', () => ((s.asks!.find((a) => a.id === id)!.step = 'kept'), s)),
     drop: (id) => answer('drop', () => ((s.asks = s.asks!.filter((a) => a.id !== id)), s)),
