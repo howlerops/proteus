@@ -43,7 +43,9 @@ const SMALL: u64 = 4 * 1024 * 1024;
 const TINY: u64 = 1024;
 /// How much compressed text is kept to be sent again.
 const KEPT: usize = 64 * 1024 * 1024;
-const PART: usize = 256 * 1024;
+const PART: usize = 128 * 1024;
+/// Anything over this is read as it's sent, so that visitors who take nothing don't each hold a whole file.
+const WHOLE: u64 = 512 * 1024;
 
 /// Changes whenever a file is written, even with the same size and an old date.
 type Version = (u64, u64, u64, i64, i64, i64, i64);
@@ -174,7 +176,7 @@ fn whole(file: &mut fs::File, must: Option<Version>) -> io::Result<Body> {
 fn part(file: &mut fs::File, from: u64, len: u64, must: Option<Version>) -> io::Result<Body> {
     file.seek(SeekFrom::Start(from))?;
     let mut read = Same { file: file.try_clone()?, must }.take(len);
-    if len > SMALL {
+    if len > WHOLE {
         return Ok(Body::new(Parts::new(read, Some(len), ())));
     }
     let mut all = Vec::with_capacity(len as usize);
@@ -347,11 +349,11 @@ pub struct Parts<R> {
     left: Option<u64>,
     job: Option<Job<R>>,
     /// Let go when all of it was sent, or nobody wants it any more.
-    _hold: Box<dyn Send>,
+    hold: Arc<dyn Send + Sync>,
 }
 impl<R> Parts<R> {
-    pub fn new(read: R, left: Option<u64>, hold: impl Send + 'static) -> Self {
-        Self { read: Some(read), left, job: None, _hold: Box::new(hold) }
+    pub fn new(read: R, left: Option<u64>, hold: impl Send + Sync + 'static) -> Self {
+        Self { read: Some(read), left, job: None, hold: Arc::new(hold) }
     }
 }
 impl<R: Read + Send + Unpin + 'static> http_body::Body for Parts<R> {
@@ -362,7 +364,10 @@ impl<R: Read + Send + Unpin + 'static> http_body::Body for Parts<R> {
             return Poll::Ready(None);
         }
         if let Some(mut read) = self.read.take() {
+            let hold = self.hold.clone();
             self.job = Some(tokio::task::spawn_blocking(move || {
+                // The visitor may hang up, and this read still has its thread until it ends.
+                let _hold = hold;
                 let mut b = vec![0; PART];
                 let n = read.read(&mut b)?;
                 b.truncate(n);

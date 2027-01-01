@@ -2,13 +2,12 @@
 // press in the middle, and a long list. Nothing may get lost, and nothing may go twice.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { type World, world } from '../fixture.ts'
-import { send } from './client.ts'
+import { send, listOf } from './client.ts'
 import { editor, INDEX, mark, PAGE } from './people.ts'
 
 const LINES = 120
@@ -39,7 +38,6 @@ after(() => {
 
 const branches = (x: World) => x.git('branch', '--list', 'proteus/*', '--format=%(refname:short)').split('\n').filter(Boolean)
 const text = (html: string) => html.replace(/<head>.*?<\/head>/s, '').replace(/<[^>]+>/g, ' ').replace(/&#39;/g, "'").replace(/\s+/g, ' ')
-const listOf = (x: World, email: string) => join(x.data, 'lists', `${createHash('sha256').update(email).digest('base64url')}.json`)
 
 test('without a code host it says what happened, and names the branch', async () => {
   const e = await editor(alone)
@@ -156,7 +154,7 @@ test('a long list in one long file goes in a few steps, with one commit for each
   const first = await e.at('Line number 0', mark('ui/src/badge.tsx', 1))
   assert.equal(first.state, 'words')
   await e.words('Line number 0', 'New line 0', mark('ui/src/badge.tsx', 1))
-  const file = listOf(w, e.email)
+  const file = listOf(w.data, e.email)
   const list = JSON.parse(readFileSync(file, 'utf8')) as { set: { next: number; version: number; changes: { id: number; edit: { at: { ord: number }; from: string; to: string } }[] } }
   const [one] = list.set.changes
   const n = 100
@@ -199,7 +197,7 @@ test('when Git fails for a moment, nothing is decided on it, and nothing of it s
   const next = w.develop('examples/workshop/README.md', (t) => `${t}\nMore.\n`)
   // A new release starts with nothing read yet.
   await w.release(next)
-  const saved = readFileSync(listOf(w, e.email), 'utf8')
+  const saved = readFileSync(listOf(w.data, e.email), 'utf8')
   const fail = join(bin, 'fail')
   writeFileSync(fail, '')
   for (const op of ['state', 'inspect']) {
@@ -207,7 +205,7 @@ test('when Git fails for a moment, nothing is decided on it, and nothing of it s
     assert.equal(r.status, 500, op)
     assert.match(r.error!, /nothing changed/)
   }
-  assert.equal(readFileSync(listOf(w, e.email), 'utf8'), saved)
+  assert.equal(readFileSync(listOf(w.data, e.email), 'utf8'), saved)
   // It won't start on rules it couldn't read, because the defaults would let more through.
   await assert.rejects(w.restart(), /the gate stopped/)
   rmSync(fail)

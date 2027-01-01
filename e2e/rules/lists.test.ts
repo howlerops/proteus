@@ -1,11 +1,10 @@
 // Someone's list: what may be put on it, what is shown of it, and how long they stay signed in.
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { type World, world } from '../fixture.ts'
-import { ageSessions, send } from './client.ts'
+import { ageSessions, send, listOf } from './client.ts'
 import { editor, INDEX, manifest, mark, PAGE } from './people.ts'
 
 const looks = [
@@ -16,7 +15,6 @@ let w: World
 before(async () => void (w = await world({ port: 4765, files: { 'proteus.json': JSON.stringify({ looks }) }, manifest: { classes: ['text-sm', 'font-bold'] } })))
 after(() => w.close())
 
-const listOf = (email: string) => join(w.data, 'lists', `${createHash('sha256').update(email).digest('base64url')}.json`)
 const now = () => Math.floor(Date.now() / 1000)
 
 test('the team’s proteus.json counts, and only styles this build has rules for are offered', async () => {
@@ -53,9 +51,9 @@ test('an edit to a file that isn’t part of the build is turned away', async ()
   assert.equal((await e.api('state')).state.changes.length, 0)
   // One that got onto the list some other way still can't be sent.
   await e.words('Todays jobs', 'Mine')
-  const saved = JSON.parse(readFileSync(listOf(e.email), 'utf8'))
+  const saved = JSON.parse(readFileSync(listOf(w.data, e.email), 'utf8'))
   saved.set.changes[0].edit.at.path = 'examples/workshop/apps/web/vite.config.ts'
-  writeFileSync(listOf(e.email), JSON.stringify(saved))
+  writeFileSync(listOf(w.data, e.email), JSON.stringify(saved))
   const from = w.pulls.length
   assert.doesNotMatch((await e.sendAll()).text, /<h1>Sent/)
   assert.equal(w.pulls.length, from)
@@ -65,11 +63,11 @@ test('a damaged list is left as it is, for someone to look at', async () => {
   const e = await editor(w)
   await e.words('Todays jobs', 'Mine')
   for (const damage of ['{"set":{"base":"x"', '', '[]', '{}', '{"set":4}']) {
-    writeFileSync(listOf(e.email), damage)
+    writeFileSync(listOf(w.data, e.email), damage)
     assert.equal((await e.api('state')).status, 500, damage)
     assert.equal((await e.page()).status, 500)
     assert.equal((await e.api('undo', { id: 1 })).status, 500)
-    assert.equal(readFileSync(listOf(e.email), 'utf8'), damage)
+    assert.equal(readFileSync(listOf(w.data, e.email), 'utf8'), damage)
   }
 })
 

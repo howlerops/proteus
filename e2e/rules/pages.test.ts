@@ -1,12 +1,11 @@
 // The pages people without code meet: what they say, what they say it about, and what someone hostile
 // can make of them. Everything that names a change was typed by a person, or said by the app's page.
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { type World, world } from '../fixture.ts'
-import { ageSessions, type Answer, send } from './client.ts'
+import { ageSessions, type Answer, send, listOf } from './client.ts'
 import { CHROME, editor, FORM, INDEX, look as open, mark, PAGE } from './people.ts'
 
 const root = join(import.meta.dirname, '../..')
@@ -19,7 +18,6 @@ after(() => w.close())
 type Editor = Awaited<ReturnType<typeof editor>>
 const words = (html: string) => html.replace(/<head>.*?<\/head>/s, '').replace(/<[^>]+>/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ')
 const home = (e: Editor) => send(`${w.gate}/`, { headers: { ...PAGE, cookie: e.gate } })
-const listOf = (e: Editor) => join(w.data, 'lists', `${createHash('sha256').update(e.email).digest('base64url')}.json`)
 const branches = () => w.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/proteus')
 const kept = async (e: Editor, text: string, more: object = {}) => {
   const a = await e.ask(text, more)
@@ -126,11 +124,11 @@ test('a list from before any of this still opens', async () => {
   await e.size('Todays jobs')
   const asked = await kept(e, 'forty files')
   await e.sendAll()
-  const list = JSON.parse(readFileSync(listOf(e), 'utf8'))
+  const list = JSON.parse(readFileSync(listOf(w.data, e.email), 'utf8'))
   delete list.set.changes[0].label
   delete list.sends[0].changes[0].label
   delete list.asks[0].seen
-  writeFileSync(listOf(e), JSON.stringify(list))
+  writeFileSync(listOf(w.data, e.email), JSON.stringify(list))
   const { status, state } = await e.api('state')
   assert.equal(status, 200)
   assert.ok(!('label' in state.changes[0]!))
@@ -143,9 +141,9 @@ test('a result that an older gate let in without a look has to be looked at now,
   const e = await editor(w)
   await e.words('Todays jobs', 'Jobs')
   const a = await kept(e, 'forty files')
-  const list = JSON.parse(readFileSync(listOf(e), 'utf8'))
+  const list = JSON.parse(readFileSync(listOf(w.data, e.email), 'utf8'))
   list.asks[0].seen = false
-  writeFileSync(listOf(e), JSON.stringify(list))
+  writeFileSync(listOf(w.data, e.email), JSON.stringify(list))
   assert.doesNotMatch((await e.page()).text, /forty files/)
   const f = e.form(await e.page())
   assert.match((await e.press(`pick=${a.id}&${f}`)).text, /<h1>Sent/)
@@ -364,9 +362,9 @@ test('the first page has one clear button, and what is waiting in words', async 
   const text = words((await home(e)).text)
   assert.match(text, /Edit the site Not sent yet “Bikes in the workshop, and who is waiti…” is now “Two” Look over and send Sent With a developer “Todays jobs” is now “One” See it on GitHub Finished\?/)
   // A long list is counted, not poured out.
-  const list = JSON.parse(readFileSync(listOf(e), 'utf8'))
+  const list = JSON.parse(readFileSync(listOf(w.data, e.email), 'utf8'))
   list.sends[0].changes = Array.from({ length: 50 }, (_, i) => ({ ...list.sends[0].changes[0], id: 100 + i }))
-  writeFileSync(listOf(e), JSON.stringify(list))
+  writeFileSync(listOf(w.data, e.email), JSON.stringify(list))
   const long = (await home(e)).text
   assert.match(long, /and 42 more/)
   assert.equal(long.match(/is now “One”/g)!.length, 8)

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     acp::{Agent, kill},
-    auth::{Person, digest, now, random},
+    auth::{Person, now, random},
     confine::{self, Bounds},
     http::Gate,
     repo::{Repo, trouble},
@@ -166,8 +166,6 @@ impl Asks {
         let dir = data.join("ask");
         crate::auth::private_dir(&dir)?;
         let dir = dir.canonicalize()?;
-        // Left over from a run that was cut off.
-        let _ = fs::remove_dir_all(dir.join("jobs"));
         let group = if config.confine { confine::group() } else { None };
         if config.confine {
             let b = Bounds { write: vec![], read: vec![], ports: vec![], udp: false, megabytes: config.megabytes, group: group.clone() };
@@ -178,6 +176,11 @@ impl Asks {
         Ok(Self { config, dir, running: Mutex::default(), slots, ready: Mutex::default(), group })
     }
 
+    /// Clears what's left over from a run that was cut off. Only for the one gate that is running.
+    pub fn tidy(&self) {
+        let _ = fs::remove_dir_all(self.dir.join("jobs"));
+    }
+
     /// Looking up names takes a port too.
     fn agent_ports(&self) -> Vec<u16> {
         let p = &self.config.ports;
@@ -185,17 +188,17 @@ impl Asks {
     }
 
     pub fn built(&self, who: &Person, id: u32) -> PathBuf {
-        self.dir.join("out").join(format!("{}-{id}", digest(&who.email)))
+        self.dir.join("out").join(format!("{}-{id}", who.key()))
     }
     /// The person's own home folder for the agent, which holds their own sign-in.
-    pub fn home(&self, email: &str) -> PathBuf {
-        self.dir.join("home").join(digest(email))
+    pub fn home(&self, who: &Person) -> PathBuf {
+        self.dir.join("home").join(who.key())
     }
     pub fn is_running(&self, who: &Person, id: u32) -> bool {
-        self.running.lock().expect("no panics while held").contains_key(&(who.email.clone(), id))
+        self.running.lock().expect("no panics while held").contains_key(&(who.key(), id))
     }
     pub fn stop(&self, who: &Person, id: u32) {
-        if let Some(s) = self.running.lock().expect("no panics while held").get(&(who.email.clone(), id)) {
+        if let Some(s) = self.running.lock().expect("no panics while held").get(&(who.key(), id)) {
             s.store(true, Ordering::Relaxed);
         }
         let _ = fs::remove_dir_all(self.built(who, id));
@@ -499,10 +502,10 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
     let id = list.set.next;
     {
         let mut running = asks.running.lock().expect("no panics while held");
-        if running.keys().any(|k| k.0 == who.email) {
+        if running.keys().any(|k| k.0 == who.key()) {
             return Err("One request at a time. This one can start when the last is ready.".into());
         }
-        running.insert((who.email.clone(), id), Arc::default());
+        running.insert((who.key(), id), Arc::default());
     }
     list.set.next += 1;
     list.set.version += 1;
@@ -523,7 +526,7 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
     let (g, who) = (g.clone(), who.clone());
     std::thread::spawn(move || {
         let asks = g.asks.as_ref().expect("checked above");
-        let key = (who.email.clone(), id);
+        let key = (who.key(), id);
         let stop = asks.running.lock().expect("no panics while held")[&key].clone();
         let over = AtomicBool::new(false);
         let job = asks.dir.join("jobs").join(random());
@@ -590,7 +593,7 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     let until = Instant::now() + Duration::from_secs_f64(asks.config.minutes * 60.0);
     let base = asks.base(&g.base.repo, &g.build.commit)?;
     fs::create_dir_all(job)?;
-    let home = asks.home(&who.email);
+    let home = asks.home(who);
     let tmp = job.join("tmp");
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&tmp)?;

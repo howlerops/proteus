@@ -24,9 +24,11 @@ before(async () => {
   w = await world({ port: PORT, args: flags() })
   w.invite('ana@example.com', 'Ana')
 })
-beforeEach(() => {
+beforeEach(async () => {
   p.user = ana
   Object.assign(p, { twist: {}, wait: 0, more: [] })
+  // The log has room for so many lines of each kind a minute, and these tests read them all.
+  await w.restart()
 })
 after(() => {
   w.close()
@@ -132,7 +134,8 @@ test('an answer that is wrong in any one way gets nobody in', async () => {
     ['no ID token', { token: { status: 200, body: { access_token: 'x' } } }, /no ID token/],
     ['a token in an error', { token: { status: 500, body: { id_token: 'leaks' } } }, /answered 500(?!.*leaks)/],
   ]
-  for (const [name, twist, why] of wrong) {
+  for (const [i, [name, twist, why]] of wrong.entries()) {
+    if (i % 15 === 14) await w.restart()
     p.twist = twist
     const a = await refused(why)
     assert.match(a.text, /didn&#39;t work\. Try again/, name)

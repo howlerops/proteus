@@ -104,7 +104,7 @@ test('every page on the gate’s own address runs nothing, can’t be framed and
   for (const [method, path, c] of [['GET', '/', ''], ['GET', '/', e.gate], ['GET', '/signin', ''], ['GET', '/signin?token=x', ''], ['GET', '/send', e.gate], ['GET', '/send', ''], ['GET', '/nothing', ''], ['POST', '/send', e.gate], ['POST', '/signout', '']] as const) {
     const a = await ask(`${gate}${path}`, { method, headers: { ...PAGE, ...(c ? { cookie: c } : {}) } })
     const csp = String(a.headers['content-security-policy'])
-    for (const rule of ["default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", `form-action 'self' ${app}`]) assert.ok(csp.includes(rule), `${method} ${path} ${rule}`)
+    for (const rule of ["default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", `form-action 'self'${path === '/' && c ? ` ${app}` : ''};`]) assert.ok(csp.includes(rule), `${method} ${path} ${rule}`)
     assert.doesNotMatch(csp, /script-src|unsafe/)
     assert.match(String(a.headers['cache-control']), /no-store/)
     assert.equal(a.headers['cross-origin-opener-policy'], 'same-origin')

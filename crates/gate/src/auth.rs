@@ -33,6 +33,10 @@ pub struct Person {
     pub accounts: Vec<Account>,
 }
 impl Person {
+    /// What their things are kept under. An address can pass to someone else, who must not find them there.
+    pub fn key(&self) -> String {
+        digest(&format!("{}\n{}", self.email, self.since))
+    }
     fn at(&self, issuer: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.issuer == issuer)
     }
@@ -122,7 +126,7 @@ pub struct Auth {
 
 struct Pass {
     who: Person,
-    parent: Option<String>,
+    parent: String,
     epoch: String,
     ends: u64,
 }
@@ -147,11 +151,36 @@ pub fn digest(s: &str) -> String {
 }
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    put(path, bytes, false)
+}
+/// The same, and it's still so after a power cut.
+fn write_for_good(path: &Path, bytes: &[u8]) -> Result<()> {
+    put(path, bytes, true)?;
+    Ok(fs::File::open(path.parent().context("a file is in a folder")?)?.sync_all()?)
+}
+fn put(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let tmp = path.with_extension(format!("tmp-{}", &random()[..8]));
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let write = || {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+        if sync {
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)
+    };
+    Ok(write().inspect_err(|_| _ = fs::remove_file(&tmp))?)
+}
+/// Writes less over more, which takes no room. Cut off in the middle, it leaves a list that lets nobody in.
+fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().write(true).open(path)?;
+    let size = f.metadata()?.len() as usize;
+    ensure!(bytes.len() <= size, "it doesn't fit");
+    let mut all = bytes.to_vec();
+    all.resize(size, b' ');
+    f.write_all(&all)?;
+    Ok(f.sync_all()?)
 }
 
 /// A folder only the gate's own user can open, whoever could before.
@@ -187,6 +216,12 @@ impl Auth {
                 let _ = fs::remove_file(e?.path());
             }
             let issuer = company.lines().next().unwrap_or_default();
+            let (was, is) = (self.company.lines().collect::<Vec<_>>(), company.lines().collect::<Vec<_>>());
+            if was.first() == is.first() && was.get(1) != is.get(1) && self.people().iter().any(|p| p.at(issuer).is_some()) {
+                eprintln!(
+                    "This is another client id than before. Some providers give everyone another account id for each client. If people are refused now, remove them and invite them again."
+                );
+            }
             if !issuer.is_empty() && self.people().iter().any(|p| !p.accounts.is_empty() && p.at(issuer).is_none()) {
                 eprintln!(
                     "This is another provider than before. The first account to sign in with someone's verified address becomes theirs, as when you started."
@@ -194,7 +229,7 @@ impl Auth {
             }
         }
         self.company = company;
-        write_private(&self.dir.join("company"), self.company.as_bytes())
+        write_for_good(&self.dir.join("company"), self.company.as_bytes())
     }
     pub fn company(&self) -> Option<&str> {
         self.company.lines().next()
@@ -222,8 +257,25 @@ impl Auth {
         Some(text)
     }
 
+    /// The file with the list, which can be a link to one kept elsewhere.
+    fn people_file(&self) -> PathBuf {
+        let file = self.dir.join("people.json");
+        fs::canonicalize(&file).unwrap_or(file)
+    }
+    /// For requests. A list that can't be read lets nobody in.
     pub fn people(&self) -> Vec<Person> {
-        fs::read(self.dir.join("people.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        self.list().unwrap_or_default()
+    }
+    /// For commands, and for anything that writes the list back. Taking one that can't be read for an empty one
+    /// would lose everybody on it, and whose account is whose.
+    pub fn list(&self) -> Result<Vec<Person>> {
+        let file = self.dir.join("people.json");
+        let text = match fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs::symlink_metadata(&file).is_err() => return Ok(vec![]),
+            t => t.map_err(anyhow::Error::from),
+        };
+        let all = text.and_then(|t| Ok(serde_json::from_slice(&t)?));
+        all.with_context(|| format!("{} can't be read, so nobody can edit. Put it right, or put back a copy", file.display()))
     }
 
     /// Two commands at once must not undo each other: a removed person could come back.
@@ -240,7 +292,7 @@ impl Auth {
         ensure!(email.contains('@') && !email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"".contains(c)), "that isn't an email address");
         ensure!(!name.trim().is_empty() && !name.chars().any(|c| c.is_control() || "<>".contains(c)), "that name can't be used");
         let _held = self.alone()?;
-        let mut all = self.people();
+        let mut all = self.list()?;
         let (since, mut accounts) = all.iter().find(|x| x.email == *email).map_or_else(|| (random(), vec![]), |x| (x.since.clone(), x.accounts.clone()));
         if let Some(id) = account {
             let issuer = self.company().context("this gate doesn't use company accounts. Start it with --oidc-issuer first")?;
@@ -254,7 +306,7 @@ impl Auth {
         }
         all.retain(|x| x.email != *email);
         all.push(Person { email: email.clone(), name: name.into(), since, accounts });
-        write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)
+        write_for_good(&self.people_file(), &serde_json::to_vec_pretty(&all)?)
     }
 
     /// The person on the list that a company account belongs to. The first time, that goes by an address the
@@ -265,7 +317,7 @@ impl Auth {
         // In quotes for a shell, because it's for pasting into a command.
         let id = if account.id.contains('\'') { format!("{:?}, which has an odd name", account.id) } else { format!("'{}'", account.id) };
         let _held = self.alone()?;
-        let mut all = self.people();
+        let mut all = self.list()?;
         if let Some(p) = all.iter().find(|p| p.accounts.contains(&account)) {
             return Ok(p.clone());
         }
@@ -285,19 +337,31 @@ impl Auth {
         }
         p.accounts.push(account);
         let p = p.clone();
-        write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)?;
+        write_for_good(&self.people_file(), &serde_json::to_vec_pretty(&all)?)?;
         Ok(p)
     }
 
     pub fn remove_person(&self, email: &str) -> Result<()> {
         let email = &address(email);
         let _held = self.alone()?;
-        let mut all = self.people();
-        let before = all.len();
-        all.retain(|x| x.email != *email);
-        ensure!(all.len() < before, "{email} isn't on the list, so nobody was removed");
-        write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)?;
-        self.sign_out(email)
+        let (gone, all): (Vec<_>, Vec<_>) = self.list()?.into_iter().partition(|x| x.email == *email);
+        ensure!(!gone.is_empty(), "{email} isn't on the list, so nobody was removed");
+        let file = self.people_file();
+        // With a full disk there's no room for a new list, and someone who has to go can't wait for that.
+        write_for_good(&file, &serde_json::to_vec_pretty(&all)?).or_else(|e| write_over(&file, &serde_json::to_vec(&all)?).map_err(|_| e))?;
+        // None of this opens anything by now. It's only that nobody needs it, and the agent's folder holds their sign-in.
+        if let Err(e) = self.sign_out(email) {
+            eprintln!("{email} is off the list, but not everything of theirs could be cleared away: {e:#}");
+        }
+        for key in gone.iter().map(Person::key) {
+            let _ = fs::remove_dir_all(self.dir.join("ask/home").join(&key));
+            for e in fs::read_dir(self.dir.join("ask/out")).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with(&key) {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn person(&self, email: &str) -> Option<Person> {
@@ -325,24 +389,28 @@ impl Auth {
 
     /// The value of a new cookie, and how long it can last in seconds.
     pub fn session(&self, who: &Person, door: Door) -> Result<(String, u64)> {
-        self.child_session(who, door, None)
+        self.make(who, door, None, self.epoch(&who.email))
     }
-    pub fn child_session(&self, who: &Person, door: Door, parent: Option<String>) -> Result<(String, u64)> {
+    /// `epoch` comes from whatever this session follows from. Read anew, a sign-out in the meantime would be missed.
+    fn make(&self, who: &Person, door: Door, parent: Option<String>, epoch: String) -> Result<(String, u64)> {
         self.sweep();
         let company = !self.company.is_empty();
         // Nobody tells the gate when an account is closed, so it asks the provider again this often. For most
         // people that's one press. A session in the app ends with the one that opened it.
         let hours = if door == Door::App || company { APP_HOURS } else { GATE_HOURS };
         let mut life = 3600 * hours;
-        if company && let Some(p) = &parent {
+        if let Some(p) = &parent {
             let p = self.read_session(&self.dir.join("sessions").join(p), Door::Gate).context("the session that opened this one is over")?.0;
-            life = life.min(p.ends.saturating_sub(now()));
+            ensure!(p.epoch == epoch && p.email == who.email, "the session that opened this one is over");
+            if company {
+                life = life.min(p.ends.saturating_sub(now()));
+            }
         }
         let cookie = self.cookie(&random(), 0);
         let s = Session {
             email: who.email.clone(),
             since: who.since.clone(),
-            epoch: self.epoch(&who.email),
+            epoch,
             app: self.app.clone(),
             door: door.tag().into(),
             ends: now() + life,
@@ -386,8 +454,10 @@ impl Auth {
             (s.turn, s.turned, changed) = (turn, now(), true);
         } else if turn + 1 == s.turn && now() <= s.turned + OVERLAP {
         } else if turn != s.turn {
-            eprintln!("an old copy of {}'s cookie came back, so they were signed out everywhere", who.email);
-            let _ = self.sign_out(&who.email);
+            match self.sign_out(&who.email) {
+                Ok(()) => eprintln!("an old copy of {}'s cookie came back, so they were signed out everywhere", who.email),
+                Err(e) => eprintln!("an old copy of {}'s cookie came back. Signing them out everywhere may not have worked: {e:#}", who.email),
+            }
             return None;
         }
         let idle = now() + IDLE_MINUTES * 60;
@@ -432,8 +502,11 @@ impl Auth {
     /// Ends every session someone has, on every device.
     pub fn sign_out(&self, email: &str) -> Result<()> {
         let email = &address(email);
-        write_private(&self.dir.join("epochs").join(digest(email)), random().as_bytes())?;
-        self.each_session(|s| s.email == *email)
+        let file = self.dir.join("epochs").join(digest(email));
+        let first = write_for_good(&file, random().as_bytes());
+        self.each_session(|s| s.email == *email)?;
+        // With a full disk, the sessions that just went have made some room.
+        first.or_else(|_| write_for_good(&file, random().as_bytes()))
     }
     fn sweep(&self) {
         let _ = self.each_session(|s| s.ends <= now() || s.idle <= now());
@@ -461,35 +534,40 @@ impl Auth {
         Ok(token)
     }
 
-    fn invited(&self, token: &str) -> Option<Person> {
+    fn invited(&self, token: &str) -> Option<(Person, String)> {
         if !self.company.is_empty() {
             return None;
         }
         let text = fs::read_to_string(self.dir.join("invites").join(digest(token))).ok()?;
         let mut parts = text.splitn(4, '\n');
         let (ends, since, epoch, email) = (parts.next()?.parse::<u64>().ok()?, parts.next()?, parts.next()?, parts.next()?);
-        (ends > now()).then(|| self.person(email))?.filter(|p| p.since == since && self.epoch(email) == epoch)
+        let who = (ends > now()).then(|| self.person(email))?.filter(|p| p.since == since && self.epoch(email) == epoch)?;
+        Some((who, epoch.into()))
     }
     /// Who a link is for, without using it up.
     pub fn peek(&self, token: &str) -> Option<Person> {
-        self.invited(token)
+        Some(self.invited(token)?.0)
     }
-    pub fn accept(&self, token: &str) -> Option<Person> {
-        let who = self.invited(token);
+    /// A new session on the gate's address, for whoever has the link.
+    pub fn accept(&self, token: &str) -> Option<(String, u64)> {
+        let got = self.invited(token);
         // Whoever removes the file is the one who used it.
         fs::remove_file(self.dir.join("invites").join(digest(token))).ok()?;
-        who
+        let (who, epoch) = got?;
+        self.make(&who, Door::Gate, None, epoch).ok()
     }
 
     /// `cookie` is the one on the gate's address that this was asked for with.
     pub fn pass(&self, who: &Person, cookie: &str) -> String {
         let token = random();
+        let parent = Self::session_name(cookie);
+        // As that session has it. If it was ended since, this opens nothing.
+        let epoch = self.read_session(&self.dir.join("sessions").join(&parent), Door::Gate).map(|(s, _)| s.epoch);
         let mut all = self.passes.lock().expect("no panics while held");
         all.retain(|_, p| p.ends > now());
-        all.insert(
-            digest(&token),
-            Pass { who: who.clone(), parent: Some(Self::session_name(cookie)), epoch: self.epoch(&who.email), ends: now() + PASS_MINUTES * 60 },
-        );
+        if let Some(epoch) = epoch {
+            all.insert(digest(&token), Pass { who: who.clone(), parent, epoch, ends: now() + PASS_MINUTES * 60 });
+        }
         token
     }
 
@@ -509,9 +587,8 @@ impl Auth {
     /// A new session for the app's address.
     pub fn use_pass(&self, token: &str) -> Option<(String, u64)> {
         let p = self.passes.lock().expect("no panics while held").remove(&digest(token))?;
-        let still = p.ends > now() && self.epoch(&p.who.email) == p.epoch;
-        let who = still.then(|| self.person(&p.who.email))?.filter(|x| x.since == p.who.since)?;
-        self.child_session(&who, Door::App, p.parent).ok()
+        let who = (p.ends > now()).then(|| self.person(&p.who.email))?.filter(|x| x.since == p.who.since)?;
+        self.make(&who, Door::App, Some(p.parent), p.epoch).ok()
     }
 }
 
@@ -679,11 +756,13 @@ mod tests {
         assert_eq!(a.peek(&t).unwrap().name, "Ana");
         assert!(a.accept(&t).is_some());
         assert!(a.peek(&t).is_none() && a.accept(&t).is_none());
-        let p = a.pass(&who, "");
+        let (gate, _) = a.session(&who, Door::Gate).unwrap();
+        let p = a.pass(&who, &gate);
         assert!(a.use_pass(&p).is_some());
         assert!(a.use_pass(&p).is_none());
+        assert!(a.use_pass(&a.pass(&who, "")).is_none(), "only from a session that is open");
         assert!(a.invite("bob@example.com").is_err());
-        let p = a.pass(&who, "");
+        let p = a.pass(&who, &gate);
         assert!(a.passes.lock().unwrap().values().all(|p| p.ends <= now() + 10 * 60));
         a.passes.lock().unwrap().values_mut().for_each(|p| p.ends = now());
         assert!(a.use_pass(&p).is_none(), "a pass is good for 10 minutes");
@@ -711,10 +790,15 @@ mod tests {
     #[test]
     fn signing_out_or_removal_also_ends_what_was_on_its_way() {
         let (_d, a, who) = auth();
-        let (p, t) = (a.pass(&who, ""), a.invite("ana@example.com").unwrap());
+        let (gate, _) = a.session(&who, Door::Gate).unwrap();
+        let (p, t) = (a.pass(&who, &gate), a.invite("ana@example.com").unwrap());
         a.sign_out("ana@example.com").unwrap();
-        assert!(a.use_pass(&p).is_none() && a.accept(&t).is_none());
-        let p = a.pass(&who, "");
+        // One that is asked for with the old cookie just after counts for nothing either.
+        let late = a.pass(&who, &gate);
+        a.session(&who, Door::Gate).unwrap();
+        assert!(a.use_pass(&p).is_none() && a.use_pass(&late).is_none() && a.accept(&t).is_none());
+        let (gate, _) = a.session(&who, Door::Gate).unwrap();
+        let p = a.pass(&who, &gate);
         a.remove_person("ana@example.com").unwrap();
         a.add_person("ana@example.com", "Ana", None).unwrap();
         assert!(a.use_pass(&p).is_none());
@@ -773,6 +857,80 @@ mod tests {
             }
         });
         assert_eq!(a.people().len(), 1 + 8 * 5);
+    }
+
+    #[test]
+    fn nothing_outlives_a_sign_out_that_it_crosses() {
+        let (_d, a, who) = auth();
+        for _ in 0..200 {
+            let (gate, _) = a.session(&who, Door::Gate).unwrap();
+            let passes: Vec<_> = (0..8).map(|_| a.pass(&who, &gate)).collect();
+            let got = std::thread::scope(|s| {
+                let thief = s.spawn(|| {
+                    let old = passes.iter().filter_map(|p| a.use_pass(p)).collect::<Vec<_>>();
+                    old.into_iter().chain((0..8).filter_map(|_| a.use_pass(&a.pass(&who, &gate)))).collect::<Vec<_>>()
+                });
+                a.sign_out("ana@example.com").unwrap();
+                thief.join().unwrap()
+            });
+            assert!(got.iter().all(|(c, _)| a.check(c, Door::App, true).is_none()));
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_is_never_written_over() {
+        let (d, a, _) = auth();
+        let file = d.path().join("people.json");
+        let was = fs::read_to_string(&file).unwrap() + ",";
+        fs::write(&file, &was).unwrap();
+        let who = Who { issuer: "https://login.example".into(), id: "1".into(), email: Some("ana@example.com".into()), claimed: None };
+        for e in [a.add_person("bob@example.com", "Bob", None).unwrap_err(), a.remove_person("ana@example.com").unwrap_err(), a.known_as(&who).unwrap_err()] {
+            assert!(format!("{e:#}").contains("can't be read"), "{e:#}");
+        }
+        assert!(a.people().is_empty() && a.list().is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), was);
+    }
+
+    #[test]
+    fn a_list_kept_elsewhere_stays_there() {
+        let (d, a, _) = auth();
+        let (file, real) = (d.path().join("people.json"), d.path().join("real.json"));
+        fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        a.add_person("bob@example.com", "Bob", None).unwrap();
+        assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("bob@"));
+        fs::write(&real, "[]").unwrap();
+        assert!(a.people().is_empty());
+        // Gone for a moment isn't empty.
+        fs::remove_file(&real).unwrap();
+        assert!(a.add_person("bob@example.com", "Bob", None).is_err());
+    }
+
+    #[test]
+    fn a_shorter_list_needs_no_room() {
+        let (d, a, _) = auth();
+        a.add_person("bob@example.com", "Bob", None).unwrap();
+        let file = d.path().join("people.json");
+        let bob = a.person("bob@example.com").unwrap();
+        write_over(&file, &serde_json::to_vec(&[&bob]).unwrap()).unwrap();
+        assert_eq!(a.list().unwrap(), [bob]);
+        assert!(write_over(&file, &[b' '; 9999]).is_err());
+    }
+
+    #[test]
+    fn someone_new_with_an_old_address_finds_nothing_there() {
+        let (d, a, old) = auth();
+        let home = d.path().join("ask/home").join(old.key());
+        let out = d.path().join("ask/out").join(format!("{}-3", old.key()));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        a.add_person("ana@example.com", "Ana B", None).unwrap();
+        assert_eq!(a.person("ana@example.com").unwrap().key(), old.key(), "a new name is the same person");
+        a.remove_person("ana@example.com").unwrap();
+        assert!(!home.exists() && !out.exists());
+        a.add_person("ana@example.com", "Ana", None).unwrap();
+        assert_ne!(a.person("ana@example.com").unwrap().key(), old.key());
     }
 
     #[test]

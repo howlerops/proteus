@@ -34,7 +34,7 @@ proteus-gate serve --repo /srv/app.git --editor dist-live-edit --site dist \
 - `--repo` is a clone the gate can fetch from and push branches to, with Git's own sign-in on that machine, such as a deploy key that may write. It never runs anything in it.
 - The GitHub token only opens the pull requests. Limit it to that repo and to pull requests. Without `--github`, Send pushes a branch and names it.
 - `--site` is the normal build, for everyone who isn't editing. Add `--proxy` for each path that goes to your API.
-- The gate speaks plain HTTP on `127.0.0.1:4400`. Put your usual front server in front, for https.
+- The gate speaks plain HTTP on `127.0.0.1:4400`. Put your usual front server in front, for https, and let nobody reach that port in another way. The gate has limits on connections, but keeping out a flood of them is the front server's job.
 
 **For each later release,** replace both folders and the manifest on the gate's machine, then restart the gate. It fetches the new commit itself. Until the restart, visitors get the new site. An editor who opens a page is told that the editor isn't ready for it yet, and a page that was already open keeps working. Their lists are kept.
 
@@ -46,7 +46,8 @@ Send both addresses to the gate. Whatever sits in between must:
 
 - pass on cookies, `Host` and the `Sec-Fetch-*` headers,
 - never keep an answer marked `no-store`, whatever its other rules say,
-- write the visitor's address at the end of `X-Forwarded-For`, so that one visitor can't hold up the rest, or keep others from signing in.
+- write the visitor's address at the end of `X-Forwarded-For`, so that one visitor can't hold up the rest, or keep others from signing in,
+- stop using a connection to the gate that has been quiet for 2 minutes, because the gate closes it then. Most do so sooner.
 
 Then check, and check again after every change there:
 
@@ -73,7 +74,8 @@ The issuer is the address your provider gives for itself. People then go to the 
 
 - **The list still decides.** A company account opens nothing by itself. `invite` adds someone by email address, and prints no link.
 - **The provider has to say that it verified the address** (`email_verified`). If yours doesn't, which is how some big ones are set up, the gate refuses, and its log names the account. If you know whose it is, run `invite` again with `--account` and that id.
-- **The first sign-in ties someone to their account.** If the address later passes to somebody else, that person isn't let in. To move someone to a new account, `remove` and `invite` them. A change of provider starts this over for everyone, and the gate says so when it starts.
+- **The first sign-in ties someone to their account.** If the address later passes to somebody else, that person isn't let in. To move someone to a new account, `remove` and `invite` them, which starts them with an empty list. A change of provider starts this over for everyone, and the gate says so when it starts.
+- **Keep the same client id.** Another one signs everyone out. Some providers, Microsoft's among them, also give everyone a new account id for each client, so each person would have to be removed and invited again.
 - **Use a provider, or a part of one, that only your company has.** If people from outside can have accounts there too, as with Google, add `--oidc-claim` with something only your company's accounts say, such as `--oidc-claim hd=example.com`. Otherwise an outsider who once had someone's address could sign in before they do. If you add it later, `remove` and `invite` whoever was tied to a wrong account.
 - **Closing a company account** ends editing within 2 hours, which is how long a sign-in lasts. `remove` ends it at once.
 
@@ -85,7 +87,9 @@ proteus-gate people --data /var/lib/proteus
 proteus-gate remove --data /var/lib/proteus ana@example.com
 ```
 
-Without company accounts, `invite` prints a link that works once, for 15 minutes. People stay signed in for 2 hours on the site and 8 on the gate's page, or until 30 minutes pass without work. After 2 hours on the site, pressing **Edit the site** on the gate's page is enough. After the rest, they need a new link. With company accounts both last 2 hours, and **Sign in** on the gate's page starts them again. `remove` ends their access at once, on every device.
+Without company accounts, `invite` prints a link that works once, for 15 minutes. People stay signed in for 2 hours on the site and 8 on the gate's page, or until 30 minutes pass without work. After 2 hours on the site, pressing **Edit the site** on the gate's page is enough. After the rest, they need a new link. With company accounts both last 2 hours, and **Sign in** on the gate's page starts them again. `remove` ends their access at once, on every device. It also deletes their AI agent's sign-in. Their unsent changes stay in the data folder, but nobody gets them back, not even the same person invited again.
+
+The list is `people.json` in the data folder. If you edit it by hand and something is wrong with it, nobody can edit, and every command says so and changes nothing until it's right again.
 
 ## 5. Check pull requests
 

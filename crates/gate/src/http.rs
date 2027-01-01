@@ -30,7 +30,7 @@ use crate::{
     auth::{Auth, Door, IDLE_MINUTES, Person, now},
     company::{self, Company},
     files::{self, Kind, Parts},
-    origin,
+    log, origin,
     preview::{self, Previews},
     repo::{Snapshot, trouble},
     send::{Deployed, Done, Stop, Target},
@@ -81,7 +81,7 @@ pub type G = Arc<Gate>;
 /// One lock for each person.
 pub type Locks = Mutex<HashMap<String, Arc<Mutex<()>>>>;
 fn lock_of(all: &Locks, who: &Person) -> Arc<Mutex<()>> {
-    all.lock().expect("no panics while held").entry(who.email.clone()).or_default().clone()
+    all.lock().expect("no panics while held").entry(who.key()).or_default().clone()
 }
 
 pub fn router(gate: G) -> Router {
@@ -121,10 +121,8 @@ pub fn router(gate: G) -> Router {
                 let h = res.headers_mut();
                 // Says that there is something here after all.
                 h.remove(header::ALLOW);
-                let app = &gate.app_origin;
-                // Nothing runs here, nothing frames it, and its forms only post back to it or open the app.
-                let csp = format!("default-src 'none'; style-src 'self'; img-src data:; form-action 'self' {app}; base-uri 'none'; frame-ancestors 'none'");
-                h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).expect("plain text"));
+                // Only the page for someone who is signed in has a form that opens the app. A stranger isn't told which app it is.
+                h.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| own_rules(""));
                 h.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
                 // The app checks that this address opened it, so the address has to be sent along.
                 h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
@@ -142,13 +140,19 @@ pub fn router(gate: G) -> Router {
     })
 }
 
+/// Nothing runs on the gate's own pages, nothing frames them, and their forms only post back to the gate, or to `app`.
+fn own_rules(app: &str) -> HeaderValue {
+    let csp = format!("default-src 'none'; style-src 'self'; img-src data:; form-action 'self'{app}; base-uri 'none'; frame-ancestors 'none'");
+    HeaderValue::from_str(&csp).expect("plain text")
+}
+
 /// How long a request may take to arrive.
 const BODY: Duration = Duration::from_secs(10);
 /// How many requests may wait on servers behind this one, and how long each may take to start an answer.
-static BEHIND: Semaphore = Semaphore::const_new(64);
+static BEHIND: Semaphore = Semaphore::const_new(128);
 const ANSWER: Duration = Duration::from_secs(30);
 /// How many long answers may be under way, with places of their own, and how long each may take.
-static LONG: Semaphore = Semaphore::const_new(64);
+static LONG: Semaphore = Semaphore::const_new(128);
 const ALL_OF_IT: Duration = Duration::from_secs(300);
 /// An answer up to this size is taken in at once, so a slow visitor holds up nobody.
 const AHEAD: usize = 1024 * 1024;
@@ -181,22 +185,35 @@ async fn app(g: G, editor: Router, req: Request) -> Reply {
         res.headers_mut().insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
         return Ok(res);
     }
-    if live
-        && req.method() == Method::POST
-        && req.uri().path() == "/__live/enter"
-        && req.headers().get(header::ORIGIN).is_some_and(|o| o == g.gate_origin.as_str())
-    {
-        let (parts, body) = req.into_parts();
-        let pass = tokio::time::timeout(BODY, to_bytes(body, 1024)).await.ok().and_then(Result::ok).unwrap_or_default();
-        if let Some(res) = enter(&g, &pass) {
-            return Ok(res);
-        }
-        return site(g, Request::from_parts(parts, Body::empty()), false).await;
+    if reads(&req) || g.passes_on(req.uri().path()).is_some() {
+        return site(g, req, who.is_some()).await;
     }
-    site(g, req, who.is_some()).await
+    // Whatever the address, and whoever asks. One that waited for the rest where another didn't would say what's here.
+    let (parts, body) = req.into_parts();
+    let sent = some_of(body, 1024).await.unwrap_or_default();
+    if parts.method == Method::POST
+        && parts.uri.path() == "/__live/enter"
+        && parts.headers.get(header::ORIGIN).is_some_and(|o| o == g.gate_origin.as_str())
+        && let Some(res) = enter(&g, &sent)
+    {
+        return Ok(res);
+    }
+    site(g, Request::from_parts(parts, Body::empty()), who.is_some()).await
+}
+
+fn reads(req: &Request) -> bool {
+    req.method() == Method::GET || req.method() == Method::HEAD
+}
+/// A short body, if it's here in time.
+async fn some_of(body: Body, most: usize) -> Option<axum::body::Bytes> {
+    tokio::time::timeout(BODY, to_bytes(body, most)).await.ok()?.ok()
 }
 
 impl Gate {
+    /// The server that has this path, if the gate only passes it on.
+    fn passes_on(&self, path: &str) -> Option<&String> {
+        self.proxy.iter().find(|(p, _)| path == *p || path.starts_with(&format!("{p}/"))).map(|(_, to)| to)
+    }
     fn secure(&self) -> bool {
         self.app_origin.starts_with("https://")
     }
@@ -259,7 +276,7 @@ impl Gate {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Left by something on this thread that stopped before it asked.
         let _ = trouble();
-        let mut list = self.store.load(&who.email)?;
+        let mut list = self.store.load(who)?;
         let before = serde_json::to_vec(&list)?;
         if list.set.base != self.build.commit {
             if list.set.base.is_empty() {
@@ -285,7 +302,7 @@ impl Gate {
         trouble()?;
         let out = out?;
         if serde_json::to_vec(&list)? != before {
-            self.store.save(&who.email, &list)?;
+            self.store.save(who, &list)?;
         }
         Ok(out)
     }
@@ -660,10 +677,10 @@ fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
 /// Everyone gets the normal site. Someone who is editing gets the editor build at the same address.
 async fn site(g: G, req: Request, editing: bool) -> Reply {
     let path = req.uri().path().to_string();
-    if let Some((_, to)) = g.proxy.iter().find(|(p, _)| path == *p || path.starts_with(&format!("{p}/"))) {
+    if let Some(to) = g.passes_on(&path) {
         return Ok(proxy(to.clone(), g.proxy_body, req).await);
     }
-    let get = req.method() == Method::GET || req.method() == Method::HEAD;
+    let get = reads(&req);
     // A service worker from the editor build would stay in this browser after signing out.
     let worker = editing && req.headers().contains_key("service-worker");
     let root = if editing { Some(&g.editor) } else { g.site.as_ref() }.filter(|_| get && !worker);
@@ -700,27 +717,38 @@ async fn site(g: G, req: Request, editing: bool) -> Reply {
 /// Who is asking, as far as that can be told. Something in front that ends https adds the visitor's
 /// address last, and anything before that is only what the visitor says. Without it, and from this
 /// machine, nobody knows. What isn't an address at all is one visitor, whoever sent it.
-fn visitor(req: &Request) -> Option<String> {
+fn visitor(req: &Request) -> Option<Visitor> {
     let from = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     match req.headers().get_all("x-forwarded-for").iter().next_back() {
         Some(v) => {
             let last = v.as_bytes().rsplit(|b| *b == b',').next().unwrap_or_default();
-            Some(format!("{from:?} {}", network(last).unwrap_or_default()))
+            let v = network(last).map_or_else(|| Visitor { home: String::new(), block: None }, Visitor::at);
+            Some(Visitor { home: format!("{from:?} {}", v.home), block: v.block.map(|b| format!("{from:?} {b}")) })
         }
-        None => from.filter(|ip| !ip.is_loopback()).map(household),
+        None => from.filter(|ip| !ip.is_loopback()).map(Visitor::at),
     }
 }
 /// The address in the last part of that header, with or without a port.
-fn network(part: &[u8]) -> Option<String> {
+fn network(part: &[u8]) -> Option<IpAddr> {
     let t = std::str::from_utf8(part).ok()?.trim();
-    let ip = t.trim_start_matches('[').trim_end_matches(']').parse().or_else(|_| t.parse::<SocketAddr>().map(|a| a.ip()));
-    ip.ok().map(household)
+    t.trim_start_matches('[').trim_end_matches(']').parse().or_else(|_| t.parse::<SocketAddr>().map(|a| a.ip())).ok()
 }
-/// With IPv6, one visitor has all the addresses that start the same way.
-fn household(ip: IpAddr) -> String {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("{:x?}", &ip.segments()[..4]),
+/// With IPv6, a home has up to 256 networks, and a rented server can have as many homes' worth. The first
+/// counts as one visitor, and everyone in a block of the second size has twice as much between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Visitor {
+    home: String,
+    block: Option<String>,
+}
+impl Visitor {
+    fn at(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => Self { home: ip.to_string(), block: None },
+            IpAddr::V6(ip) => {
+                let [a, b, c, d, ..] = ip.segments();
+                Self { home: format!("{a:x}:{b:x}:{c:x}:{:x}/56", d & 0xff00), block: Some(format!("{a:x}:{b:x}:{c:x}/48")) }
+            }
+        }
     }
 }
 /// Places by visitor, so that one of them can't take everyone's.
@@ -729,17 +757,51 @@ static PASSING: Places = Places(Mutex::new(None));
 static SIGNING_IN: Places = Places(Mutex::new(None));
 impl Places {
     /// One of this visitor's places. They wait for one like anyone else.
-    async fn one(&self, who: Option<String>, each: usize) -> Option<Option<OwnedSemaphorePermit>> {
-        let Some(who) = who else { return Some(None) };
-        let own = {
+    async fn one(&self, who: Option<Visitor>, each: usize) -> Option<Vec<OwnedSemaphorePermit>> {
+        let Some(who) = who else { return Some(vec![]) };
+        let places: Vec<_> = {
             let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let all = all.get_or_insert_default();
             if all.len() > 10_000 {
                 all.retain(|_, s| Arc::strong_count(s) > 1);
             }
-            all.entry(who).or_insert_with(|| Arc::new(Semaphore::new(each))).clone()
+            [(Some(who.home), each), (who.block, each * 2)]
+                .into_iter()
+                .filter_map(|(k, n)| Some(all.entry(k?).or_insert_with(|| Arc::new(Semaphore::new(n))).clone()))
+                .collect()
         };
-        tokio::time::timeout(Duration::from_secs(2), own.acquire_owned()).await.ok()?.ok().map(Some)
+        let take = async {
+            let mut held = vec![];
+            for p in places {
+                held.push(p.acquire_owned().await.ok()?);
+            }
+            Some(held)
+        };
+        tokio::time::timeout(Duration::from_secs(2), take).await.ok()?
+    }
+}
+
+/// How often a visitor's answers from the provider were no good this minute. Each costs a question to the
+/// provider, which has limits of its own for the whole gate.
+struct Misses(Mutex<Option<HashMap<String, (u64, u32)>>>);
+static MISSES: Misses = Misses(Mutex::new(None));
+const MISSES_A_MINUTE: u32 = 10;
+impl Misses {
+    fn many(&self, who: &Visitor, minute: u64) -> bool {
+        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let over = |k: &String, most| all.as_ref().and_then(|a| a.get(k)).is_some_and(|(m, n)| *m == minute && *n >= most);
+        over(&who.home, MISSES_A_MINUTE) || who.block.as_ref().is_some_and(|b| over(b, MISSES_A_MINUTE * 2))
+    }
+    fn add(&self, who: Visitor, minute: u64) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let all = all.get_or_insert_default();
+        if all.len() > 10_000 {
+            all.retain(|_, (m, _)| *m == minute);
+        }
+        for k in [Some(who.home), who.block].into_iter().flatten() {
+            let one = all.entry(k).or_default();
+            *one = if one.0 == minute { (minute, one.1 + 1) } else { (minute, 1) };
+        }
     }
 }
 
@@ -769,14 +831,11 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     let busy = || StatusCode::SERVICE_UNAVAILABLE.into_response();
     let who = visitor(&req);
     let (parts, body) = req.into_parts();
+    // Neither is about a path, and one of them would be sent without it.
+    if [Method::CONNECT, Method::TRACE].contains(&parts.method) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    // Only what's under the path that was opened.
-    let climbs = |p: &str| {
-        p.contains('\\')
-            || p.split('/').any(|s| matches!(s.to_lowercase().replace("%2e", ".").as_str(), "." | ".."))
-            || p.to_lowercase().contains("%2f")
-            || p.to_lowercase().contains("%5c")
-    };
     if climbs(parts.uri.path()) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -792,11 +851,17 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         }
     };
-    let hop = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "keep-alive", "te", "trailer", "accept-encoding"];
-    // A visitor can write these themselves, and the API may believe them.
-    let claims = |k: &str| k.starts_with("x-forwarded-") || ["forwarded", "x-real-ip", "via", "x-original-url", "x-rewrite-url"].contains(&k);
+    let hop = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "keep-alive", "te", "trailer", "expect", "accept-encoding"];
+    // A visitor can write these themselves, and the API may believe them. Some servers take `_` for `-`.
+    let claims = |k: &str| {
+        let k = k.replace('_', "-");
+        k.starts_with("x-forwarded-") || ["forwarded", "x-real-ip", "x-client-ip", "via", "x-original-url", "x-original-uri", "x-rewrite-url"].contains(&&*k)
+    };
+    // Ones that are only for the gate, as the visitor's side says itself.
+    let named = named(&parts.headers);
+    let kept = |k: &str| !hop.contains(&k) && !claims(k) && !named.iter().any(|n| n == k);
     let mut out = axum::http::Request::builder().method(parts.method).uri(format!("{to}{path}"));
-    for (k, v) in parts.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str()) && !claims(k.as_str())) {
+    for (k, v) in parts.headers.iter().filter(|(k, _)| kept(k.as_str())) {
         // The app's API has no business seeing the editor's cookie.
         let v = if k == header::COOKIE {
             HeaderValue::from_str(&without_ours(&String::from_utf8_lossy(v.as_bytes()))).unwrap_or(HeaderValue::from_static(""))
@@ -840,7 +905,7 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     let (head, first, rest) = match answer {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("passing on a request failed: {e:#}");
+            log::limited("passing on a request failed", &format!("{e:#}"));
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
@@ -853,21 +918,35 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     };
     let mut res = Response::new(body);
     *res.status_mut() = head.status;
-    for (k, v) in head.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str()) && *k != header::CONTENT_ENCODING) {
-        res.headers_mut().append(k, v.clone());
+    let named = self::named(&head.headers);
+    for (k, v) in &head.headers {
+        // A cookie with one of our names would take the place of the editor's.
+        let ours = *k == header::SET_COOKIE && OURS.iter().any(|n| v.as_bytes().trim_ascii_start().starts_with(n.as_bytes()));
+        if !hop.contains(&k.as_str()) && *k != header::CONTENT_ENCODING && !ours && !named.iter().any(|n| n == k.as_str()) {
+            res.headers_mut().append(k, v.clone());
+        }
     }
     res
 }
 
+/// Whether a path could lead out of the one that was opened, by the reading of any server behind this one:
+/// some read names twice, and some leave out what follows a `;`.
+fn climbs(path: &str) -> bool {
+    let mut p = path.to_lowercase();
+    while p.contains("%25") {
+        p = p.replace("%25", "%");
+    }
+    let p = p.replace("%2e", ".").replace("%3b", ";");
+    p.contains('\\') || p.contains("%2f") || p.contains("%5c") || p.split('/').any(|s| matches!(s.split(';').next(), Some("." | "..")))
+}
+/// The headers that `Connection` says are only for the next server.
+fn named(h: &HeaderMap) -> Vec<String> {
+    h.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(|n| n.trim().to_lowercase()).collect()
+}
+
+const OURS: [&str; 6] = ["live=", "live-gate=", "live-trip=", "__Host-Http-live=", "__Host-Http-live-gate=", "__Host-Http-live-trip="];
 fn without_ours(cookies: &str) -> String {
-    cookies
-        .split(';')
-        .map(str::trim)
-        .filter(|c| {
-            !["live=", "live-gate=", "live-trip=", "__Host-Http-live=", "__Host-Http-live-gate=", "__Host-Http-live-trip="].iter().any(|n| c.starts_with(n))
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+    cookies.split(';').map(str::trim).filter(|c| !OURS.iter().any(|n| c.starts_with(n))).collect::<Vec<_>>().join("; ")
 }
 
 // ---- the gate's own address ----
@@ -886,7 +965,10 @@ async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
     };
-    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, g.target.is_some(), &g.app_origin, &g.auth.pass(&who, &cookie))).into_response())
+    let mut res =
+        view::page("Your changes", view::home(&who, &list.0, &list.1, g.target.is_some(), &g.app_origin, &g.auth.pass(&who, &cookie))).into_response();
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, own_rules(&format!(" {}", g.app_origin)));
+    Ok(res)
 }
 
 #[derive(Deserialize)]
@@ -902,13 +984,13 @@ async fn signin(State(g): State<G>, uri: axum::http::Uri) -> Response {
         None => nothing(&g),
     }
 }
-async fn signin_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
-    if !own_form(&g, &headers) {
+async fn signin_post(State(g): State<G>, req: Request) -> Reply {
+    if !own_form(&g, req.headers()) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
-    let token = body.strip_prefix("token=").unwrap_or("");
-    let Some(who) = g.auth.accept(token) else { return Ok(nothing(&g)) };
-    let (value, life) = g.auth.session(&who, Door::Gate)?;
+    let body = some_of(req.into_body(), 1024).await.unwrap_or_default();
+    let token = std::str::from_utf8(&body).ok().and_then(|b| b.strip_prefix("token=")).unwrap_or("");
+    let Some((value, life)) = g.auth.accept(token) else { return Ok(nothing(&g)) };
     let mut res = Redirect::to("/").into_response();
     res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life))?);
     Ok(res)
@@ -923,7 +1005,8 @@ fn trip_cookie(g: &Gate, value: &str, life: u64) -> Result<HeaderValue> {
 /// meant for one browser is no good in another.
 async fn company_start(State(g): State<G>, req: Request) -> Reply {
     let Some(company) = &g.company else { return Ok(nothing(&g)) };
-    let said = |r: Result<(String, company::Trip)>| r.inspect_err(|e| eprintln!("nobody can be sent to sign in with a company account: {e:#}")).ok();
+    let said =
+        |r: Result<(String, company::Trip)>| r.inspect_err(|e| log::limited("nobody can be sent to sign in with a company account", &format!("{e:#}"))).ok();
     let me = g.clone();
     // Nearly always there is nobody to ask, so there is nothing to wait for.
     let started = match company.start_now() {
@@ -950,28 +1033,30 @@ async fn company_back(State(g): State<G>, req: Request) -> Reply {
     let Some(trip) = trip else { return Ok(again()) };
     if !trip.fits(&back) {
         // The cookie may belong to a sign-in in another tab, so it stays.
-        // Anyone can cause this, and at no cost, so the log isn't theirs to fill.
-        static TOLD: Mutex<(u64, u32)> = Mutex::new((0, 0));
-        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-        *told = if told.0 == now() / 60 { (told.0, told.1 + 1) } else { (now() / 60, 1) };
-        if told.1 <= 20 {
-            eprintln!("a sign-in with a company account didn't work: the answer belongs to another sign-in");
-        }
+        log::limited("an answer belongs to another sign-in", "the page was opened again, or the sign-in was started in another tab since");
+        return Ok(again());
+    }
+    let from = visitor(&req);
+    if from.as_ref().is_some_and(|v| MISSES.many(v, now() / 60)) {
+        log::limited("a sign-in with a company account was put off", "too many from the same place went wrong this minute");
         return Ok(again());
     }
     let me = g.clone();
-    let done = few_at_a_time(&COMING_BACK, visitor(&req), move || {
+    let done = few_at_a_time(&COMING_BACK, from.clone(), move || {
         let who = match me.company.as_ref().expect("checked above").finish(&trip, &back) {
             Ok(who) => who,
             Err(e) => {
-                eprintln!("a sign-in with a company account didn't work: {e:#}");
+                log::limited("a sign-in with a company account didn't work", &format!("{e:#}"));
+                if let Some(v) = from {
+                    MISSES.add(v, now() / 60);
+                }
                 return Ok(None);
             }
         };
         Ok(Some(match me.auth.known_as(&who) {
             Ok(p) => Some(me.auth.session(&p, Door::Gate)?),
             Err(e) => {
-                eprintln!("a sign-in with a company account was refused: {e:#}");
+                log::limited("a sign-in with a company account was refused", &format!("{e:#}"));
                 None
             }
         }))
@@ -997,7 +1082,7 @@ static STARTING: Semaphore = Semaphore::const_new(4);
 static COMING_BACK: Semaphore = Semaphore::const_new(32);
 async fn few_at_a_time<T: Send + 'static>(
     places: &'static Semaphore,
-    who: Option<String>,
+    who: Option<Visitor>,
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<Option<T>> {
     let Some(own) = SIGNING_IN.one(who, EACH_SIGNING_IN).await else { return Ok(None) };
@@ -1098,12 +1183,16 @@ fn deliver(g: &Gate, who: &Person, pick: &[u32], version: u64, cookie: &str) -> 
     })
 }
 
-async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
+async fn send_post(State(g): State<G>, req: Request) -> Reply {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
     if !own_form(&g, &headers) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
     let Some(who) = g.who(&headers, Door::Gate) else { return Ok(Redirect::to("/").into_response()) };
     let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
+    let body = some_of(body, 64 * 1024).await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&body);
     let mut pick = vec![];
     let (mut token, mut version) = (String::new(), 0);
     for (k, v) in body.split('&').filter_map(|p| p.split_once('=')) {
@@ -1129,6 +1218,59 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
         Err(e) => {
             eprintln!("send failed: {e:#}");
             review(g, who, cookie, Some(pick), Some("That didn't go through, and your changes are still here. Try again, or tell a developer.".into())).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_counts_as_one_visitor() {
+        let at = |s: &str| network(s.as_bytes()).map(Visitor::at);
+        assert_eq!(at(" 192.0.2.1:443 "), at("::ffff:192.0.2.1"));
+        assert_ne!(at("192.0.2.1"), at("192.0.2.2"));
+        // One home, whichever of its networks. Then two homes in one block, and then another block.
+        assert_eq!(at("2001:db8:1:2200::1"), at("[2001:db8:1:22ff:9::1]:80"));
+        let (a, b, c) = (at("2001:db8:1:2200::1").unwrap(), at("2001:db8:1:2300::1").unwrap(), at("2001:db8:2:2200::1").unwrap());
+        assert!(a.home != b.home && a.block == b.block && a.block != c.block);
+        assert!(at("unknown").is_none() && at("").is_none());
+    }
+
+    #[test]
+    fn a_visitor_gets_so_many_misses_a_minute() {
+        let m = Misses(Mutex::new(None));
+        let at = |s: &str| Visitor::at(s.parse().unwrap());
+        for _ in 0..10 {
+            assert!(!m.many(&at("192.0.2.1"), 5));
+            m.add(at("192.0.2.1"), 5);
+            m.add(at("2001:db8:0:100::"), 5);
+            m.add(at("2001:db8:0:200::"), 5);
+        }
+        assert!(m.many(&at("192.0.2.1"), 5) && !m.many(&at("192.0.2.2"), 5) && !m.many(&at("192.0.2.1"), 6));
+        assert!(m.many(&at("2001:db8:0:300::"), 5), "the whole block");
+        assert!(!m.many(&at("2001:db8:1:300::"), 5));
+    }
+
+    #[test]
+    fn paths_that_climb() {
+        for p in [
+            "/api/..",
+            "/api/./x",
+            "/api/%2e%2e/x",
+            "/api/%252e%252e/x",
+            "/api/%25252E./x",
+            "/api/..;/admin",
+            "/api/..%3ba=b/x",
+            "/api/a%2fb",
+            "/api/%255c",
+            "/api/a\\b",
+        ] {
+            assert!(climbs(p), "{p}");
+        }
+        for p in ["/api/x", "/api/100%25", "/api/a..b", "/api/a;v=1/b", "/api/...", "/api/%41"] {
+            assert!(!climbs(p), "{p}");
         }
     }
 }

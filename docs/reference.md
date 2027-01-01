@@ -118,7 +118,10 @@ For [requests to an AI agent](serve.md#6-let-people-ask-an-ai-agent-for-more). I
 | One change | 2,000 characters |
 | One AI request | 2,000 characters asked, 40 files and 512 KB a file changed, 400 programs |
 | Previews | Two hours, for the person who asked |
-| API requests passed on | 64 at once, 32 for one visitor, 5 minutes each |
+| API requests passed on | 128 at once, 32 for one visitor, 5 minutes each |
+| Answers from the sign-in provider that were no good | 10 a minute for one visitor |
+| A connection | Ends after 2 minutes without a request, or 1 minute in which nothing of an answer is taken |
+| Lines in the log that strangers can cause | 20 a minute of each kind |
 | An agent's home folder | Emptied after a request that leaves more than 2 GB in it, sign-in included |
 
 ## The data folder
@@ -127,8 +130,8 @@ Nobody but the gate's user can open what's in it. Back it up if people's unsent 
 
 | | |
 | --- | --- |
-| `people.json` | Who can edit, and the company account each belongs to at each provider you've used |
-| `company` | The provider in use. Changing it signs everyone out |
-| `lists/` | Each person's changes |
+| `people.json` | Who can edit, and the company account each belongs to at each provider you've used. It can be a link to a file elsewhere |
+| `company` | The provider and client id in use. Changing them signs everyone out |
+| `lists/` | Each person's changes, and those of people who were removed |
 | `sessions/` `invites/` `epochs/` `key` | Sign-ins. Only hashes of cookies and links are kept |
 | `previews/` `ask/` | Previews, agents' home folders and copies of the code |

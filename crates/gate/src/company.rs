@@ -235,10 +235,10 @@ impl Company {
         Ok(text.trim().into())
     }
 
-    /// What someone has to be to sign in. A change ends every session from before.
+    /// Where people sign in, as which app, and what they have to be. A change ends every session from before.
     pub fn way(&self) -> String {
         let must = self.must.iter().map(|(k, v)| format!("\n{k}={v}")).collect::<String>();
-        format!("{}{must}", self.name())
+        format!("{}\n{}{must}", self.name(), self.client)
     }
     /// As sessions and people are tied to it. Providers differ on the slash at the end, and mean the same.
     pub fn name(&self) -> String {
@@ -363,7 +363,8 @@ impl Company {
     }
 
     fn read(&self, token: &str, nonce: &str) -> Result<Who> {
-        let head = decode_header(token).context("the ID token can't be read")?;
+        // It can quote what it can't read.
+        let head = decode_header(token).map_err(|e| anyhow::anyhow!("the ID token can't be read: {}", said(&e.to_string())))?;
         ensure!(SIGNED.contains(&head.alg), "the ID token is signed with {:?}, which doesn't prove who wrote it", head.alg);
         let mut p = self.provider(KEEP)?;
         if key_for(&p.keys, head.kid.as_deref(), head.alg).is_none() {

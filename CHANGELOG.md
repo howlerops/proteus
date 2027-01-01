@@ -21,7 +21,15 @@ Nothing has been released or published. This lists what's on the main branch.
 - "Take back", for a change that was sent and never went live.
 - Guides for coding agents.
 
+### Changed
+- People's lists are kept by who they are on the list, not by their address alone, so a list made by an earlier version isn't picked up.
+- `proteus-gate remove` also deletes that person's AI agent sign-in and results.
+
 ### Fixed after eight separate reviews
+- Someone with a copied cookie could stay in the editor after its owner signed out, if they pressed the button at the same moment.
+- Someone invited with an address that was another person's before got that person's list and AI agent sign-in.
+- A slip in `people.json` and then `invite` wiped the list. With a full disk, nobody could be removed.
+- One visitor could stop the site by opening quiet streams, or about 1,000 connections, and keep people from signing in by using up the provider's own limit.
 - Send could change a different element with the same words after a release. Such a change is now flagged.
 - `check` passed some code changes as styles, and text inside `<style>` and `<script>` as words.
 - One change that couldn't run left the editor with a blank page.

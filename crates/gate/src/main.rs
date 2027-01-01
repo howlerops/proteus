@@ -7,11 +7,13 @@ mod company;
 mod confine;
 mod files;
 mod http;
+mod log;
 mod origin;
 mod preview;
 mod query;
 mod repo;
 mod send;
+mod serve;
 mod store;
 mod trace;
 mod view;
@@ -294,9 +296,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         Cmd::Remove { data, email } => {
             let auth = Auth::existing(&data, "")?;
             auth.remove_person(&email)?;
-            println!("Removed. {}", left(&auth));
+            println!("Removed. {}", left(&auth)?);
         }
-        Cmd::People { data } => println!("{}", left(&Auth::existing(&data, "")?)),
+        Cmd::People { data } => println!("{}", left(&Auth::existing(&data, "")?)?),
         Cmd::Trace { folder } => {
             let found = trace::find(&folder)?;
             for f in &found {
@@ -314,7 +316,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
         Cmd::As { data, email, command } => {
             let auth = Auth::existing(&data, "")?;
             let who = auth.person(&email).with_context(|| format!("{email} isn't an editor. Invite them first"))?;
-            let home = data.canonicalize()?.join("ask/home").join(auth::digest(&who.email));
+            let home = data.canonicalize()?.join("ask/home").join(who.key());
             fs::create_dir_all(&home)?;
             let s = std::process::Command::new(&command[0]).args(&command[1..]).env("HOME", home).status();
             let s = s.with_context(|| format!("starting {}", command[0]))?;
@@ -343,9 +345,9 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn left(auth: &Auth) -> String {
-    let all: Vec<String> = auth.people().into_iter().map(|p| p.email).collect();
-    if all.is_empty() { "Nobody can edit.".into() } else { format!("Can edit: {}", all.join(", ")) }
+fn left(auth: &Auth) -> Result<String> {
+    let all: Vec<String> = auth.list()?.into_iter().map(|p| p.email).collect();
+    Ok(if all.is_empty() { "Nobody can edit.".into() } else { format!("Can edit: {}", all.join(", ")) })
 }
 
 fn policy(text: Option<String>) -> Result<Policy> {
@@ -499,8 +501,10 @@ fn serve(s: Serve) -> Result<()> {
         }
         _ => None,
     };
-    let mut auth = Auth::open(&s.common.data, &app_origin)?;
-    auth.sign_in_with(company.as_ref().map(Company::way))?;
+    let auth = Auth::open(&s.common.data, &app_origin)?;
+    if let Err(e) = auth.list() {
+        eprintln!("{e:#}");
+    }
     let target = Target { repo: Repo { dir: s.common.repo.clone() }, remote: s.remote, branch: s.branch, host };
     start(
         s.listen,
@@ -576,7 +580,7 @@ fn local(l: Local) -> Result<()> {
 }
 
 /// `ready` is said last, once it's true.
-fn start(listen: SocketAddr, gate: Gate, ready: &str) -> Result<()> {
+fn start(listen: SocketAddr, mut gate: Gate, ready: &str) -> Result<()> {
     if gate.local && !listen.ip().is_loopback() {
         bail!("local mode only listens on this machine");
     }
@@ -585,12 +589,16 @@ fn start(listen: SocketAddr, gate: Gate, ready: &str) -> Result<()> {
             std::io::ErrorKind::AddrInUse => anyhow!("something else is using port {}. Stop that, or pick another port", listen.port()),
             _ => anyhow!("listening on {listen}: {e}"),
         })?;
+        // Only now. A second gate that finds the port taken must not sign out everyone at the first.
+        gate.auth.sign_in_with(gate.company.as_ref().map(Company::way))?;
+        if let Some(a) = &gate.asks {
+            a.tidy();
+        }
         eprintln!("listening on {}", l.local_addr()?);
         if !ready.is_empty() {
             println!("{ready}");
         }
-        let app = http::router(Arc::new(gate)).into_make_service_with_connect_info::<SocketAddr>();
-        axum::serve(l, app).with_graceful_shutdown(async { _ = tokio::signal::ctrl_c().await }).await?;
+        serve::run(l, http::router(Arc::new(gate))).await;
         Ok(())
     })
 }

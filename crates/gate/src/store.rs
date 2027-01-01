@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ask::{Ask, Step},
-    auth::{digest, write_private},
+    auth::{Person, write_private},
     view,
 };
 
@@ -92,11 +92,11 @@ impl List {
 pub struct Store(pub PathBuf);
 
 impl Store {
-    fn file(&self, email: &str) -> PathBuf {
-        self.0.join("lists").join(format!("{}.json", digest(email)))
+    fn file(&self, who: &Person) -> PathBuf {
+        self.0.join("lists").join(format!("{}.json", who.key()))
     }
-    pub fn load(&self, email: &str) -> Result<List> {
-        match fs::read(self.file(email)) {
+    pub fn load(&self, who: &Person) -> Result<List> {
+        match fs::read(self.file(who)) {
             Ok(b) => {
                 let v: serde_json::Value = serde_json::from_slice(&b).context("a saved list is damaged")?;
                 // Parts may be missing from an older gate's list, though never the list itself.
@@ -110,8 +110,8 @@ impl Store {
             Err(e) => Err(e.into()),
         }
     }
-    pub fn save(&self, email: &str, list: &List) -> Result<()> {
+    pub fn save(&self, who: &Person, list: &List) -> Result<()> {
         crate::auth::private_dir(&self.0.join("lists"))?;
-        write_private(&self.file(email), &serde_json::to_vec(list)?)
+        write_private(&self.file(who), &serde_json::to_vec(list)?)
     }
 }

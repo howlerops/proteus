@@ -1599,6 +1599,8 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "http-body",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "landlock",
  "proteus-core",

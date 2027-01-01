@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { join } from 'node:path'
@@ -49,4 +50,11 @@ export function ageSessions(data: string, email: string, change: (s: { ends: num
     change(s)
     writeFileSync(join(dir, f), JSON.stringify(s))
   }
+}
+
+/** The file with someone's list. It goes by who they are on the list now, not by the address alone. */
+export function listOf(data: string, email: string) {
+  const all = JSON.parse(readFileSync(join(data, 'people.json'), 'utf8')) as { email: string; since: string }[]
+  const { since } = all.find((p) => p.email === email)!
+  return join(data, 'lists', `${createHash('sha256').update(`${email}\n${since}`).digest('base64url')}.json`)
 }
