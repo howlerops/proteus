@@ -4,6 +4,8 @@ For a Vite 8 and React 19 app that runs only in the browser, with any router or 
 
 You need [Rust through rustup](https://rustup.rs), Node 22.18 or later, and pnpm 10 for Proteus itself. Your app can use any package manager.
 
+On a Mac, `xcode-select --install` gives Rust the compiler it needs. Every pull request to Proteus runs local mode on a Mac with Apple silicon: the build, a change, a reload and an undo, in Chrome's and Safari's engines. Windows isn't tested.
+
 ## 1. Build Proteus
 
 Nothing is published yet, so build it from the repo, in a folder next to your app rather than inside it.

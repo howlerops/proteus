@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Plugin, ResolvedConfig } from 'vite'
@@ -121,7 +121,8 @@ export function live(options: Options = {}): Plugin[] {
         if (env.isSsrBuild || user.build?.ssr || user.build?.lib || user.build?.watch) stop('the editor build only works for an app that runs in the browser, built once')
         const unknown = Object.keys(options).find((k) => k !== 'sources')
         if (unknown) stop(`there is no option called "${unknown}"`)
-        const root = resolve(user.root ?? process.cwd())
+        // Vite names every file by where it really is. On a Mac, /tmp itself is a link.
+        const root = realpathSync(resolve(user.root ?? process.cwd()))
         repo = findRepo(root) ?? stop(`${root} is not inside a Git repository, and the editor build is tied to a commit`)
         for (const [name, path] of Object.entries(options.sources ?? {})) {
           if (typeof path !== 'string' || !existsSync(join(repo, path))) stop(`the option "sources" gives ${path} as the source of ${name}, and there is no such file. Write the path from the root of the repo, ${repo}`)
@@ -135,6 +136,7 @@ export function live(options: Options = {}): Plugin[] {
         }
         ;[out, top] = beside(root, repo, resolve(root, user.build?.outDir ?? 'dist'))
         return {
+          root,
           build: { outDir: out, sourcemap: false },
           resolve: {
             alias: Object.entries(options.sources ?? {}).map(([name, path]) => ({ find: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`), replacement: join(repo, path) })),
@@ -211,6 +213,7 @@ export function live(options: Options = {}): Plugin[] {
         },
       },
       generateBundle(_, bundle) {
+        if (!files.size) stop(`none of this app's own source was found in ${repo}, so nothing could be edited`)
         const unused = Object.entries(options.sources ?? {}).find(([, path]) => !swapped.has(path))
         if (unused) stop(`the option "sources" names ${unused[0]}, and nothing in this app imports it under that name`)
         // Without them the app may not even start, and nothing else would say so.

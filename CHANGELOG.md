@@ -5,6 +5,8 @@ Nothing has been released or published. This lists what's on the main branch.
 ## Unreleased
 
 ### Added
+- Local mode is tested on macOS.
+- An editor build of an app in a linked folder, such as `/tmp` on a Mac, is no longer empty.
 - The MIT license, and the notices of the packages that Proteus is built from.
 - Word and style edits on the running app, a private list of changes, undo, before and after, and Send as one pull request.
 - The gate: named people, one-time sign-in links, short sign-ins that renew while someone works, and the editor build for them only.

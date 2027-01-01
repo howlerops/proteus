@@ -1,7 +1,7 @@
 // The plugin in other people's repos: what they ignore, what they lack, and what they get wrong.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
@@ -46,7 +46,7 @@ test('a build below another folder is covered from the top of it', async () => {
 
 test('a repo whose own name ends in -live-edit keeps its files, and the check on the folder still counts', async () => {
   const dir = join(app(), 'my-live-edit')
-  write(dir, { 'index.html': '<div id="root"></div>', '.gitignore': 'dist\n' })
+  write(dir, { 'index.html': '<div id="root"></div><script type="module" src="/main.js"></script>', 'main.js': "export const said = 'Hello'\n", '.gitignore': 'dist\n' })
   git(dir, 'init', '-q', '-b', 'main')
   commit(dir)
   await make(dir)
@@ -175,6 +175,16 @@ test('a source that is not there is named, with its option', async () => {
   await refused(app(), /the option "sources"/, { live: live({ sources: { '@x/ui': undefined } } as object) })
 })
 
+test('an app opened through a link to its folder is the same app, and one with no source of its own is refused', async () => {
+  const dir = app()
+  const at = join(dir, '../by-link')
+  symlinkSync(dir, at)
+  const [real, linked] = [(await make(dir)).manifest, (await make(at)).manifest]
+  assert.deepEqual(linked, real)
+  assert.ok(real.files.length)
+  await refused(app({ 'index.html': '<p>Hello</p>' }), /none of this app's own source was found/)
+})
+
 test('a source for a package that the app never imports is a mistake, such as a misspelled name', async () => {
   const use = { 'src/App.jsx': "import { Note } from '@x/ui'\nexport default () => <Note />\n", 'ui/src/index.jsx': 'export const Note = () => <p>Hello</p>\n', 'ui/package.json': '{ "name": "@x/ui", "type": "module", "main": "dist/index.js" }', 'ui/dist/index.js': "export const Note = () => 'built'\n" }
   const dir = app(use)
@@ -197,7 +207,7 @@ test('variables that only another mode has are named', async () => {
 test('proteus.json that is broken stops the build, and one in the wrong place is pointed out', async () => {
   await refused(app({ 'proteus.json': '{\n  "words": [\n}\n' }), /proteus\.json can't be used: .* line 3/)
   await refused(app({ 'proteus.json': '{\n  "colour": []\n}\n' }), /proteus\.json can't be used: .*colour.* line 2/)
-  const dir = app({ 'web/index.html': '<div id="root"></div>', 'web/proteus.json': '{ "looks": [] }' })
+  const dir = app({ 'web/index.html': '<div id="root"></div><script type="module" src="/main.js"></script>', 'web/main.js': "export const said = 'Hello'\n", 'web/proteus.json': '{ "looks": [] }' })
   assert.match((await make(join(dir, 'web'))).said, /web\/proteus\.json is ignored\. It belongs at the root of the repo, as .*app\/proteus\.json/)
   assert.doesNotMatch((await make(app({ 'proteus.json': '{}' }))).said, /ignored/)
 })

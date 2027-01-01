@@ -60,10 +60,13 @@ pub struct Bounds {
     pub group: Option<PathBuf>,
 }
 /// How many programs a command may have running at once.
+#[cfg(target_os = "linux")]
 const PROGRAMS: usize = 400;
 /// The same for the kernel, which counts every thread.
+#[cfg(target_os = "linux")]
 const THREADS: usize = 4096;
 /// It ends when this much of the disk is all that's left, so the gate can always write.
+#[cfg(target_os = "linux")]
 const SPARE: u64 = 1 << 30;
 /// How the wrapper says that a limit ended it.
 pub const TOO_MUCH: i32 = 97;
@@ -103,7 +106,9 @@ fn group_in(own: &Path) -> Option<PathBuf> {
 }
 
 /// One command's control group. Ending it ends everything in it.
+#[cfg(target_os = "linux")]
 struct Group(PathBuf);
+#[cfg(target_os = "linux")]
 impl Group {
     fn new(top: &Path, megabytes: u64) -> io::Result<Self> {
         let g = Self(top.join(format!("ask-{}", std::process::id())));
@@ -120,6 +125,7 @@ impl Group {
         text.lines().any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n.trim() != "0"))
     }
 }
+#[cfg(target_os = "linux")]
 impl Drop for Group {
     fn drop(&mut self) {
         let _ = fs::write(self.0.join("cgroup.kill"), "1");
@@ -373,7 +379,7 @@ pub fn enter(_: &Bounds, _: &[String]) -> Result<()> {
     bail!("programs can only be confined on Linux")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

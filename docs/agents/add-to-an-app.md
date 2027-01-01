@@ -31,6 +31,8 @@ Find the app's folder, the one with `vite.config.*`. Call it APP, and the root o
 | Runs only in the browser: no TanStack Start, no server rendering | Stop |
 | `base` is `/` or not set | Stop, unless only the files come from elsewhere. Then set `base` to `/` for the mode `live-edit` only |
 | A normal build works. Use the repo's own build script, which may build its workspace packages first | Fix nothing. Tell the person |
+| Linux or macOS. Local mode is tested on both, on a Mac with Apple silicon. Windows isn't tested | Tell the person before you go on |
+| On a Mac, `xcode-select -p` prints a folder | Ask the person to run `xcode-select --install` |
 | Node 22.18 or later, Rust through rustup, pnpm 10 | Ask the person to install what's missing |
 
 **Check:** you can state ROOT, APP, the output folder, the package manager, what the dev server proxies, and every variable the app reads:

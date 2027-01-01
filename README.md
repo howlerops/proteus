@@ -18,7 +18,7 @@ Someone who doesn't code opens the real app, taps some text, types new words and
 
 ## Quick start
 
-You need [Rust through rustup](https://rustup.rs), Node 22.18 or later, and pnpm 10. The first build takes a few minutes.
+You need Linux or macOS, [Rust through rustup](https://rustup.rs), Node 22.18 or later, and pnpm 10. The first build takes a few minutes.
 
 ```sh
 git clone https://github.com/howlerops/proteus && cd proteus
@@ -83,7 +83,7 @@ More in [How it works](docs/how-it-works.md).
 ## Limits
 
 - React 19 and Vite 8, in apps that run only in the browser and sit at the top of their address. No server rendering, so no TanStack Start yet.
-- The gate runs on Linux. Local mode should work on macOS, but isn't tested there. Requests to an AI agent need Linux 6.12.
+- Serving a team needs Linux, and requests to an AI agent need Linux 6.12. Local mode also runs on macOS, and is tested there on every pull request. Windows isn't tested.
 - Pull requests open on GitHub only. Elsewhere, Send pushes a branch and names it.
 - Requests to an AI agent need a GraphQL API, for the preview to read from.
 - Words that code puts together, such as `` `Sent ${n} loaves` ``, or that come from translation files can't be changed. In `Late by {n} days`, the words around the number can.
