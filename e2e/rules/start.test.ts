@@ -20,7 +20,7 @@ const editor = join(tmp, 'dist-live-edit')
 const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', ...args], { cwd: repo, encoding: 'utf8', env }).trim()
 
 const args = (more: Record<string, string> = {}) =>
-  ['local', ...Object.entries({ repo, editor, overlay: join(root, 'packages/overlay/dist/overlay.js'), data: join(tmp, 'data'), port: '4756', ...more }).flatMap(([k, v]) => [`--${k}`, v])]
+  ['local', ...Object.entries({ repo, editor, overlay: join(root, 'packages/overlay/dist/overlay.js'), data: join(tmp, 'data'), port: '4756', ...more }).flatMap(([k, v]) => (v ? [`--${k}`, v] : [`--${k}`]))]
 /** Starts it, and gives everything it said once it's up or has stopped. */
 async function start(more: Record<string, string> = {}, cwd = tmp) {
   const p = spawn(gateBinary, args(more), { cwd, env })
@@ -76,6 +76,21 @@ test('a --repo that doesn’t hold the build’s source is refused, and the righ
   const at = copy('elsewhere-live-edit', (m) => ({ ...m, commit, dirty: false }))
   const all = ['serve', '--repo', other, '--editor', at, '--overlay', join(root, 'packages/overlay/dist/overlay.js'), '--data', join(tmp, 'd2'), '--listen', '127.0.0.1:4757', '--app-origin', 'http://app.localhost:4757', '--gate-origin', 'http://gate.localhost:4757']
   assert.throws(() => execFileSync(gateBinary, all, { env, encoding: 'utf8', stdio: 'pipe', timeout: 10_000 }), /isn't in --repo/)
+})
+
+test('it records nothing on the page unless it’s told to, and then it can be copied', async () => {
+  const [app, gate] = ['http://localhost:4756', 'http://127.0.0.1:4756']
+  for (const on of [false, true]) {
+    const g = await start(on ? { errors: '' } : {})
+    const me = await signIn(send, { app, gate }, /http\S+/.exec(g.out)![0])
+    const headers = { cookie: me.app, origin: app, 'content-type': 'application/json' }
+    const api = async (op: string, more = {}) => JSON.parse((await send(`${app}/__live/api/${op}`, { method: 'POST', headers, body: JSON.stringify({ build: manifest.id, ...more }) })).text)
+    assert.equal((await send(`${app}/__live/start.js?build=${manifest.id}`, { headers: { cookie: me.app } })).text.includes('__LER__'), on)
+    assert.equal((await api('state')).state.errors, on)
+    const said = await api('report', { route: '/', report: 'NOW: error: TypeError' })
+    assert.match(on ? said.text : said.error, on ? /Find the cause in this repo/ : /Errors aren't recorded here/)
+    await g.stop()
+  }
 })
 
 test('code that changed since the build is said once, here and to the page', async () => {

@@ -85,7 +85,8 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 | Threat | What stops it |
 | --- | --- |
 | The agent reads secrets on the gate's machine | It runs with a cleared environment, held by the Linux kernel (Landlock and seccomp) to a copy of the code, its own home folder and system files. The gate's data, tokens and repo are out of reach, and so are other programs on the machine: only the ports you list, over plain TCP. *Got through at first:* UDP, multipath TCP, and programs reached through a file, as Docker is. The gate doesn't start with `--ask` on a machine that can't do this |
-| The agent sees customers' data | It is told the request, the page's address, and the source lines of what was tapped and what's on screen. Never the text of records |
+| The agent sees customers' data | It is told the request, the page's address, and the source lines of what was tapped and what's on screen. Never the text of records. With `errors` on, a recording can go along, which [leaves values out](#what-a-recorded-error-holds). An MCP server you add shows it whatever that server answers |
+| It uses an MCP server for more than it should | It never gets the server's address, sign-in or program. It asks the gate, which passes on calls to the tools that were allowed and refuses the rest. The way to it has a key that ends with the request. An answer that holds the server's own sign-in isn't passed on. A server that is a program runs apart from the agent, under the same limits, without the gate's variables |
 | It leaves traps in its folders for the gate, which reads and clears them | The gate goes from folder to folder and never through a link, waits for no pipe, and gives up on folders that go too deep or hold too much. *Got through at first:* an agent that swapped a folder for a link at the right moment could get a source file from elsewhere on the machine into its result, and change who may open a folder there. With pipes it could hold up everyone's requests for good, and with folders in folders it could crash the gate |
 | It keeps running, or uses up the machine | Everything it starts ends with the request, whatever group or session it moves to. Memory, programs, time and disk have limits, and going over ends the request. No program can write a file over 1 GB. Without a control group, memory is checked ten times a second, and a request can go over by about 2 GB in between. With `Delegate=yes` under systemd, the kernel holds the limit. *Got through at first:* the reviewers left a program running, and used shared memory that nothing counted |
 | It runs commands, fetches pages or changes settings | It's offered no terminal, and of what it asks permission for, only reading, searching and changing files is allowed, once each time. A hostile agent needn't ask, and can run programs inside its limits. The limits are what holds it |
@@ -101,11 +102,34 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 - The preview opens at the page the person asked from.
 - **The preview's token decides what an agent's code can show to the person looking.** Give it test data, or no more than every editor may see.
 - **The agent can reach the internet** on the ports you allow, and on the one for looking up names, since it has to reach its model. The code it was given could be sent there. It holds nothing else.
+- **MCP servers are as safe as you choose them.** "Only reads" is the server's own word for a tool. What a tool answers may hold customers' data, which the agent's maker then sees, and may hold text that was written to talk the agent into something. Everyone's agent has the same sign-in there. The log names each call.
 - **Its home folder stays** between one person's requests, since it holds their sign-in. Over 2 GB it's emptied. An agent that was talked into something could leave notes there for that person's next request.
 - Two requests run at once unless you say otherwise, so two slow ones hold up everyone else for up to 10 minutes.
 - **The setup command isn't held.** It runs your own main branch.
 - Each person's agent is signed in from their own home folder on the gate. Whoever controls the gate's machine can read those sign-ins.
-- Tested with a scripted stand-in that does as it's told, good and bad. No real model has been used yet.
+- Tested with a scripted stand-in that does as it's told, good and bad. Teumi, Claude Code, Codex and oh-my-pi have each been started under these limits, and Teumi has made a change with a scripted model in place of a real one. No real model has been used yet.
+
+## What a recorded error holds
+
+Off, unless `ask.json` says `"errors": true`, or local mode is started with `--errors`. Then the editor build keeps the last 120 things that happened, in the memory of that page and nowhere else. Visitors never have it, since the normal build holds nothing of it. In local mode nothing leaves the machine unless you copy it.
+
+Nothing is sent until the person presses **Ask for a fix** or **Copy it**. Then text is made from it, in the page. **See what goes along** shows that text, to the letter. It goes to the gate, which adds the places in the code, and then to the agent and its model.
+
+**One rule decides what gets in: a word has to be in the app's own scripts.** Anything else becomes "…". On top of that:
+
+| | |
+| --- | --- |
+| Errors | The message, the names of the functions, and the components with the kinds of values they were given, such as `{id: string, customer: null}` |
+| Requests | The method, the path, the names of the parameters, the status and how long it took. For GraphQL the query, without any text in it. What was sent and answered only as kinds |
+| The log | The app's own lines, by the same rule |
+| The person | That something was pressed, filled in or sent, and which element. Never what was typed |
+| Left out, also if the word is in the code | Every text in an answer, in what was sent or in a field on the page, names with a capital letter from those, names in an error of the server, and numbers of 4 digits or more |
+| Never kept | Cookies, headers, storage, and requests to the gate |
+
+- Words are checked one by one. A name that is also a word in the code can get through if it's in a log line or an error and came from neither a request nor a field, such as over a web socket.
+- Empty and zero are shown as they are, and so is a yes or no that a component holds, because errors are mostly about those.
+- The agent gets it as a quote, and is told that it's no instruction. It may still be talked into something by it, as by any text. The [limits above](#requests-to-an-ai-agent) are what holds it.
+- The recording stays with the request on the gate until it's sent or removed. The pull request says that it was about an error, and not what the error said.
 
 ## What it doesn't cover
 

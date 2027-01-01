@@ -30,6 +30,8 @@ label{display:block}label>.hint,.other>.hint:first-child{display:block;margin-bo
 textarea{font:16px/1.5 Geist,Inter,system-ui,sans-serif;color:inherit;background:var(--bg);border:1px solid var(--input);border-radius:8px;width:100%;padding:7px 11px;display:block;resize:none;overflow:hidden}
 textarea::placeholder{color:var(--dim);opacity:1}[aria-invalid=true]{border:2px solid var(--err);padding:6px 10px}
 .data{border:1px dashed var(--input);border-radius:8px;padding:7px 11px;color:var(--dim);overflow-wrap:anywhere}
+.check{display:flex;gap:9px;align-items:center;margin-top:10px;font-size:13px;cursor:pointer}.check input{appearance:auto;width:18px;height:18px;margin:0;flex:none;accent-color:var(--primary)}
+.who{margin:12px 0 0}pre{margin:6px 0 0;font:11px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;max-height:200px;overflow:auto;overscroll-behavior:contain;user-select:text}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}.end{justify-content:flex-end}.more{border-top-width:1px;padding-top:12px}.more button{width:100%}
 details{margin-top:12px;border-top-width:1px;padding-top:4px}summary{cursor:pointer;font-size:13px;color:var(--dim);min-height:32px;padding-top:7px}
 fieldset{margin:0 0 12px;padding:0}legend{padding:0;font-size:12px;color:var(--dim);margin-bottom:4px}
@@ -53,7 +55,7 @@ fieldset{margin:0 0 12px;padding:0}legend{padding:0;font-size:12px;color:var(--d
 @media(max-width:600px){
 button,.button{height:44px}.icon,.sm.icon{width:44px;height:44px}.sm,.opts button{height:44px}.go{height:auto;min-height:44px}
 .bar{max-width:calc(100vw - 12px)}.bar button{padding:0 11px}.bar i{display:none}
-a.hint{min-height:44px;line-height:44px}summary{min-height:44px;padding-top:12px}
+a.hint{min-height:44px;line-height:44px}summary{min-height:44px;padding-top:12px}.check{min-height:44px}
 .tick{width:44px;height:44px;margin:0 -10px 0 -14px}.item>p{padding:11px 0}
 .pop{left:0;right:0;bottom:0;width:auto;border-radius:18px 18px 0 0;border-width:1px 0 0;padding:18px 16px max(20px,env(safe-area-inset-bottom))}
 .sheet{inset:auto 0 0;width:100%;height:86vh;height:86dvh;border-left-width:0;border-radius:18px 18px 0 0}.sheet footer .primary{height:44px}

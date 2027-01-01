@@ -8,6 +8,7 @@
 | `crates/gate` | Rust | Signs people in, keeps their lists, decides who gets the editor build, runs agents, locks previews and opens pull requests |
 | `packages/vite` | TypeScript | Makes the editor build. Uses the same core, compiled to WebAssembly, so the two can't disagree about what a mark means |
 | `packages/vite/runtime.js` | JavaScript | Runs in the editor build and swaps in the person's changes |
+| `packages/vite/recorder.js` | JavaScript | Keeps the last things that happened on the page, if the gate says so |
 | `packages/overlay` | TypeScript | The toolbar, drawn in a shadow root on top of the app |
 
 ## From a tap to a pull request
@@ -53,3 +54,9 @@ Any script on your app's page, yours or not, can do what the person there can do
 ## Requests to an AI agent
 
 The gate copies the release, starts the agent in that copy, out of reach of the gate's data and of your repo, and keeps only changes to source files. It builds them in another clean copy with no network. The result opens on a third address that can't reach anything but the gate, which reads your API for it with a read-only token. Only once the person has opened it there can they add it to their list. They can also reply that it's nearly right: the agent then goes on from that result, the whole of it is checked and built again, and the new result has to be looked at too. [Safety](safety.md#requests-to-an-ai-agent) has the details.
+
+**Which agent.** Each one speaks the Agent Client Protocol, so to the gate a harness is a command and a name. The ones it knows are rows in one table, in `harness.rs`.
+
+**Its tools.** MCP servers stay behind the gate. The agent is given an address on the gate for each, which works for that one request, and the gate passes on calls to the tools that were allowed.
+
+**When something goes wrong on the page.** The page already has a mark for each element and a name for each component. So a recording can say "`customer` was null in the props of `JobRow`" without saying whose job it was, and the gate turns the marks into files and lines. From there it's a request like any other.

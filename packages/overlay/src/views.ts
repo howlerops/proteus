@@ -1,7 +1,8 @@
 // What every part of the toolbar says, from what is going on. Nothing here asks the gate for anything.
 import { type Child, h, icon, type Kid, type V } from './dom.ts'
 import { type Kind, linkOf, nameOf, pageName, say, words } from './page.ts'
-import type { Ask, Change, Inspect, State } from './types.ts'
+import type { Report } from './report.ts'
+import type { Ask, Change, Entry, Inspect, State } from './types.ts'
 
 export interface Picked {
   el: HTMLElement
@@ -14,6 +15,15 @@ export interface Picked {
   /** Why each can't be changed, if it can't. */
   whys: string[]
 }
+export interface Asking {
+  marks: string[]
+  about: string
+  to?: Ask
+  /** The error it's about. */
+  error?: Entry
+  /** What the page recorded, to go along. Nothing while it's being put together. */
+  recorded?: Report | 'soon'
+}
 export interface Model {
   state: State
   on: boolean
@@ -23,7 +33,11 @@ export interface Model {
   open: 'changes' | 'words' | undefined
   picked: Picked | undefined
   /** Writing a request: about what was tapped, about the page, or in reply to an earlier result. */
-  asking: { marks: string[]; about: string; to?: Ask } | undefined
+  asking: Asking | undefined
+  /** Something that went wrong on the page, until they've dealt with it. */
+  problem: Entry | undefined
+  /** Which harness they picked, if not the usual one. */
+  by: string | undefined
   draft: string
   /** They were leaving a box with words in it that aren't saved. */
   nag: boolean
@@ -59,6 +73,14 @@ export interface Acts {
   save(): void
   style(look: string, to: string | null, now: string): void
   request(): void
+  /** Opens the box about what went wrong. */
+  fix(): void
+  /** Takes what the page recorded along, or leaves it out. */
+  along(): void
+  /** Copies it for an agent of their own. */
+  take(): void
+  ignore(): void
+  by(id: string): void
   discard(): void
   dismiss(): void
   label(): void
@@ -126,12 +148,14 @@ export function views(m: Model, a: Acts): Kid[] {
       return show('tall', ...(warn ? [warn] : []), h('span', { key: 'text' }, text), h('div', { key: 'row', class: 'row' }, ...(shown.cold || m.showing.found === false ? [] : [peek(shown, 'outline')]), button('again', 'Back to the list', a.again, 'sm primary')))
     }
     if (warn) return show('', warn)
-    if (!m.on) return
+    const broke = m.problem && show('', h('span', { key: 'text' }, 'Something went wrong on this page.'), button('fix', s.ask ? 'Get it fixed' : 'See what', a.fix, 'sm quiet'), button('x', icon('x'), a.ignore, 'sm icon quiet', 'Dismiss'))
+    if (!m.on) return broke
     const c = m.latest && 'change' in m.latest ? s.changes.find((x) => x.id === (m.latest as { change: number }).change) : undefined
     if (c) return show('', h('span', { key: 'text' }, m.without === c.id ? 'This is how it was before.' : changed(c)), ...(c.cold ? [] : [peek(c, 'quiet')]), button('undo', 'Undo', () => a.undo(c.id), 'sm quiet'))
     const all = asks(s).filter((x) => !m.going.has(x.id))
     const news = (m.latest && 'ask' in m.latest ? all.find((x) => x.id === (m.latest as { ask: number }).ask) : undefined) ?? all.find((x) => x.step === 'ready') ?? all.find((x) => x.step === 'failed' && !m.read.has(x.id)) ?? all.find((x) => x.step === 'working')
     if (news && news.step !== 'kept') return show('', h('span', { key: 'text' }, asked(news)), ...(news.step === 'working' ? [] : [button('see', news.step === 'ready' ? 'See it' : 'See why', () => a.list('changes'), 'sm quiet')]))
+    if (broke) return broke
     if (!unsent(s).length) return show('', h('span', { key: 'text' }, 'Tap anything to change it'))
   }
   const peek = (c: Change, cls: string) => button('peek', m.without === c.id ? 'After' : 'Before', () => a.peek(c.id), `sm ${cls}`)
@@ -194,13 +218,45 @@ export function views(m: Model, a: Acts): Kid[] {
     return h('details', { key: 'style', open, on: { toggle: a.sized } }, h('summary', { key: 'name' }, 'Style'), where && h('p', { class: 'hint' }, where), ...sets)
   }
 
-  const askBox = ({ about, to }: { about: string; to?: Ask }): V => {
+  /** Exactly what goes along, for whoever wants to see it. */
+  const recording = (r: Report | 'soon'): V =>
+    r === 'soon' ? h('p', { key: 'rec', class: 'hint' }, 'Looking at what happened…') : h('details', { key: 'rec', on: { toggle: a.sized } }, h('summary', { key: 'name' }, 'See what goes along'), h('pre', { key: 'text', class: 'data', tabIndex: 0 }, r.text))
+  const LEFT_OUT = 'It gets what the page recorded just now: what was pressed, loaded and logged. Names, numbers and other values are left out.'
+  const who = () => {
+    const all = s.harnesses ?? []
+    if (all.length < 2) return
+    const now = all.find((x) => x.id === m.by) ?? all[0]!
+    return h('fieldset', { key: 'who', class: 'who' }, h('legend', {}, 'Who does it'), h('div', { class: 'opts' }, ...all.map((x) => {
+      const b = button(x.id, x.name, () => a.by(x.id))
+      b.props['aria-pressed'] = String(x === now)
+      if (x === now) b.kids.unshift(icon('ok'))
+      return b
+    })))
+  }
+
+  const askBox = ({ about, to, error: broke, recorded }: Asking): V => {
     const bad = !!m.note || m.nag
+    const blind = previews() ? '' : ' You have to look at the result before you can add it, and this browser can’t show it. Chrome and Edge can, on a computer or an Android phone.'
+    const what = to ? 'What should be different?' : broke ? 'What were you doing? You can leave this empty.' : 'What would you like?'
+    const how = to
+      ? `The AI goes on from its last result for “${to.text}”, and you look at the new one. You keep the last one until then.`
+      : !s.ask
+        ? 'Paste it to a coding agent that has this code, or to a developer. Names, numbers and other values are left out.'
+        : broke || recorded
+          ? `An AI looks for the cause and makes the change in a copy, and you see it before anything is kept. ${LEFT_OUT}${blind}`
+          : `An AI makes the change in a copy, and you see it before anything is kept. It gets your words and the code, not what the page shows.${blind}`
     return h('div', { key: 'askbox', class: 'float pop', role: 'dialog', 'aria-labelledby': 'box-h', 'aria-describedby': 'more' },
-      head(to ? 'Nearly, but…' : `Change ${about}`, a.close), soon(),
-      h('label', { key: 'ask' }, h('textarea', { key: 'area', id: 'f', value: m.draft, rows: 3, readOnly: m.busy, 'aria-label': to ? 'What should be different?' : 'What would you like?', placeholder: to ? 'For example: make it smaller' : 'For example: show the newest ones first', 'aria-invalid': bad ? 'true' : undefined, 'aria-describedby': bad ? 'err' : undefined, on: { input: (el) => a.typed(undefined, el.value) } })),
-      more(to ? `The AI goes on from its last result for “${to.text}”, and you look at the new one. You keep the last one until then.` : `An AI makes the change in a copy, and you see it before anything is kept. It gets your words and the code, not what the page shows.${previews() ? '' : ' You have to look at the result before you can add it, and this browser can’t show it. Chrome and Edge can, on a computer or an Android phone.'}`),
-      ...foot('Ask', 'Asking…', a.request, 'You haven’t pressed Ask yet, so nobody has these words.'))
+      head(to ? 'Nearly, but…' : broke ? 'Something went wrong' : `Change ${about}`, a.close), soon(),
+      broke && recorded && recorded !== 'soon' && h('p', { key: 'broke', class: 'data' }, recorded.what),
+      h('label', { key: 'ask' }, broke && h('span', { key: 'name', class: 'hint' }, what), h('textarea', { key: 'area', id: 'f', value: m.draft, rows: broke ? 2 : 3, readOnly: m.busy, 'aria-label': what, placeholder: to ? 'For example: make it smaller' : broke ? 'For example: I opened a customer' : 'For example: show the newest ones first', 'aria-invalid': bad ? 'true' : undefined, 'aria-describedby': bad ? 'err' : undefined, on: { input: (el) => a.typed(undefined, el.value) } })),
+      !to && !broke && s.errors && h('label', { key: 'along', class: 'check' }, h('input', { key: 'box', type: 'checkbox', checked: !!recorded, on: { change: a.along } }), 'Something is broken. Add what just happened here.'),
+      to || !s.ask ? undefined : who(),
+      more(how),
+      recorded && recording(recorded),
+      ...(s.ask
+        ? foot(broke ? 'Ask for a fix' : 'Ask', 'Asking…', a.request, 'You haven’t pressed Ask yet, so nobody has these words.')
+        : [error(), h('div', { key: 'go', class: 'row end' }, m.nag && button('discard', 'Don’t keep them', a.discard, 'outline sm'), button('take', m.copied ? 'Copied' : 'Copy it', a.take, 'primary sm'))]),
+      s.ask && recorded && h('div', { key: 'bigger', class: 'row more' }, button('take', m.copied ? 'Copied' : 'Copy it for a developer', a.take, 'outline sm')))
   }
 
   // ---- the lists ----
@@ -231,6 +287,7 @@ export function views(m: Model, a: Acts): Kid[] {
         ...(c.clash ? [button('mine', 'Use mine', () => a.keep(c.id), 'outline sm', `Use mine: “${c.to}”`), button('theirs', 'Use theirs', () => a.undo(c.id), 'outline sm', `Use theirs: “${c.clash}”`)] : [])))
   }
 
+  const by = (x: Ask) => ((s.harnesses?.length ?? 0) > 1 ? s.harnesses!.find((h) => h.id === x.by)?.name : undefined)
   const request = (x: Ask): V => {
     if (m.going.has(x.id)) return h('li', { key: x.id, class: 'item' }, h('span', { key: 'tick' }), h('p', { key: 'go', class: 'quiet' }, `Removed: ${x.text}`), button('putback', 'Put it back', () => a.putBack(x.id), 'sm outline', `Put it back: ${x.text}`))
     const remove = (word: string) => button('remove', word, () => a.remove(x.id), 'sm quiet', `${word}: ${x.text}`)
@@ -239,7 +296,7 @@ export function views(m: Model, a: Acts): Kid[] {
     const can = x.seen || previews()
     const first = previews() ? 'Try it first. Then you can add it.' : 'You have to look at this before you can add it, and this browser can’t show it. Open the editor in Chrome or Edge, on a computer or an Android phone. It’s in your list there too.'
     const meta: Child[] = {
-      working: () => [h('p', { class: 'hint' }, `Working on it. ${x.after ? 'You keep the last result until then.' : 'You can carry on.'}`), remove('Stop')],
+      working: () => [h('p', { class: 'hint' }, `${by(x) ? `${by(x)} is working on it.` : 'Working on it.'} ${x.after ? 'You keep the last result until then.' : 'You can carry on.'}`), remove('Stop')],
       ready: () => [x.note && h('p', { class: 'hint' }, x.note), !x.seen && h('p', { key: 'first', class: 'hint' }, first), previews() && see(x.seen ? 'outline' : 'primary'), can && button('accept', 'Add to my changes', () => a.accept(x.id), x.seen ? 'primary sm' : 'primary dim sm', `Add to my changes: ${x.text}`), x.seen && nearly(), remove('Remove')],
       kept: () => [h('p', { class: 'hint' }, 'You’ll see it here once it’s live.'), previews() && see('outline'), nearly(), remove('Remove')],
       failed: () => [h('p', { class: 'hint err' }, `That didn’t work. ${x.note}`), remove('Remove')],

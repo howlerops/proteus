@@ -2,14 +2,17 @@ import { Clock } from './clock.ts'
 import { render } from './dom.ts'
 import { Gone, Said } from './http.ts'
 import { layer } from './layer.ts'
-import { dark, kind, linkOf, looksLike, nameOf, spot, why, words } from './page.ts'
+import { dark, kind, linkOf, looksLike, nameOf, pageName, spot, why, words } from './page.ts'
+import { report, sameAs, vocabulary } from './report.ts'
 import { css } from './style.ts'
 import { Tally } from './tally.ts'
-import type { Change, Edit, Runtime, State, Transport } from './types.ts'
-import { type Acts, asked, asks, changed, type Model, type Picked, typedIn, unsaved, views } from './views.ts'
+import type { Change, Edit, Entry, Runtime, State, Transport } from './types.ts'
+import { type Acts, type Asking, asked, asks, changed, type Model, type Picked, typedIn, unsaved, views } from './views.ts'
 
 /** How long something removed can be put back. */
 const REGRET = 8000
+/** How long an app gets to ask again by itself for something that failed, before anyone is told. */
+const AGAIN = 8000
 const sleep = (ms: number) => new Promise<undefined>((ok) => setTimeout(ok, ms))
 const kept = {
   get(k: string): string | null {
@@ -221,7 +224,7 @@ export function start(runtime: Runtime, gate: Transport): void {
 
   /** Leaves a box, unless there are words in it that would be lost. Then it stays, and says so. */
   const leaveBox = (): boolean => {
-    if (!unsaved(m.picked).length && !(m.asking && m.draft.trim())) return true
+    if (!unsaved(m.picked).length && !(m.asking && m.draft.trim() && !m.copied)) return true
     m.nag = true
     m.note = undefined
     draw()
@@ -326,6 +329,39 @@ export function start(runtime: Runtime, gate: Transport): void {
     e.preventDefault()
     e.stopImmediatePropagation()
   }, true)
+
+  // ---- what goes wrong on the page ----
+
+  const rec = runtime.recorder
+  /** Said once each, however often it happens. */
+  const heard = new Set<string>()
+  const hear = (e: Entry) => {
+    if (!m.state?.errors || left) return
+    const key = e.kind === 'error' ? `${e.error.name} ${e.error.message.replace(/\d+/g, '0')}` : e.kind === 'asked' ? `${e.method} ${e.to.pathname} ${e.status} ${e.body?.slice(0, 200)}` : ''
+    if (!key || heard.has(key)) return
+    const say = () => {
+      if (left || m.out || heard.has(key)) return
+      if (e.kind === 'asked' && rec!.all().some((x) => x.at > e.at && x.kind === 'asked' && !x.bad && x.status && sameAs(x, e))) return
+      heard.add(key)
+      // An error says more than the request it came from.
+      if (m.problem?.kind !== 'error' || e.kind === 'error') m.problem = e
+      if (!boxed()) tell('Something went wrong on this page.')
+      draw()
+    }
+    if (e.kind === 'error') say()
+    else setTimeout(say, AGAIN)
+  }
+  /** Puts together what would go along. The box is open meanwhile, and says so. */
+  const gather = async (a: Asking) => {
+    a.recorded = 'soon'
+    draw()
+    // Now, before reading the app's scripts adds anything to it.
+    const all = rec!.all()
+    const code = await vocabulary()
+    if (m.asking !== a || a.recorded !== 'soon') return
+    a.recorded = report(rec!, all, code, a.error)
+    draw()
+  }
 
   // ---- doing things ----
 
@@ -504,6 +540,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     },
     close() {
       if (!leaveBox()) return
+      if (m.asking && m.copied) m.draft = ''
       m.picked = m.asking = m.note = undefined
       draw()
     },
@@ -544,7 +581,7 @@ export function start(runtime: Runtime, gate: Transport): void {
       draw()
     },
     typed(i, text) {
-      if (i === undefined) m.draft = text
+      if (i === undefined) m.draft = text, m.copied = false
       else m.picked?.drafts.set(i, text)
       m.nag = false
       m.note = undefined
@@ -557,11 +594,54 @@ export function start(runtime: Runtime, gate: Transport): void {
     },
     save: () => void save(),
     style,
+    fix() {
+      if (!m.problem || !leaveBox()) return
+      const a: Asking = { marks: [], about: '', error: m.problem }
+      opener = part('.bar button') ?? undefined
+      m.asking = a
+      m.copied = false
+      m.picked = m.note = m.showing = undefined
+      void gather(a)
+      focusBox()
+    },
+    along() {
+      const a = m.asking!
+      m.copied = false
+      if (!a.recorded) return void gather(a)
+      a.recorded = undefined
+      draw()
+    },
+    take() {
+      const a = m.asking!
+      if (!a.recorded || a.recorded === 'soon') return
+      const text = gate.report!(m.draft.trim(), location.pathname, a.recorded.text)
+      void work(async () => {
+        // Handed over at once, because some browsers only let a press copy something, and this takes a moment.
+        if (globalThis.ClipboardItem) await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((t) => new Blob([t], { type: 'text/plain' })) })])
+        else await navigator.clipboard.writeText(await text)
+        m.copied = true
+        if (a.error === m.problem) m.problem = undefined
+        tell('Copied.')
+      })
+    },
+    ignore() {
+      m.problem = undefined
+      draw()
+    },
+    by(id) {
+      m.by = id
+      kept.set('live-edit-by', id)
+      draw()
+    },
     request() {
-      const text = m.draft.trim()
+      const a = m.asking!
+      const along = a.recorded
+      if (along === 'soon') return complain(0, 'One moment: this is still looking at what happened.')
+      const text = m.draft.trim() || (a.error ? `Fix what went wrong on the ${pageName(location.pathname)}`.replace(/ the Home page$/, ' the home page') : '')
       if (!text) return complain(0, m.asking!.to ? 'There are no words here yet. Say what should be different.' : 'There are no words here yet. Say what you would like.')
       void work(async () => {
-        await gets(() => gate.ask!(text, location.pathname, m.asking!.marks, seen(), m.asking!.to?.id))
+        await gets(() => gate.ask!(text, location.pathname, a.marks, seen(), { after: a.to?.id, by: a.to ? undefined : m.by, report: along?.text }))
+        if (a.error && a.error === m.problem) m.problem = undefined
         m.asking = m.latest = undefined
         m.draft = ''
         tell('Working on it. You can carry on.')
@@ -671,6 +751,7 @@ export function start(runtime: Runtime, gate: Transport): void {
   function draw() {
     if (left || !m.state) return
     m.soon = clock.soon()
+    if (rec) rec.presses = !m.on
     host.toggleAttribute('data-dark', dark())
     const had = shadow.activeElement as HTMLElement | null
     const around = had?.closest<HTMLElement>('.sheet, .pop, .toast, .bar, .card')
@@ -737,6 +818,13 @@ export function start(runtime: Runtime, gate: Transport): void {
   void gate.state().then(
     (s) => {
       took(s, sent)
+      const by = kept.get('live-edit-by')
+      if (s.harnesses?.some((h) => h.id === by)) m.by = by!
+      if (rec && s.errors) {
+        rec.on(hear)
+        // What went wrong before this was here to listen.
+        for (const e of rec.all()) if (e.kind === 'error' || (e.kind === 'asked' && e.bad)) hear(e)
+      }
       applied = runtime.version()
       kept.set('live-edit-left', undefined)
       watchGone()

@@ -9,9 +9,9 @@ Proteus lets people who don't code edit a running Vite and React app and send th
 | Path | What it is | Start reading at |
 | --- | --- | --- |
 | `crates/core` | Finds, checks, applies and compiles edits. Pure functions of source text | `scan.rs`, `edit.rs`, `classify.rs`, `changes.rs` |
-| `crates/gate` | The server and every command | `main.rs`, `http.rs`, `auth.rs`, `company.rs`, `send.rs` |
-| `packages/vite` | The plugin. `core.wasm` is the same core, built by `pnpm build` | `src/index.ts`, `runtime.js` |
-| `packages/overlay` | The toolbar | `src/overlay.ts`, `src/views.ts`, `src/types.ts` |
+| `crates/gate` | The server and every command | `main.rs`, `http.rs`, `auth.rs`, `company.rs`, `send.rs`. For AI agents `ask.rs`, `harness.rs`, `tools.rs` |
+| `packages/vite` | The plugin. `core.wasm` is the same core, built by `pnpm build` | `src/index.ts`, `runtime.js`, `recorder.js` |
+| `packages/overlay` | The toolbar | `src/overlay.ts`, `src/views.ts`, `src/types.ts`, `src/report.ts` |
 | `examples/workshop` | The sample app. Its spelling mistakes are there on purpose | `apps/web/src` |
 | `demo` | The sample app and the toolbar as plain files, with no server | `page.ts` |
 | `e2e/rules` | Tests against a real gate over plain HTTP | `client.ts`, `../fixture.ts` |
@@ -73,6 +73,9 @@ The files named are where to look and what to run. Tests can't catch everything 
 Also:
 
 - **Raise `SCAN` in `crates/core/src/lib.rs`** when you change which elements `scan.rs` numbers, or how. Marks in older builds would otherwise point to the wrong element. A new word key doesn't need it.
+- **A recorded error holds no values.** `packages/overlay/src/report.ts` is the only way out of the page for what `recorder.js` keeps, and the person sees exactly what it makes. Widening it is a decision for a person. `packages/overlay/test/report.test.ts`
+- **An agent never gets an MCP server's address, sign-in or program.** Only what `tools.rs` passes on. `e2e/rules/tools.test.ts`
+- **A new harness is a row in `harness.rs`.** Nothing else may need to know which one it is.
 - **Lists are saved on disk.** New fields need a default, so that old lists still load.
 - **`packages/overlay/src/types.ts` is a hand copy** of what the gate sends. Change both.
 

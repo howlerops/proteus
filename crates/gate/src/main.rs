@@ -6,15 +6,18 @@ mod auth;
 mod company;
 mod confine;
 mod files;
+mod harness;
 mod http;
 mod log;
 mod origin;
 mod preview;
 mod query;
 mod repo;
+mod report;
 mod send;
 mod serve;
 mod store;
+mod tools;
 mod trace;
 mod tree;
 mod view;
@@ -129,6 +132,27 @@ enum Cmd {
         email: String,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Say which coding agents people could ask, whether each is on this machine, and how to sign someone in.
+    Harnesses {
+        /// Start each one that this ask file names, as a request would, and say how it went. No model is asked.
+        #[arg(long)]
+        ask: Option<PathBuf>,
+    },
+    /// Say which tools the agents may use, by asking each MCP server in the file that the ask file's "tools"
+    /// names. With --from, say which servers a coding agent on this machine has, or copy the ones you name.
+    Tools {
+        #[arg(long)]
+        ask: PathBuf,
+        /// claude, codex, omp, teumi, or a file with "mcpServers" in it.
+        #[arg(long)]
+        from: Option<String>,
+        /// The project whose own servers count too.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// The servers to copy.
+        #[arg(requires = "from")]
+        names: Vec<String>,
     },
     /// Used by the gate itself.
     #[command(hide = true)]
@@ -257,6 +281,9 @@ struct Local {
     /// The port on localhost. Your dev server's usual one keeps the app's own sign-in working.
     #[arg(long, default_value_t = 4400)]
     port: u16,
+    /// Keep what happens on the page, in its memory, to copy for a coding agent when something goes wrong.
+    #[arg(long)]
+    errors: bool,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +351,8 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             let s = s.with_context(|| format!("starting {}", command[0]))?;
             return Ok(if s.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
+        Cmd::Harnesses { ask } => return harnesses(ask.as_deref()),
+        Cmd::Tools { ask, from, repo, names } => return tools(&ask, from.as_deref(), &repo, &names),
         Cmd::Confined { write, read, port, udp, megabytes, group, held, command } => {
             let b = confine::Bounds { write, read, ports: port, udp, megabytes, group };
             if held {
@@ -456,6 +485,81 @@ fn proxies(c: &Common) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
+/// The ask file, with the file it names taken from where it is itself.
+fn ask_file(file: &Path) -> Result<ask::Config> {
+    let text = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let mut c: ask::Config = serde_json::from_slice(&text).with_context(|| file.display().to_string())?;
+    if let Some(t) = &mut c.tools {
+        *t = file.parent().unwrap_or(Path::new(".")).join(&t);
+    }
+    Ok(c)
+}
+
+fn harnesses(ask: Option<&Path>) -> Result<ExitCode> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let Some(file) = ask else {
+        for k in harness::KNOWN {
+            println!("{} ({})", k.id, k.name);
+            match k.found(&path) {
+                Some(p) => println!("  here: {}", p.display()),
+                None => println!("  not here. To install it: {}", k.install),
+            }
+            println!("  to sign someone in: proteus-gate as --data DATA EMAIL -- {}", k.sign_in);
+        }
+        println!("\nAny other that speaks the Agent Client Protocol can be added to \"harnesses\" in the ask file.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    // A folder of its own, so this can run next to a gate and leaves nothing behind.
+    let scratch = std::env::temp_dir().join(format!("proteus-{}", auth::random()));
+    auth::private_dir(&scratch)?;
+    let fine = Asks::open(ask_file(file)?, &scratch).map(|a| {
+        let mut fine = true;
+        for h in &a.harnesses {
+            let said = a.try_out(h);
+            fine &= said.is_ok();
+            println!("{} ({}): {}", h.id, h.name, said.unwrap_or_else(|e| format!("didn't work: {e:#}")));
+        }
+        fine
+    });
+    tree::clear(&scratch);
+    Ok(if fine? { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn tools(ask: &Path, from: Option<&str>, repo: &Path, names: &[String]) -> Result<ExitCode> {
+    let config = ask_file(ask)?;
+    let file = config.tools.clone().with_context(|| format!("{} names no file for this. Add \"tools\": \"tools.json\" to it", ask.display()))?;
+    if let Some(from) = from {
+        let home = std::env::home_dir().context("there is no home folder")?;
+        let found = tools::local(from, &home, repo)?;
+        if found.is_empty() {
+            println!("No MCP servers found there.");
+        }
+        if names.is_empty() {
+            for (name, v) in &found {
+                println!("{name}{}", v.as_ref().err().map(|e| format!(" (can't be copied: {e})")).unwrap_or_default());
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        let mut pick = std::collections::BTreeMap::new();
+        for n in names {
+            let v = found.get(n).with_context(|| format!("there's no MCP server {n} there"))?;
+            pick.insert(n.clone(), v.clone().map_err(|e| anyhow!("{n} can't be copied: {e}"))?);
+        }
+        let new = tools::add(&file, pick)?;
+        println!("{} now has {}.", file.display(), names.join(", "));
+        if new.len() < names.len() {
+            println!("The ones that were there before weren't changed.");
+        }
+        println!("Anything secret in them is in that file now. Look at which tools they offer with: proteus-gate tools --ask {}", ask.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let scratch = std::env::temp_dir().join(format!("proteus-{}", auth::random()));
+    auth::private_dir(&scratch)?;
+    let fine = Asks::open(config, &scratch).and_then(|a| tools::list(&a.tools.servers, &|n, run, env| a.hold(n, run, env)));
+    tree::clear(&scratch);
+    Ok(if fine? { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 fn serve(s: Serve) -> Result<()> {
     let l = load(&s.common, Some((&s.remote, &s.branch)))?;
     for f in trace::files(&s.common.editor)? {
@@ -482,9 +586,7 @@ fn serve(s: Serve) -> Result<()> {
     let asks = match &s.ask {
         Some(file) => {
             ensure!(previews.is_some(), "requests need previews, so people can look before they send");
-            let config =
-                serde_json::from_slice(&fs::read(file).with_context(|| format!("reading {}", file.display()))?).with_context(|| file.display().to_string())?;
-            Some(Asks::open(config, &s.common.data)?)
+            Some(Asks::open(ask_file(file)?, &s.common.data)?)
         }
         None => None,
     };
@@ -530,6 +632,7 @@ fn serve(s: Serve) -> Result<()> {
             app_origin,
             gate_origin,
             local: false,
+            errors: asks.as_ref().is_some_and(|a| a.config.errors),
             previews,
             asks,
             classes: l.classes,
@@ -570,6 +673,7 @@ fn local(l: Local) -> Result<()> {
             app_origin: origin,
             gate_origin: own,
             local: true,
+            errors: l.errors,
             previews: None,
             asks: None,
             company: None,
@@ -601,6 +705,9 @@ fn start(listen: SocketAddr, mut gate: Gate, ready: &str) -> Result<()> {
         gate.auth.sign_in_with(gate.company.as_ref().map(Company::way))?;
         if let Some(a) = &gate.asks {
             a.tidy();
+            if !a.tools.servers.is_empty() {
+                a.tools.open().await?;
+            }
         }
         eprintln!("listening on {}", l.local_addr()?);
         if !ready.is_empty() {

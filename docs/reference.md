@@ -59,6 +59,9 @@ Optional, at the root of the repo. The gate reads it from the deployed commit, s
 | `check <base> <head>` | Says what kind of change `head` makes since it parted from `base`, as JSON. Exit code 0 for nothing, words or looks, 2 for anything more, 1 if it can't tell |
 | `preview` | Makes a build you already have openable in the locked preview, for two hours |
 | `as <email> -- <command>` | Runs a command with the home folder that person's AI agent uses, to sign it in. The limits on agents don't hold here |
+| `harnesses` | Lists the coding agents known by name, whether each is on this machine, and how to install it and sign someone in. `--ask ask.json` starts each one in that file as a request would, and says how it went. No model is asked |
+| `tools --ask ask.json` | Asks each MCP server in the file behind `tools` what it has, and says what agents are offered, what's left out, and why |
+| `tools --ask ask.json --from <agent> [names]` | Lists the MCP servers that `claude`, `codex`, `omp` or `teumi` has on this machine, or those in a file, and copies the ones you name. `--repo` is the project whose own servers count too |
 
 ### `local`
 
@@ -69,13 +72,14 @@ Optional, at the root of the repo. The gate reads it from the deployed commit, s
 | `--overlay` | `packages/overlay/dist/overlay.js` from Proteus |
 | `--data` | A folder for lists and keys. Made if it isn't there |
 | `--port` | 4400 unless you say |
+| `--errors` | Records what happens on the page, to copy for a coding agent when the app breaks. [What's in it](safety.md#what-a-recorded-error-holds) |
 | `--proxy /path=http://host:port` | Pass requests under a path to another server. The path is kept. Repeat it for more |
 | `--proxy-body` | The most one of those requests may bring, in MB (1) |
 | `--app-csp` | A Content-Security-Policy to send with the app's pages |
 
 ### `serve`
 
-The flags above except `--port`, and:
+The flags above except `--port` and `--errors`, and:
 
 | Flag | |
 | --- | --- |
@@ -98,7 +102,10 @@ For [requests to an AI agent](serve.md#6-let-people-ask-an-ai-agent-for-more). I
 
 | Key | What it does | If you leave it out |
 | --- | --- | --- |
-| `agent` | Starts an agent that speaks the Agent Client Protocol. Required | |
+| `harnesses` | Who can be asked, the usual one first: [names or your own](#harnesses). With more than one, people pick. Required, unless there's an `agent` | |
+| `agent` | In place of `harnesses`: one command that starts an agent that speaks the Agent Client Protocol | |
+| `tools` | A file with the [MCP servers](#mcp-servers) that agents may use, next to this one | None |
+| `errors` | `true` lets editors record an error on the page and send the recording to the agent. [What's in it](safety.md#what-a-recorded-error-holds) | `false` |
 | `build` | Makes your **normal** build with the change in it, with no network. Required | |
 | `out` | Where that build lands, from the root of the repo. Required | |
 | `setup` | Gets a clean copy of the release ready, such as installing packages. Runs once per release and isn't held to any limits | Nothing runs |
@@ -110,6 +117,43 @@ For [requests to an AI agent](serve.md#6-let-people-ask-an-ai-agent-for-more). I
 | `atOnce` | How many run together | 2 |
 | `confine` | `false` only if the commands start a container or machine of their own | `true` |
 
+### Harnesses
+
+Known by name are `teumi`, `claude` (Claude Code), `codex` and `omp` (oh-my-pi). The gate finds them on its `PATH`. Anything else that speaks the [Agent Client Protocol](https://agentclientprotocol.com) is a few lines:
+
+```json
+"harnesses": ["claude", { "id": "mine", "name": "My agent", "command": ["my-agent", "--acp"] }]
+```
+
+| Key | |
+| --- | --- |
+| `id` | Small letters, digits and hyphens. It's kept with each request, so don't change it later |
+| `name` | What people see. The `id` if you leave it out |
+| `command` | Starts it. One that is known by name can go without |
+| `env` | Variables for this one alone |
+| `read` | More folders it may read |
+
+An entry with a known `id` changes how that one is started, such as `{ "id": "codex", "command": ["/opt/codex-acp"] }`.
+
+### MCP servers
+
+The file has the shape that Claude Code, Cursor and others use, and takes one more key, `tools`:
+
+```json
+{
+  "mcpServers": {
+    "errors": { "type": "http", "url": "https://mcp.example.com/mcp", "headers": { "Authorization": "Bearer ${ERRORS_TOKEN}" } },
+    "database": { "command": "database-mcp", "args": ["--read-only"], "tools": ["describe_table"] }
+  }
+}
+```
+
+- `tools` names the tools that agents get. Without it, they get the ones that the server marks as only reading (`readOnlyHint`), and no others.
+- `${NAME}` is read from the gate's own variables, and `${NAME:-other}` has something to fall back on. One that isn't set stops the gate.
+- A server with a `url` needs a key or token in `headers`. Signing in through a browser doesn't work here, nor does the old SSE transport. The `url` starts with `https://`, except on the gate's own machine.
+- A server with a `command` runs under the same limits as an agent, in a folder of its own.
+- The agent has to be able to use MCP servers over HTTP. All four that are known by name can. `proteus-gate harnesses --ask ask.json` says so if one can't.
+
 ## Limits that aren't settings
 
 | | |
@@ -117,6 +161,8 @@ For [requests to an AI agent](serve.md#6-let-people-ask-an-ai-agent-for-more). I
 | Sign-in | A link works once, for 15 minutes. 2 hours on the site, 8 on the gate's page, 30 minutes without work. A new cookie every 5 minutes. With company accounts, 2 hours on both, and 10 minutes to get through the provider's page |
 | One change | 2,000 characters |
 | One AI request | 2,000 characters asked, 40 files and 512 KB a file changed, 400 programs |
+| MCP servers, for one AI request | 200 calls, 2 minutes each, and 256 KB an answer |
+| A recorded error | What happened last on the page, 120 things at most. 60 of them and about 20 KB go along |
 | Previews | Two hours, for the person who asked |
 | API requests passed on | 256 at once, 64 for one visitor, 5 minutes each. What a visitor sends has to arrive in 10 seconds, and an answer may be quiet for 30, so let an event stream say something more often |
 | Sign-ins with a company account that come to nothing | 10 a minute for one visitor |
@@ -134,4 +180,4 @@ Nobody but the gate's user can open what's in it. Back it up if people's unsent 
 | `company` | The provider and client id in use. Changing them signs everyone out |
 | `lists/` | Each person's changes, and those of people who were removed |
 | `sessions/` `invites/` `epochs/` `key` | Sign-ins. Only hashes of cookies and links are kept |
-| `previews/` `ask/` | Previews, agents' home folders and copies of the code |
+| `previews/` `ask/` | Previews, agents' home folders, folders for MCP servers that are programs, and copies of the code |

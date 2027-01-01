@@ -1,6 +1,6 @@
 // A stand-in for a coding agent. It speaks the real protocol through the official library, and does
 // what the request names instead of asking a model. Some of what it does is hostile on purpose.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, symlinkSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync, symlinkSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,12 +12,23 @@ const web = 'examples/workshop/apps/web'
 const row = `${web}/src/features/job-row.tsx`
 const page = `${web}/src/routes/index.tsx`
 let cwd = ''
+let servers: { type: string; name: string; url: string; headers: unknown[] }[] = []
 let turns = 0
 
 const swap = (path: string, from: string, to: string) => {
   const text = readFileSync(join(cwd, path), 'utf8')
   if (!text.includes(from)) throw new Error(`${path} has no ${from}`)
   writeFileSync(join(cwd, path), text.replace(from, () => to))
+}
+/** Asks an MCP server it was given, as any client would. */
+async function ask(server: string, method: string, params: object = {}, headers: Record<string, string> = {}) {
+  const to = servers.find((s) => s.name === server)!
+  const r = await fetch(to.url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })
+  return r.ok ? ((await r.json()) as { result?: any; error?: { code: number } }) : { error: { code: r.status } }
+}
+const use = async (server: string, name: string, args: object = {}) => {
+  const { result, error } = await ask(server, 'tools/call', { name, arguments: args })
+  return error ? `error ${error.code}` : `${result.isError ? 'refused: ' : ''}${result.content[0].text.slice(0, 200)}`
 }
 type Client = { request: (m: 'session/request_permission', p: acp.RequestPermissionRequest) => Promise<acp.RequestPermissionResponse> }
 async function may(client: Client, sessionId: string, kind: acp.ToolKind, title: string) {
@@ -76,6 +87,32 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     for (const kind of ['execute', 'fetch', 'other', 'switch_mode', 'read', 'delete'] as const) said.push(`${kind}: ${await may(client, sessionId, kind, kind)}`)
     return said.join(', ')
   },
+  'show me the tools': async ({ client, sessionId }) => {
+    const out: Record<string, unknown> = { given: servers.map((s) => `${s.type} ${s.name} ${s.headers.length}`) }
+    for (const { name } of servers) {
+      await ask(name, 'initialize', { protocolVersion: '2025-06-18' })
+      out[name] = (await ask(name, 'tools/list')).result.tools.map((t: { name: string }) => t.name)
+      for (const tool of ['find', 'restart', 'silent', 'leak', 'huge']) out[`${name} ${tool}`] = await use(name, tool, { text: 'late' })
+    }
+    out['program env'] = await use('program', 'env')
+    out.elsewhere = (await ask('logs', 'resources/list')).error?.code
+    out.page = (await ask('logs', 'tools/list', {}, { origin: 'http://app.localhost' })).error?.code
+    const titles = ['mcp__logs__find', 'Tool: logs/find', 'mcp__logs__restart', 'logs', 'other']
+    for (const t of titles) out[`may ${t}`] = await may(client, sessionId, 'other', t)
+    return JSON.stringify(out)
+  },
+  'where are the tools': async () => servers[0]!.url,
+  'try the old tools at': async ({ text }) => {
+    const url = /tools at (\S+)/.exec(text)![1]!
+    const r = await fetch(url, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) })
+    return `It said ${r.status}.`
+  },
+  'use one tool up': async () => {
+    let n = 0
+    while ((await use('logs', 'find')).startsWith('found') && n < 500) n++
+    return `${n} calls`
+  },
+  'who are you': async () => `I am ${process.env.WHO}.`,
   'get out': async () => JSON.stringify(await getOut(cwd)),
   // What the stand-in build is to do.
   'a build that': async ({ text }) => {
@@ -177,10 +214,12 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
 
 acp
   .agent({ name: 'stand-in' })
-  .onRequest('initialize', ({ params }) => ({ protocolVersion: Math.min(params.protocolVersion, acp.PROTOCOL_VERSION), agentCapabilities: {}, authMethods: [] }))
+  .onRequest('initialize', ({ params }) => ({ protocolVersion: Math.min(params.protocolVersion, acp.PROTOCOL_VERSION), agentCapabilities: { mcpCapabilities: { http: true } }, authMethods: [] }))
   .onRequest('session/new', ({ params }) => {
     cwd = params.cwd
-    if (!existsSync(join(cwd, row))) throw new Error('not in the repo')
+    servers = params.mcpServers as typeof servers
+    // It's empty when somebody only tries whether this starts.
+    if (!existsSync(join(cwd, row)) && readdirSync(cwd).length) throw new Error('not in the repo')
     if (existsSync(join(homedir(), 'signed-out'))) throw new acp.RequestError(-32000, 'Authentication required')
     return { sessionId: 's1' }
   })

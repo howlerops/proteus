@@ -40,6 +40,7 @@ export interface Manifest {
 
 const RUNTIME = 'virtual:proteus/runtime'
 const RUNTIME_FILE = fileURLToPath(new URL('../runtime.js', import.meta.url))
+const OURS = new Set([RUNTIME_FILE, fileURLToPath(new URL('../recorder.js', import.meta.url))])
 const REACT = /[\\/]node_modules[\\/](?:react|react-dom|scheduler|react-refresh)[\\/]/
 const slash = (p: string) => (sep === '/' ? p : p.split(sep).join('/'))
 
@@ -86,7 +87,7 @@ export function live(options: Options = {}): Plugin[] {
   /** The repo path of a source file we may edit, or nothing for dependencies and generated modules. */
   const own = (id: string): string | undefined => {
     const file = id.split('?', 1)[0]!
-    if (id.startsWith('\0') || file === RUNTIME_FILE || !/\.[cm]?[jt]sx?$/.test(file) || /[\\/]node_modules[\\/]/.test(file)) return
+    if (id.startsWith('\0') || OURS.has(file) || !/\.[cm]?[jt]sx?$/.test(file) || /[\\/]node_modules[\\/]/.test(file)) return
     const path = slash(relative(repo, file))
     return path.startsWith('../') || /\.gen\.[jt]sx?$/.test(path) ? undefined : path
   }
@@ -203,6 +204,8 @@ export function live(options: Options = {}): Plugin[] {
       name: 'proteus:open',
       enforce: 'post',
       apply,
+      // What went wrong is easier to find by the names in the code, and these files go to editors only.
+      outputOptions: (o) => ({ ...o, keepNames: true }),
       transform: {
         order: 'post',
         handler(code, id) {

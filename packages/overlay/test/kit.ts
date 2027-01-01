@@ -1,7 +1,7 @@
 // The real toolbar on a made-up page, with a made-up gate and a clock that only moves when told to.
 import { mock } from 'node:test'
 import { active, document, Ev, FakeElement, location, page, reset, win } from './dom.ts'
-import type { Ask, Change, Edit, Inspect, State, TextState, Transport } from '../src/types.ts'
+import type { Ask, Change, Edit, Inspect, Recorder, State, TextState, Transport } from '../src/types.ts'
 
 const { start } = await import('../src/overlay.ts')
 const { Gone, Said } = await import('../src/http.ts')
@@ -10,7 +10,7 @@ export { active, document, Ev, FakeElement, Gone, location, page, Said, win }
 export const change = (c: Partial<Change>): Change => ({ id: 1, kind: 'words', from: 'a', to: 'b', look: null, route: '/', shared: false, clash: null, sent: null, cold: false, ...c })
 export const request = (a: Partial<Ask>): Ask => ({ id: 90, text: 'add a chart', route: '/', step: 'working', note: '', files: 0, sent: null, ...a })
 
-export async function open(options: { state?: Partial<State>; texts?: (text: string) => Partial<TextState>; gate?: Partial<Transport>; page?: () => void; on?: boolean } = {}) {
+export async function open(options: { state?: Partial<State>; texts?: (text: string) => Partial<TextState>; gate?: Partial<Transport>; page?: () => void; on?: boolean; recorder?: Recorder } = {}) {
   mock.timers.reset()
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 })
   reset()
@@ -30,7 +30,7 @@ export async function open(options: { state?: Partial<State>; texts?: (text: str
   }
   /** What the toolbar asked the gate for. */
   const calls: string[] = []
-  const g = { s, calls, labels: [] as unknown[], offline: false, gone: false, end: () => {}, style: {} as Record<string, string>, ends: Date.now() + (s.left ?? 1e6) * 1000, lasts: (seconds: number) => void (g.ends = Date.now() + seconds * 1000) }
+  const g = { s, calls, labels: [] as unknown[], more: undefined as Parameters<NonNullable<Transport['ask']>>[4], offline: false, gone: false, end: () => {}, style: {} as Record<string, string>, ends: Date.now() + (s.left ?? 1e6) * 1000, lasts: (seconds: number) => void (g.ends = Date.now() + seconds * 1000) }
   const answer = <T>(name: string, v: () => T): Promise<T> => {
     calls.push(name)
     if (g.offline) return Promise.reject(new Said('You seem to be offline. Nothing changed.'))
@@ -64,7 +64,8 @@ export async function open(options: { state?: Partial<State>; texts?: (text: str
     undo: (id) => answer('undo', () => ((s.changes = s.changes.filter((c) => c.id !== id)), s.version++, s)),
     keep: (id) => answer('keep', () => ((s.changes.find((c) => c.id === id)!.clash = null), s)),
     back: (id) => answer('back', () => ((s.changes = s.changes.filter((c) => c.id !== id)), s)),
-    ask: (text, _r, _m, _s, after) => answer(after ? `ask after ${after}` : 'ask', () => (s.asks!.push(request({ text, after })), s)),
+    ask: (text, _r, _m, _s, more) => (g.more = more, answer(more?.after ? `ask after ${more.after}` : 'ask', () => (s.asks!.push(request({ text, after: more?.after, by: more?.by, error: !!more?.report })), s))),
+    report: (text, _r, report) => answer('report', () => `For your agent: ${text}\n${report}`),
     accept: (id) => answer('accept', () => ((s.asks!.find((a) => a.id === id)!.step = 'kept'), s)),
     drop: (id) => answer('drop', () => ((s.asks = s.asks!.filter((a) => a.id !== id)), s)),
     look: (id) => `/look/${id}`,
@@ -73,7 +74,7 @@ export async function open(options: { state?: Partial<State>; texts?: (text: str
     ...options.gate,
   }
   draw()
-  start({ trace: (e) => [(e as unknown as FakeElement).dataset.le!].filter(Boolean), have: () => ({}), version: () => s.version, build: () => 'b' }, gate)
+  start({ trace: (e) => [(e as unknown as FakeElement).dataset.le!].filter(Boolean), have: () => ({}), version: () => s.version, build: () => 'b', recorder: options.recorder }, gate)
 
   const quiet = async () => {
     for (let i = 0; i < 12; i++) await new Promise((ok) => setImmediate(ok))

@@ -47,6 +47,10 @@ export interface Ask {
   /** Whether the person opened its preview. */
   seen?: boolean
   sent: string | null
+  /** Which harness does it. */
+  by?: string
+  /** Whether it's about an error that the page recorded. */
+  error?: boolean
 }
 export interface State {
   version: number
@@ -65,6 +69,10 @@ export interface State {
   /** Whether an AI agent is set up here. */
   ask?: boolean
   asks?: Ask[]
+  /** Who can be asked, the usual one first. */
+  harnesses?: { id: string; name: string }[]
+  /** Whether errors are recorded here, to ask for a fix or to take along. */
+  errors?: boolean
 }
 
 /** How the toolbar reaches the gate. The phone demo has one that runs in the page. */
@@ -78,7 +86,9 @@ export interface Transport {
   /** Takes something that was sent off this person's list. The developer still has it. */
   back?(id: number): Promise<State>
   /** Sends the words, and marks for what was tapped and what is on screen. Never what the page says. */
-  ask?(text: string, route: string, marks: string[], seen: string[], after?: number): Promise<State>
+  ask?(text: string, route: string, marks: string[], seen: string[], more?: { after?: number; by?: string; report?: string }): Promise<State>
+  /** What to hand to an agent of one's own, with the places in the code looked up. */
+  report?(text: string, route: string, report: string): Promise<string>
   /** Puts a finished request in the list, once its preview was opened. Or drops it, at any point. */
   accept?(id: number): Promise<State>
   drop?(id: number): Promise<State>
@@ -98,4 +108,28 @@ export interface Runtime {
   version(): number
   /** Which build the marks on this page belong to. */
   build(): string
+  /** Only there when errors are recorded. */
+  recorder?: Recorder
+}
+
+interface Thrown {
+  name: string
+  message: string
+  stack: string
+}
+/** One thing that happened on the page. Raw, so it never leaves it: see `report.ts`. */
+export type Entry = { at: number; route: string } & (
+  | { kind: 'error'; how: string; error: Thrown; cause?: Thrown; parts: { id: string; times: number; props?: string; state?: string[] }[] }
+  | { kind: 'asked'; method: string; to: URL; body?: string; answer?: string; status?: number; failed?: boolean; took?: number; bad?: boolean }
+  | { kind: 'log'; level: string; text: string }
+  | { kind: 'did'; what: string; tag: string; mark?: string }
+  | { kind: 'went'; to: string }
+)
+export interface Recorder {
+  /** The kinds of values in something, and none of the values. */
+  shape(v: unknown): string
+  /** Whether presses are for the app, and not for the editor. */
+  presses: boolean
+  all(): Entry[]
+  on(hear: (e: Entry) => void): void
 }

@@ -110,7 +110,7 @@ Optional, and newer still. Read [Requests to an AI agent](safety.md#requests-to-
 - Linux 6.12 or later on the gate's machine, with Landlock and seccomp,
 - a third address, under a third unrelated domain, for previews,
 - a GraphQL API, and a token for it that can only read, and only data every editor may see,
-- an agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com).
+- a coding agent: Teumi, Claude Code, Codex, oh-my-pi, or any other that speaks the [Agent Client Protocol](https://agentclientprotocol.com). `proteus-gate harnesses` says which of these are on the machine, and how to install the rest.
 
 Add to `serve`:
 
@@ -122,20 +122,43 @@ Add to `serve`:
 
 ```json
 {
-  "agent": ["my-agent", "--acp"],
+  "harnesses": ["teumi", "claude"],
   "setup": ["pnpm", "install", "--frozen-lockfile"],
   "build": ["pnpm", "--filter", "web", "build"],
-  "out": "apps/web/dist",
-  "read": ["/usr/local/lib/node_modules"]
+  "out": "apps/web/dist"
 }
 ```
 
-Every setting is in the [reference](reference.md#askjson). Each person uses their own agent sign-in. Run its sign-in command once for each of them, in the home folder the gate keeps for them:
+With more than one, people pick who does it. Every setting is in the [reference](reference.md#askjson). Try them before you start the gate. This starts each one under its limits, and asks no model for anything:
 
 ```sh
-proteus-gate as --data /var/lib/proteus ana@example.com -- my-agent login
+proteus-gate harnesses --ask ask.json
+```
+
+Each person uses their own agent sign-in. Run its sign-in command once for each of them, in the home folder the gate keeps for them. `proteus-gate harnesses` prints the command for each agent:
+
+```sh
+proteus-gate as --data /var/lib/proteus ana@example.com -- teumi auth login
 ```
 
 If the gate runs under systemd, give its unit `Delegate=yes`. The kernel then holds each agent to its memory. Without it, memory is checked ten times a second, and a request can go over by about 2 GB in between.
 
 People have to look at a result before they can add it to their changes, and that works only in Chrome or Edge 152 or later, on a computer or an Android phone. On an iPhone, they can ask but not add, and the toolbar tells them so. Edge uses the same engine and hasn't been tried. Other browsers can't lock a preview tightly enough.
+
+### Errors on the page
+
+Add `"errors": true` to `ask.json`. When the app breaks for an editor, the toolbar says so, and **Get it fixed** asks the agent for a fix. What goes along is what led to the error: what was pressed, which requests were made and how they ended, the log, and the components involved. Names, numbers and other values are left out, and people can see the exact text before they send it. Read [what a recorded error holds](safety.md#what-a-recorded-error-holds) before you turn it on.
+
+The fix is a request like any other: they try it in the preview, add it to their list and send it. **Copy it for a developer** gives the same text with the places in the code, for an agent of your own.
+
+### Tools for the agent
+
+An agent that fixes errors does better if it can look at your logs or your error tracker. Name a file in `ask.json`, `"tools": "tools.json"`, and list [MCP servers](reference.md#mcp-servers) in it. If you have them set up in a coding agent on that machine, copy them over:
+
+```sh
+proteus-gate tools --ask ask.json --from claude            # what's there
+proteus-gate tools --ask ask.json --from claude errors     # copies that one
+proteus-gate tools --ask ask.json                          # what agents will be offered
+```
+
+Agents get only tools that read, unless you name others. Everyone's agent uses the same servers with the same sign-in, so give them one that may see no more than every editor may. [Safety](safety.md#requests-to-an-ai-agent) says what that leaves open.

@@ -26,6 +26,8 @@
 | `The editor build was replaced while the gate was running` | Restart the gate |
 | An address is refused | The app, the gate and previews need unrelated domains, with `https://` |
 | `programs can't be confined` or `It needs Linux 6.12` | AI requests need a newer kernel with Landlock on. The rest works without it |
+| `… isn't on this machine: there's no … on the PATH` | Install that agent with the command it names, or give the harness a `command`. Look at the `PATH` the gate itself runs with |
+| `it uses the variable …, which isn't set where the gate runs` | An MCP server in the file behind `tools` needs it. Set it for the gate |
 
 ## On the page
 
@@ -49,7 +51,11 @@
 
 ## AI requests
 
-People see one plain sentence. The gate's log has the reason, with the build's last lines. "Your AI account needs signing in again" means running [`proteus-gate as`](reference.md#gate-commands) for that person.
+People see one plain sentence. The gate's log has the reason, with the build's last lines. "Your AI account needs signing in again" means running [`proteus-gate as`](reference.md#gate-commands) for that person. So does "Your AI agent didn't start", most of the time, because some agents stop when nobody is signed in. `proteus-gate harnesses --ask ask.json` shows whether it starts at all.
+
+If an agent does without your MCP servers, run `proteus-gate tools --ask ask.json`. It asks each of them what it has, and says why a tool is left out. `it turned down the sign-in` means that the server wants a key or token in `headers`.
+
+"Something went wrong on this page" is about your app, not about Proteus. It shows only to editors, for an error, a request without an answer, a status of 500 or more, or an error in a GraphQL answer.
 
 "Look at it first" means the result hasn't been opened with **Try it**. If the browser can't show it, as on an iPhone, open the editor in Chrome or Edge on a computer or an Android phone. The request is in the list there too.
 

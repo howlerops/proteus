@@ -17,12 +17,14 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use crate::{ask::BIG, send::Stop};
+use crate::{ask::BIG, send::Stop, tools::Pass};
 
 const LINE: u64 = 4 * 1024 * 1024;
 const SAID: usize = 4000;
+const NO_START: &str = "Your AI agent didn't start, and may need signing in. Ask whoever looks after the site.";
+pub const SIGN_IN: &str = "Your AI account needs signing in again. Ask whoever looks after the site.";
 
-pub struct Agent {
+pub struct Agent<'a> {
     child: Child,
     input: ChildStdin,
     lines: Receiver<String>,
@@ -33,10 +35,14 @@ pub struct Agent {
     said: String,
     until: Instant,
     stop: Arc<AtomicBool>,
+    tools: Option<&'a Pass<'a>>,
+    /// Whether it can use MCP servers over HTTP, and whether it was given any.
+    pub http: bool,
+    pub equipped: bool,
 }
 
-impl Agent {
-    pub fn start(mut cmd: Command, dir: &Path, until: Instant, stop: Arc<AtomicBool>) -> Result<Self> {
+impl<'a> Agent<'a> {
+    pub fn start(mut cmd: Command, dir: &Path, until: Instant, stop: Arc<AtomicBool>, tools: Option<&'a Pass<'a>>) -> Result<Self> {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().context("starting the agent")?;
@@ -56,7 +62,20 @@ impl Agent {
                 }
             }
         });
-        let mut a = Self { child, input, lines, next: 0, session: String::new(), kinds: HashMap::new(), said: String::new(), until, stop };
+        let mut a = Self {
+            child,
+            input,
+            lines,
+            next: 0,
+            session: String::new(),
+            kinds: HashMap::new(),
+            said: String::new(),
+            until,
+            stop,
+            tools,
+            http: false,
+            equipped: false,
+        };
         let hello = a.call(
             "initialize",
             json!({
@@ -66,7 +85,15 @@ impl Agent {
             }),
         )?;
         ensure!(hello["protocolVersion"] == 1, "the agent speaks a different version of the protocol");
-        let new = a.call("session/new", json!({ "cwd": dir, "mcpServers": [] }))?;
+        // Each asks the gate, over HTTP, which not every agent can do.
+        a.http = hello["agentCapabilities"]["mcpCapabilities"]["http"] == true;
+        a.equipped = tools.is_some() && a.http;
+        if tools.is_some() && !a.equipped {
+            eprintln!("this agent can't use MCP servers over HTTP, so it has to do without them");
+        }
+        let servers = tools.filter(|_| a.equipped).map(Pass::servers).unwrap_or_default();
+        let servers: Vec<Value> = servers.into_iter().map(|(name, url)| json!({ "type": "http", "name": name, "url": url, "headers": [] })).collect();
+        let new = a.call("session/new", json!({ "cwd": dir, "mcpServers": servers }))?;
         a.session = new["sessionId"].as_str().context("the agent gave no session")?.into();
         Ok(a)
     }
@@ -105,6 +132,8 @@ impl Agent {
                 Err(RecvTimeoutError::Disconnected) => {
                     let code = kill(&mut self.child);
                     ensure!(code != Some(crate::confine::TOO_MUCH), crate::ask::greedy());
+                    // Some say that they need a sign-in by not starting.
+                    ensure!(!self.session.is_empty(), Stop(NO_START.into()).because(format!("the agent stopped in the middle of {method}")));
                     bail!("the agent stopped in the middle of {method}")
                 }
             };
@@ -115,7 +144,7 @@ impl Agent {
             } else if m["id"] == id {
                 if let Some(e) = m.get("error").filter(|e| !e.is_null()) {
                     // The protocol's own code for "sign in first".
-                    ensure!(e["code"] != -32000, Stop("Your AI account needs signing in again. Ask whoever looks after the site.".into()));
+                    ensure!(e["code"] != -32000, Stop(SIGN_IN.into()));
                     bail!("the agent answered {method} with {e}");
                 }
                 return Ok(m["result"].clone());
@@ -155,7 +184,9 @@ impl Agent {
             let call = &p["toolCall"];
             let kind = call["kind"].as_str().or_else(|| self.kinds.get(call["toolCallId"].as_str()?).map(String::as_str));
             // Files in its own folder, and nothing that runs, fetches or changes its rules.
-            let ok = matches!(kind, Some("read" | "edit" | "delete" | "move" | "search" | "think"));
+            // The tools it was given go through the gate, which decides again. Nothing else has their names.
+            let given = matches!(kind, Some("other") | None) && self.tools.is_some_and(|t| call["title"].as_str().is_some_and(|n| t.names(n)));
+            let ok = given || matches!(kind, Some("read" | "edit" | "delete" | "move" | "search" | "think"));
             let want = if ok { "allow_once" } else { "reject_once" };
             let pick = p["options"].as_array().into_iter().flatten().find(|o| o["kind"] == want).map(|o| o["optionId"].clone());
             let outcome = pick.map_or_else(|| json!({ "outcome": "cancelled" }), |o| json!({ "outcome": "selected", "optionId": o }));
@@ -167,7 +198,7 @@ impl Agent {
     }
 }
 
-impl Drop for Agent {
+impl Drop for Agent<'_> {
     fn drop(&mut self) {
         kill(&mut self.child);
     }

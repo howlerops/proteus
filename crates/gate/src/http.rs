@@ -36,6 +36,7 @@ use crate::{
     log, origin,
     preview::{self, Previews},
     repo::{Snapshot, trouble},
+    report,
     send::{Deployed, Done, Stop, Target},
     store::{List, Sent, Store},
     view,
@@ -68,6 +69,8 @@ pub struct Gate {
     pub app_csp: Option<String>,
     /// Local mode: reads the working folder, and can't send. Only ever set on a loopback address.
     pub local: bool,
+    /// Whether an editor's page may record what happens on it.
+    pub errors: bool,
     /// People sign in with an account there. Without one, they get links.
     pub company: Option<Company>,
     pub previews: Option<Previews>,
@@ -332,6 +335,8 @@ impl Gate {
             "changes": changes,
             "sends": sends,
             "ask": self.asks.is_some(),
+            "errors": self.errors,
+            "harnesses": self.asks.iter().flat_map(|a| &a.harnesses).map(|h| json!({ "id": h.id, "name": h.name })).collect::<Vec<_>>(),
             "asks": list.asks.iter().map(Ask::view).collect::<Vec<_>>(),
             "looks": self.looks(),
             "send": self.target.as_ref().map(|_| format!("{}/send", self.gate_origin)),
@@ -419,7 +424,9 @@ async fn start_js(State(g): State<G>, Query(q): Query<Start>, headers: HeaderMap
     if g.who(&headers, Door::App).is_none() {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    Ok(script(format!("{WORKERS}{}", g.desk().start())))
+    // Before the app's own code runs, or the first thing to go wrong would be missed.
+    let record = if g.errors { "globalThis.__LER__=true;\n" } else { "" };
+    Ok(script(format!("{WORKERS}{record}{}", g.desk().start())))
 }
 
 /// A service worker from the normal build could keep an editor's page and show it to whoever uses this
@@ -481,6 +488,18 @@ struct Asked {
     route: String,
     marks: Vec<String>,
     seen: Vec<String>,
+    #[serde(default)]
+    by: Option<String>,
+    #[serde(default)]
+    report: Option<String>,
+}
+/// A recording to take along, for someone's own agent or a developer.
+#[derive(Deserialize)]
+struct Taken {
+    #[serde(default)]
+    text: String,
+    route: String,
+    report: String,
 }
 #[derive(Deserialize)]
 struct One {
@@ -601,8 +620,22 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
                     route: route(&a.route),
                     marks: a.marks.into_iter().take(64).collect(),
                     seen: a.seen.into_iter().take(400).collect(),
+                    by: a.by,
+                    report: a.report.filter(|t| !t.trim().is_empty()),
                 };
                 Ok(ask::start(&me, &who2, l, r).map(|id| json!({ "id": id })).inspect_err(|_| _ = g))
+            }))
+            .await?
+        }
+        "report" => {
+            let Ok(t) = serde_json::from_slice::<Taken>(&body) else { return bad() };
+            run(Box::new(move |g, _| {
+                if !g.errors {
+                    return Ok(Err("Errors aren't recorded here.".into()));
+                }
+                let said: String = t.text.chars().take(2000).collect();
+                let report = report::read(&t.report, &g.base, &g.build.files, &g.policy);
+                Ok(Ok(json!({ "text": report::handoff(said.trim(), &route(&t.route), &report) })))
             }))
             .await?
         }
@@ -1230,6 +1263,7 @@ fn deliver(g: &Gate, who: &Person, pick: &[u32], version: u64, cookie: &str) -> 
             asks.push(a.text.clone());
             if let Some(a) = l.asks.iter_mut().find(|x| x.id == a.id) {
                 a.sent = Some(done.id.clone());
+                a.report.clear();
             }
         }
         l.set.version += 1;

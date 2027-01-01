@@ -15,6 +15,7 @@
     "dist",
     "core.wasm",
     "runtime.js",
+    "recorder.js",
     "THIRD-PARTY-NOTICES.txt"
   ],
   "scripts": {

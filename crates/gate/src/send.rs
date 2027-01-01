@@ -308,7 +308,9 @@ fn body(views: &[View], asks: &[&Ask], who: &Person) -> String {
         out.push_str(&format!("{who} asked for this on the live page, and **an AI agent wrote the code**. Nobody has read the code yet.\n\n"));
         for a in asks {
             let then: String = a.replies.iter().map(|r| format!(", then {}", code_span(r))).collect();
-            out.push_str(&format!("- On {}: {}{then}. They looked at the result in a locked preview.\n", code_span(&a.route), code_span(&a.text)));
+            // Not what it said, which may hold something from a record after all.
+            let error = if a.report.is_empty() { "" } else { "It's about an error that the page recorded. " };
+            out.push_str(&format!("- On {}: {}{then}. {error}They looked at the result in a locked preview.\n", code_span(&a.route), code_span(&a.text)));
             for p in &a.pieces {
                 let what = match (&p.before, &p.after) {
                     (None, _) => "New file",
