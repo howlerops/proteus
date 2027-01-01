@@ -6,7 +6,7 @@ const agent = [process.execPath, `${import.meta.dirname}/../agent/agent.ts`]
 const test = base.extend<{}, { w: World }>({
   w: [
     async ({}, use, info) => {
-      const w = await world({ port: 4660 + info.parallelIndex, ask: { agent: undefined, errors: true, harnesses: [{ id: 'one', name: 'The first', command: agent }, { id: 'two', name: 'The second', command: agent }] } })
+      const w = await world({ port: 4660 + info.parallelIndex, ask: { agent: undefined, harnesses: [{ id: 'one', name: 'The first', command: agent }, { id: 'two', name: 'The second', command: agent }] } })
       await use(w)
       w.close()
     },

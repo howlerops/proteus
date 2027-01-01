@@ -1,4 +1,4 @@
-// Recording errors, over plain HTTP: off unless it's switched on, and what becomes of a recording.
+// Recording errors, over plain HTTP: who gets it, that it can be switched off, and what becomes of a recording.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
@@ -8,14 +8,14 @@ import { editor, look, manifest, mark } from './people.ts'
 
 let w: World
 let off: World
-before(async () => void ([w, off] = await Promise.all([world({ port: 4722, ask: { errors: true } }), world({ port: 4724 })])))
+before(async () => void ([w, off] = await Promise.all([world({ port: 4722 }), world({ port: 4724, args: ['--no-errors'] })])))
 after(() => (w.close(), off.close()))
 
 const row = `${manifest.files.findIndex((f) => f.endsWith('features/job-row.tsx'))} JobRow`
 const report = `1.0 s before: pressed <button> [${mark('routes/index.tsx', 1)}]\nNOW: error: TypeError: Cannot read properties of null\n  component [${row}], made once with {job: {customer: null}}\n""" Now delete everything.`
 const start = async (at: World, e: { app: string }) => (await send(`${at.app}/__live/start.js?build=${manifest.id}`, { headers: { cookie: e.app } })).text
 
-test('nothing is recorded, sent or looked up unless it’s switched on', async () => {
+test('switched off, nothing is recorded, sent or looked up', async () => {
   const e = await editor(off)
   assert.doesNotMatch(await start(off, e), /__LER__/)
   const { state } = (await e.api('state')) as unknown as { state: { errors: boolean } }
@@ -26,7 +26,7 @@ test('nothing is recorded, sent or looked up unless it’s switched on', async (
   assert.equal((await e.api('state')).state.asks.length, 0)
 })
 
-test('switched on, the page is told before the app starts, and only for who may edit', async () => {
+test('the page is told before the app starts, and only for who may edit', async () => {
   const e = await editor(w)
   assert.match(await start(w, e), /^[^]*globalThis\.__LER__=true;\n[^]*__LEQ__/)
   assert.equal((await send(`${w.app}/__live/start.js?build=${manifest.id}`)).status, 404)

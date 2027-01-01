@@ -78,10 +78,10 @@ test('a --repo that doesn’t hold the build’s source is refused, and the righ
   assert.throws(() => execFileSync(gateBinary, all, { env, encoding: 'utf8', stdio: 'pipe', timeout: 10_000 }), /isn't in --repo/)
 })
 
-test('it records nothing on the page unless it’s told to, and then it can be copied', async () => {
+test('an error can be copied for an agent of one’s own, and that can be switched off', async () => {
   const [app, gate] = ['http://localhost:4756', 'http://127.0.0.1:4756']
-  for (const on of [false, true]) {
-    const g = await start(on ? { errors: '' } : {})
+  for (const on of [true, false]) {
+    const g = await start(on ? {} : { 'no-errors': '' })
     const me = await signIn(send, { app, gate }, /http\S+/.exec(g.out)![0])
     const headers = { cookie: me.app, origin: app, 'content-type': 'application/json' }
     const api = async (op: string, more = {}) => JSON.parse((await send(`${app}/__live/api/${op}`, { method: 'POST', headers, body: JSON.stringify({ build: manifest.id, ...more }) })).text)

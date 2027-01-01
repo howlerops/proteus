@@ -5,7 +5,7 @@ Nothing has been released or published. This lists what's on the main branch.
 ## Unreleased
 
 ### Added
-- Errors on the page: the toolbar tells editors, and asks an AI agent for a fix with what led to it, without names, numbers or other values. Off until `ask.json` says `"errors": true`. In local mode, `--errors` lets you copy it for an agent of your own.
+- Errors on the page: the toolbar tells editors, and asks an AI agent for a fix with what led to it, without names, numbers or other values. Nothing is sent before they press the button. In local mode they copy it for an agent of their own. `--no-errors` turns it off.
 - `harnesses` in `ask.json`: Teumi, Claude Code, Codex and oh-my-pi by name, or any other agent that speaks the Agent Client Protocol. With more than one, people pick. `proteus-gate harnesses` tries them.
 - MCP servers for AI agents, through the gate, with only the tools that were allowed. `proteus-gate tools` shows them, and copies them from a local agent.
 - "Go to this page", to follow a link while editing.

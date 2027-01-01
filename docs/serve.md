@@ -147,7 +147,7 @@ People have to look at a result before they can add it to their changes, and tha
 
 ### Errors on the page
 
-Add `"errors": true` to `ask.json`. When the app breaks for an editor, the toolbar says so, and **Get it fixed** asks the agent for a fix. What goes along is what led to the error: what was pressed, which requests were made and how they ended, the log, and the components involved. Names, numbers and other values are left out, and people can see the exact text before they send it. Read [what a recorded error holds](safety.md#what-a-recorded-error-holds) before you turn it on.
+When the app breaks for an editor, the toolbar says so, and **Get it fixed** asks the agent for a fix. What goes along is what led to the error: what was pressed, which requests were made and how they ended, the log, and the components involved. Names, numbers and other values are left out, and people can see the exact text before they send it. Nothing is sent before they press the button. Read [what a recorded error holds](safety.md#what-a-recorded-error-holds), and start the gate with `--no-errors` if you don't want this. Without an AI agent, people can still copy the text for a developer.
 
 The fix is a request like any other: they try it in the preview, add it to their list and send it. **Copy it for a developer** gives the same text with the places in the code, for an agent of your own.
 

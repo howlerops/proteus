@@ -72,14 +72,14 @@ Optional, at the root of the repo. The gate reads it from the deployed commit, s
 | `--overlay` | `packages/overlay/dist/overlay.js` from Proteus |
 | `--data` | A folder for lists and keys. Made if it isn't there |
 | `--port` | 4400 unless you say |
-| `--errors` | Records what happens on the page, to copy for a coding agent when the app breaks. [What's in it](safety.md#what-a-recorded-error-holds) |
+| `--no-errors` | Keeps nothing of what happens on an editor's page, and doesn't tell them when the app breaks. [What's kept without it](safety.md#what-a-recorded-error-holds) |
 | `--proxy /path=http://host:port` | Pass requests under a path to another server. The path is kept. Repeat it for more |
 | `--proxy-body` | The most one of those requests may bring, in MB (1) |
 | `--app-csp` | A Content-Security-Policy to send with the app's pages |
 
 ### `serve`
 
-The flags above except `--port` and `--errors`, and:
+The flags above except `--port`, and:
 
 | Flag | |
 | --- | --- |
@@ -105,7 +105,6 @@ For [requests to an AI agent](serve.md#6-let-people-ask-an-ai-agent-for-more). I
 | `harnesses` | Who can be asked, the usual one first: [names or your own](#harnesses). With more than one, people pick. Required, unless there's an `agent` | |
 | `agent` | In place of `harnesses`: one command that starts an agent that speaks the Agent Client Protocol | |
 | `tools` | A file with the [MCP servers](#mcp-servers) that agents may use, next to this one | None |
-| `errors` | `true` lets editors record an error on the page and send the recording to the agent. [What's in it](safety.md#what-a-recorded-error-holds) | `false` |
 | `build` | Makes your **normal** build with the change in it, with no network. Required | |
 | `out` | Where that build lands, from the root of the repo. Required | |
 | `setup` | Gets a clean copy of the release ready, such as installing packages. Runs once per release and isn't held to any limits | Nothing runs |

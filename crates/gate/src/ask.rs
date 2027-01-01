@@ -49,9 +49,6 @@ pub struct Config {
     /// A file with the MCP servers they may use, next to this one. See [`crate::tools`].
     #[serde(default)]
     pub tools: Option<PathBuf>,
-    /// Lets people record an error on the page and ask for a fix, which sends the recording to the agent.
-    #[serde(default)]
-    pub errors: bool,
     /// Gets a fresh copy of the main branch ready, once per release. This is your own code, so it isn't confined.
     #[serde(default)]
     pub setup: Vec<String>,

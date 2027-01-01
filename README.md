@@ -15,7 +15,7 @@ Someone who doesn't code opens the real app, taps some text, types new words and
 - **The list:** only the person sees their changes until they send them. They can undo one, compare before and after, send some and keep the rest. The list survives a reload and a new release.
 - **No AI for words and looks:** a parser finds and changes them.
 - **Bigger changes, if you turn them on:** someone asks in plain words, and an AI agent you choose writes the code in a copy of the repo. It opens in a locked preview, never on the live page. They look at it, reply if it's nearly right, and add it to their list.
-- **Errors, if you turn them on too:** when the app breaks for an editor, they press one button. The agent gets what led to it, with names, numbers and other values left out, and the fix goes the same way as any change.
+- **Errors:** when the app breaks for an editor, the toolbar says so. One button gives an AI agent, or a developer, what led to it, with names, numbers and other values left out. Nothing is sent before they press it.
 - **The agent you like:** Teumi, Claude Code, Codex and oh-my-pi by name, or your own in a few lines. It can look things up with the MCP servers you allow, and you can copy those from an agent you already use.
 - **Two ways in:** one-time links, or your company's sign-in, for the people on your list.
 

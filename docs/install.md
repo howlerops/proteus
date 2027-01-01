@@ -88,7 +88,7 @@ It reads your working folder. After you change code, make the editor build again
 
 **Changes** shows your numbers: labels found, and the middle and slowest time from pressing Change to seeing the new words. If a label is counted as a record by mistake, press **No, it's a label**. **Copy results** copies numbers only, never words or names.
 
-**Errors, if you like.** With `--errors`, the toolbar says when your app breaks. **See what**, then **Copy it**, gives you text for the coding agent you already use on this machine: what led to the error, and the places in the code. It starts no agent itself, and [names and numbers are left out](safety.md#what-a-recorded-error-holds).
+**When your app breaks,** the toolbar says so. **See what**, then **Copy it**, gives you text for the coding agent you already use on this machine: what led to the error, and the places in the code. It starts no agent itself, and [names and numbers are left out](safety.md#what-a-recorded-error-holds). `--no-errors` turns this off.
 
 ## 5. Choose the approved styles
 

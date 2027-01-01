@@ -210,6 +210,9 @@ struct Common {
     /// Send this Content-Security-Policy with the app's pages.
     #[arg(long)]
     app_csp: Option<String>,
+    /// Don't keep what happens on an editor's page, and don't tell them when the app breaks.
+    #[arg(long)]
+    no_errors: bool,
 }
 
 #[derive(Args)]
@@ -281,9 +284,6 @@ struct Local {
     /// The port on localhost. Your dev server's usual one keeps the app's own sign-in working.
     #[arg(long, default_value_t = 4400)]
     port: u16,
-    /// Keep what happens on the page, in its memory, to copy for a coding agent when something goes wrong.
-    #[arg(long)]
-    errors: bool,
 }
 
 #[derive(Deserialize)]
@@ -632,7 +632,7 @@ fn serve(s: Serve) -> Result<()> {
             app_origin,
             gate_origin,
             local: false,
-            errors: asks.as_ref().is_some_and(|a| a.config.errors),
+            errors: !s.common.no_errors,
             previews,
             asks,
             classes: l.classes,
@@ -673,7 +673,7 @@ fn local(l: Local) -> Result<()> {
             app_origin: origin,
             gate_origin: own,
             local: true,
-            errors: l.errors,
+            errors: !l.common.no_errors,
             previews: None,
             asks: None,
             company: None,
