@@ -108,6 +108,12 @@ pub struct Piece {
 pub struct Ask {
     pub id: u32,
     pub text: String,
+    /// What they said after looking at earlier results, oldest first.
+    #[serde(default)]
+    pub replies: Vec<String>,
+    /// The result the last reply is about. This one takes its place once it's ready.
+    #[serde(default)]
+    pub after: Option<u32>,
     pub route: String,
     pub at: u64,
     pub step: Step,
@@ -123,8 +129,12 @@ pub struct Ask {
 }
 
 impl Ask {
+    /// In their list, to go with the next Send.
+    pub fn to_go(&self) -> bool {
+        self.step == Step::Kept && self.seen && self.sent.is_none()
+    }
     pub fn view(&self) -> Value {
-        json!({ "id": self.id, "text": self.text, "route": self.route, "step": self.step, "note": self.note, "files": self.pieces.len(), "sent": self.sent, "seen": self.seen })
+        json!({ "id": self.id, "text": self.text, "replies": self.replies, "after": self.after, "route": self.route, "step": self.step, "note": self.note, "files": self.pieces.len(), "sent": self.sent, "seen": self.seen })
     }
 }
 
@@ -315,6 +325,7 @@ fn off_limits(path: &str, roots: &BTreeSet<String>) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let kind = name.rsplit_once('.').map_or("", |x| x.1);
     !roots.iter().any(|r| path.starts_with(r.as_str()))
+        || proteus_core::plain(path, 1000) != path
         || !KINDS.contains(&kind)
         || path.split('/').any(|p| p.starts_with('.') || p.is_empty())
         || name.contains(".config.")
@@ -388,6 +399,8 @@ fn write_pieces(dir: &Path, pieces: &[Piece]) -> Result<()> {
 
 pub struct Request {
     pub text: String,
+    /// An earlier result that this is a reply to.
+    pub after: Option<u32>,
     pub route: String,
     /// What they tapped, from the inside out.
     pub marks: Vec<String>,
@@ -400,9 +413,29 @@ fn spot(s: &Spot) -> String {
     format!("<{}> at {}:{}{words}", s.name, s.path, s.line)
 }
 
-fn brief(r: &Request, marks: &[Spot], seen: &[Spot], roots: &BTreeSet<String>) -> String {
+/// `first` is the result they're replying to, with all they said before.
+fn brief(r: &Request, first: Option<&Ask>, marks: &[Spot], seen: &[Spot], roots: &BTreeSet<String>) -> String {
     let mut t = String::from("Someone who uses this web app, and doesn't write code, asked for a change to it.\n\n");
-    let _ = writeln!(t, "Their request, in their own words:\n\"\"\"\n{}\n\"\"\"\n\nThey are on the page {}.", r.text.trim(), r.route);
+    let quote = |s: &str| format!("\"\"\"\n{}\n\"\"\"", s.trim());
+    if let Some(a) = first {
+        let _ = writeln!(t, "What they asked for first, in their own words:\n{}\n", quote(&a.text));
+        for s in &a.replies {
+            let _ = writeln!(t, "Then, after looking at a first result:\n{}\n", quote(s));
+        }
+        t.push_str("An AI made a change for that, and it's in the code you have now. It touches these files:\n");
+        for p in &a.pieces {
+            let _ = writeln!(t, "- {}", p.path);
+        }
+        let _ = writeln!(
+            t,
+            "\nThey looked at the result. It's nearly right, but they want this to be different:\n{}\n\nThey are on the page {}.",
+            quote(&r.text),
+            r.route
+        );
+        t.push_str("Keep the rest of that change as it is.\n");
+    } else {
+        let _ = writeln!(t, "Their request, in their own words:\n{}\n\nThey are on the page {}.", quote(&r.text), r.route);
+    }
     if let Some((first, rest)) = marks.split_first() {
         let _ = writeln!(t, "They pointed at {}.", spot(first));
         for s in rest.iter().take(8) {
@@ -456,6 +489,13 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
     if r.text.is_empty() || r.text.chars().count() > 2000 {
         return Err("Say what you'd like in a few sentences.".into());
     }
+    let first = match r.after {
+        None => None,
+        Some(x) => match list.asks.iter().find(|a| a.id == x && a.sent.is_none() && matches!(a.step, Step::Ready | Step::Kept)) {
+            Some(a) => Some(a.clone()),
+            None => return Err("That result isn't in your list any more.".into()),
+        },
+    };
     let id = list.set.next;
     {
         let mut running = asks.running.lock().expect("no panics while held");
@@ -468,8 +508,10 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
     list.set.version += 1;
     list.asks.push(Ask {
         id,
-        text: r.text.clone(),
-        route: r.route.clone(),
+        text: first.as_ref().map_or_else(|| r.text.clone(), |a| a.text.clone()),
+        replies: first.iter().flat_map(|a| a.replies.iter().chain([&r.text]).cloned()).collect(),
+        after: r.after,
+        route: first.as_ref().map_or_else(|| r.route.clone(), |a| a.route.clone()),
         at: now(),
         step: Step::Working,
         note: String::new(),
@@ -501,6 +543,7 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
         });
         let saved = g.with_list(&who, |l| {
             if let Some(a) = l.asks.iter_mut().find(|a| a.id == id) {
+                let better = done.is_ok();
                 match done {
                     Ok((pieces, said)) => (a.step, a.pieces, a.note) = (Step::Ready, pieces, said),
                     Err(e) => {
@@ -509,6 +552,14 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
                         let why: String = format!("{e:#}").chars().filter(|c| *c == '\n' || !c.is_control()).take(8000).collect();
                         eprintln!("request {id} from {} failed: {}", who.email, why.replace('\n', "\n  | "));
                         a.note = e.downcast::<Stop>().map_or_else(|_| "Something went wrong with this one. Try again, or ask a developer.".into(), |s| s.0);
+                    }
+                }
+                // It holds the earlier result too, so that one goes. If this failed, they still have it.
+                if let Some(x) = r.after.filter(|_| better) {
+                    let was = l.asks.len();
+                    l.asks.retain(|a| a.id != x || a.sent.is_some());
+                    if l.asks.len() < was {
+                        let _ = fs::remove_dir_all(asks.built(&who, x));
                     }
                 }
                 l.set.version += 1;
@@ -546,7 +597,8 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     let _tidy = Tidy(home.clone());
 
     // The agent starts from what the person sees: the release, with their own list on top.
-    let shown = mine(g, list)?;
+    let first = r.after.and_then(|x| list.asks.iter().find(|a| a.id == x));
+    let shown = mine(g, list, r.after)?;
     let code = job.join("code");
     let lent = asks.config.confine.then_some(base.as_path());
     if lent.is_some() {
@@ -556,25 +608,28 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     }
     write_pieces(&code, &shown)?;
     let before = walk(&code)?;
-    let texts = |p: &str| -> Option<String> {
-        match shown.iter().find(|x| x.path == p) {
-            Some(x) => x.after.clone(),
-            None => g.base.repo.read(&g.build.commit, p),
-        }
-    };
+    let old = |p: &str| shown.iter().find(|x| x.path == p).map_or_else(|| g.base.repo.read(&g.build.commit, p), |x| x.after.clone());
+    // A reply goes on from the earlier result. What comes out is still one change, all of it checked again.
+    let mut earlier = vec![];
+    if let Some(a) = first {
+        let mut files = BTreeMap::new();
+        apply(&a.pieces, &mut files, &old)?;
+        earlier = files.into_iter().map(|(path, after)| Piece { before: old(&path), path, after }).filter(|p| p.before != p.after).collect();
+        write_pieces(&code, &earlier)?;
+    }
 
     let roots = roots(&g.build.files);
     let source = Now { gate: g, shown: &shown };
     let describe = |m: &[String]| describe(m, &source, &g.build.files, &g.policy);
-    let mut ask = brief(r, &describe(&r.marks), &describe(&r.seen), &roots);
+    let mut ask = brief(r, first, &describe(&r.marks), &describe(&r.seen), &roots);
     trouble()?;
     let cmd = asks.command(&asks.config.agent, &home, &tmp, &code, lent, asks.agent_ports())?;
     let mut agent = Agent::start(cmd, &code, until, stop.clone())?;
     let mut tries = 0;
     loop {
         let said = agent.prompt(&ask)?;
-        let pieces = collect(&code, &before, &texts, &roots)?;
-        if pieces.is_empty() {
+        let pieces = collect(&code, &before, &old, &roots)?;
+        if pieces.is_empty() || pieces == earlier {
             let why = if said.is_empty() { "The AI didn't change anything. Try saying more about what you'd like.".into() } else { said };
             bail!(Stop(why));
         }
@@ -662,10 +717,10 @@ impl Files for Now<'_> {
 }
 
 /// Everything in the person's list so far, as whole files on top of the release.
-fn mine(g: &Gate, list: &List) -> Result<Vec<Piece>> {
+fn mine(g: &Gate, list: &List, but: Option<u32>) -> Result<Vec<Piece>> {
     let read = |p: &str| g.base.repo.read(&g.build.commit, p);
     let mut files: BTreeMap<String, Option<String>> = list.set.render(&g.base, &g.policy, None).files.into_iter().map(|(p, t)| (p, Some(t))).collect();
-    for a in list.asks.iter().filter(|a| a.step == Step::Kept) {
+    for a in list.asks.iter().filter(|a| a.step == Step::Kept && Some(a.id) != but) {
         apply(&a.pieces, &mut files, &read)?;
     }
     let all = files.into_iter().map(|(path, after)| Piece { before: read(&path), path, after }).filter(|p| p.before != p.after).collect();

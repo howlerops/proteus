@@ -36,6 +36,10 @@ export interface Change {
 export interface Ask {
   id: number
   text: string
+  /** What they said after looking at earlier results. */
+  replies?: string[]
+  /** The result the last reply is about. It stays until this one is ready. */
+  after?: number | null
   route: string
   step: 'working' | 'ready' | 'kept' | 'failed'
   note: string
@@ -74,8 +78,8 @@ export interface Transport {
   /** Takes something that was sent off this person's list. The developer still has it. */
   back?(id: number): Promise<State>
   /** Sends the words, and marks for what was tapped and what is on screen. Never what the page says. */
-  ask?(text: string, route: string, marks: string[], seen: string[]): Promise<State>
-  /** Puts a finished request in the list, or drops it at any point. */
+  ask?(text: string, route: string, marks: string[], seen: string[], after?: number): Promise<State>
+  /** Puts a finished request in the list, once its preview was opened. Or drops it, at any point. */
   accept?(id: number): Promise<State>
   drop?(id: number): Promise<State>
   /** Where a finished request can be tried. */

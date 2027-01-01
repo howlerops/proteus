@@ -111,8 +111,8 @@ async function look(e: Editor, name: string, thumb: boolean, page = e.page, insi
   }
 }
 
-test('every part of the editor fits and reads well', async ({ editor: e, page, isMobile: thumb }) => {
-  test.setTimeout(60_000)
+test('every part of the editor fits and reads well', async ({ editor: e, page, browserName, isMobile: thumb }) => {
+  test.setTimeout(90_000)
   await look(e, 'closed', thumb)
   await e.on()
   await look(e, 'on', thumb)
@@ -149,6 +149,16 @@ test('every part of the editor fits and reads well', async ({ editor: e, page, i
   await e.open()
   await look(e, 'list', thumb)
   await e.shot('list')
+  if (browserName === 'chromium') {
+    await e.tryIt(async (tab) => void (await expect(tab.locator('iframe')).toBeVisible()))
+    await expect(e.sheet).not.toContainText('Try it first')
+    await look(e, 'looked at', thumb)
+    await e.shot('looked-at')
+    await e.sheet.getByRole('button', { name: 'Nearly, but…' }).click()
+    await look(e, 'replying', thumb)
+    await e.pop.getByRole('button', { name: 'Close' }).click()
+    await e.open()
+  }
   // Gone to one of them.
   await e.sheet.getByRole('button', { name: /^“Todays jobs” is now/ }).click()
   await expect(e.toast.getByRole('button', { name: 'Back to the list' })).toBeFocused()
@@ -163,7 +173,7 @@ test('every part of the editor fits and reads well', async ({ editor: e, page, i
   await look(e, 'send page', thumb, tab, 'body')
   await tab.screenshot({ path: `shots/${e.project}-send.png` })
   await tab.getByRole('button', { name: 'Send' }).click()
-  await expect(tab.getByRole('link').first()).toBeVisible()
+  await expect(tab.getByRole('heading', { name: 'Sent' })).toBeVisible()
   await look(e, 'sent page', thumb, tab, 'body')
   await tab.close()
   await page.reload()

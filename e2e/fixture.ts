@@ -34,7 +34,8 @@ export interface World {
   log(): string
   /** Stops the gate at once, or starts it again as it was. */
   kill(): Promise<void>
-  restart(): Promise<void>
+  /** With other flags of its own, if given. */
+  restart(args?: string[]): Promise<void>
   /** Everything that got out from an agent, its build or its code. */
   outside: string[]
   /** Makes a build openable in the locked preview, and gives its address on the app. */
@@ -165,6 +166,7 @@ self.addEventListener('fetch', (e) => {
   let serving = ''
   let said = ''
   let last = ''
+  let extra = options.args ?? []
   const stop = async (signal: NodeJS.Signals) => {
     const old = child
     if (!old || old.exitCode !== null || old.signalCode) return
@@ -186,7 +188,7 @@ self.addEventListener('fetch', (e) => {
       '--data', data, '--listen', `127.0.0.1:${options.port}`, '--app-origin', app, '--gate-origin', gate, '--proxy', `/graphql=http://127.0.0.1:${api.port}`,
       '--app-csp', CSP, ...(options.host === false ? [] : ['--github', 'workshop/app', '--github-token-file', join(dir, 'token'), '--github-api', `http://127.0.0.1:${githubPort}`]),
       '--preview-origin', locked, '--preview-api', options.previewApi ?? `http://127.0.0.1:${api.port}/graphql`, '--preview-token-file', join(dir, 'preview-token'), '--ask', join(dir, 'ask.json'),
-      ...(options.args ?? []),
+      ...extra,
       // The secret is there to be missed: an agent that could see the gate's variables would find it.
     ], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, ...quiet, SAMPLE_SECRET: 'the gate knows this', ...options.env } })
     await new Promise<void>((ok, fail) => {
@@ -215,7 +217,10 @@ self.addEventListener('fetch', (e) => {
     github: hub,
     log: () => said,
     kill: () => stop('SIGKILL'),
-    restart: () => start(last),
+    restart(args) {
+      if (args) extra = args
+      return start(last)
+    },
     get editor() {
       return serving
     },

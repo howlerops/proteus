@@ -175,7 +175,10 @@ test('it opens only for its owner, only in the frame, and only where it can be l
   await p.getByRole('button', { name: 'Sign in' }).click()
   await p.getByRole('button', { name: 'Edit the site' }).click()
   await expect(p.locator('live-edit').getByRole('button', { name: 'Edit page' })).toBeVisible()
-  expect((await p.goto(at))!.status()).toBe(404)
+  // An answer with nothing in it. Safari's engine shows that as an empty page or as a load that was broken off.
+  const [answer] = await Promise.all([p.waitForResponse((r) => r.url() === at), p.goto(at).catch(() => undefined)])
+  expect([answer.status(), (await p.request.get(at)).status(), (await page.request.get(at)).status()]).toEqual([404, 404, 200])
+  await expect(p.locator('iframe')).toHaveCount(0)
   await other.close()
   e.attacked = true
 })

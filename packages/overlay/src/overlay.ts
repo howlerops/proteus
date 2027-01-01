@@ -2,7 +2,7 @@ import { Clock } from './clock.ts'
 import { render } from './dom.ts'
 import { Gone, Said } from './http.ts'
 import { layer } from './layer.ts'
-import { dark, kind, looksLike, nameOf, spot, why, words } from './page.ts'
+import { dark, kind, linkOf, looksLike, nameOf, spot, why, words } from './page.ts'
 import { css } from './style.ts'
 import { Tally } from './tally.ts'
 import type { Change, Edit, Runtime, State, Transport } from './types.ts'
@@ -57,6 +57,8 @@ export function start(runtime: Runtime, gate: Transport): void {
   let opener: HTMLElement | undefined
   let worked = 0
   let count = 0
+  /** A link is being followed from a box. */
+  let going = false
 
   const editing = () => m.on && !m.out && !left
   const phone = () => innerWidth <= 600
@@ -283,7 +285,7 @@ export function start(runtime: Runtime, gate: Transport): void {
     focusBox()
   }
   const block = (e: Event) => {
-    if (!editing() || mine(e)) return
+    if (!editing() || mine(e) || going) return
     e.preventDefault()
     e.stopImmediatePropagation()
   }
@@ -291,7 +293,7 @@ export function start(runtime: Runtime, gate: Transport): void {
   // Left to scroll and pinch as usual: only the app is kept from seeing them.
   for (const t of ['pointerdown', 'touchstart', 'touchend']) addEventListener(t, (e) => editing() && !mine(e) && e.stopImmediatePropagation(), { capture: true, passive: true })
   addEventListener('click', (e) => {
-    if (!editing() || mine(e)) return
+    if (!editing() || mine(e) || going) return
     block(e)
     const el = target(e)
     if (el) void pick(el)
@@ -514,6 +516,29 @@ export function start(runtime: Runtime, gate: Transport): void {
       draw()
       focusBox()
     },
+    reply(to) {
+      m.asking = { marks: [], about: '', to }
+      m.open = m.note = undefined
+      draw()
+      opener = part('.bar button') ?? undefined
+      focusBox()
+    },
+    follow(el, to) {
+      if (!leaveBox()) return
+      const link = linkOf(el)
+      // The page moved it under them. The box says where it leads now.
+      if (link?.href !== to) return draw()
+      m.picked = m.note = hover = undefined
+      draw()
+      // A page that loads from scratch starts with editing on. Most apps move there without loading one.
+      kept.set('live-edit-on', '1')
+      setTimeout(() => kept.set('live-edit-on', undefined), 10_000)
+      // The app's own way of following it, as if it had been pressed without us.
+      going = true
+      if (link.isConnected) link.click()
+      else location.assign(link.href)
+      going = false
+    },
     nothing() {
       fail('Tick at least one change first.')
       draw()
@@ -534,9 +559,9 @@ export function start(runtime: Runtime, gate: Transport): void {
     style,
     request() {
       const text = m.draft.trim()
-      if (!text) return complain(0, 'There are no words here yet. Say what you would like.')
+      if (!text) return complain(0, m.asking!.to ? 'There are no words here yet. Say what should be different.' : 'There are no words here yet. Say what you would like.')
       void work(async () => {
-        await gets(() => gate.ask!(text, location.pathname, m.asking!.marks, seen()))
+        await gets(() => gate.ask!(text, location.pathname, m.asking!.marks, seen(), m.asking!.to?.id))
         m.asking = m.latest = undefined
         m.draft = ''
         tell('Working on it. You can carry on.')
@@ -703,6 +728,8 @@ export function start(runtime: Runtime, gate: Transport): void {
   for (const t of ['resize', 'scroll']) visualViewport?.addEventListener(t, place)
   const again = () => void (m.out ? revive() : refresh())
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && m.state && again())
+  // Back from looking at a result in a window beside this one.
+  addEventListener('focus', () => m.state && !m.out && asks(m.state).some((a) => a.step === 'ready' && !a.seen) && refresh())
   addEventListener('pageshow', (e) => e.persisted && m.state && again())
   const above = layer(host, shadow)
 
@@ -716,6 +743,8 @@ export function start(runtime: Runtime, gate: Transport): void {
       const id = Number(kept.get('live-edit-show') ?? NaN)
       kept.set('live-edit-show', undefined)
       const c = find(id)
+      m.on = kept.get('live-edit-on') === '1'
+      kept.set('live-edit-on', undefined)
       if (!c) return draw()
       m.on = true
       void show(c)

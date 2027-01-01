@@ -154,3 +154,28 @@ test('tapping while editing never presses the app', async ({ editor: e, page, w 
   await expect(page.getByPlaceholder('Anything they should know')).toHaveCount(0)
   expect(w.api.deleted).toEqual([])
 })
+
+test('a link can be followed while editing, from its box', async ({ editor: e, page }) => {
+  await e.on()
+  const link = page.getByRole('link', { name: 'Custmers' })
+  await e.tap(link)
+  await expect(page).toHaveURL(`${e.w.app}/`)
+  await e.shot('link')
+  await e.pop.getByRole('button', { name: 'Go to this page' }).click()
+  await expect(page).toHaveURL(`${e.w.app}/customers`)
+  await expect(page.getByText('Ines Okafor').first()).toBeVisible()
+  await expect(e.ui.getByRole('button', { name: 'Done' })).toBeVisible()
+  // Now it leads to where they are.
+  await e.tap(link)
+  await expect(e.pop.getByRole('button', { name: 'Go to this page' })).toHaveCount(0)
+  await e.pop.getByRole('button', { name: 'Close' }).click()
+  // And in an app that loads each page from scratch.
+  await page.evaluate(() => addEventListener('click', (ev) => { const a = (ev.target as Element).closest('a'); if (a) ev.stopImmediatePropagation() }, true))
+  await e.tap(page.getByRole('link', { name: 'Jobs' }))
+  await e.pop.getByRole('button', { name: 'Go to this page' }).click()
+  await expect(page).toHaveURL(`${e.w.app}/`)
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Todays jobs')
+  await expect(e.ui.getByRole('button', { name: 'Done' })).toBeVisible()
+  await page.reload()
+  await expect(e.ui.getByRole('button', { name: 'Edit page' })).toBeVisible()
+})

@@ -95,6 +95,14 @@ export class Editor {
     await tab.getByRole('button', { name: 'Send' }).click()
     return tab
   }
+  /** Opens a request's result, and comes back to the list, which then knows. */
+  async tryIt(then: (tab: Page) => Promise<void>) {
+    const [tab] = await Promise.all([this.page.context().waitForEvent('page'), this.sheet.getByRole('link', { name: 'Try it' }).click()])
+    await then(tab)
+    await tab.close()
+    // Here every window always has the focus, so the browser doesn't say that this one got it back.
+    await this.page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  }
   async shot(name: string) {
     const from = this.errors.length
     await this.page.screenshot({ path: `shots/${this.project}-${name}.png` })

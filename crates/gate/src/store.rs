@@ -7,7 +7,7 @@ use proteus_core::{ChangeSet, View};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ask::Ask,
+    ask::{Ask, Step},
     auth::{digest, write_private},
     view,
 };
@@ -101,7 +101,10 @@ impl Store {
                 let v: serde_json::Value = serde_json::from_slice(&b).context("a saved list is damaged")?;
                 // Parts may be missing from an older gate's list, though never the list itself.
                 ensure!(v["set"].is_object(), "a saved list is damaged");
-                serde_json::from_value(v).context("a saved list is damaged")
+                let mut list: List = serde_json::from_value(v).context("a saved list is damaged")?;
+                // An older gate let people add a result without looking at it.
+                list.asks.iter_mut().filter(|a| a.step == Step::Kept && !a.seen && a.sent.is_none()).for_each(|a| a.step = Step::Ready);
+                Ok(list)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(List::default()),
             Err(e) => Err(e.into()),

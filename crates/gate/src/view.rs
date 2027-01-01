@@ -25,8 +25,15 @@ pub fn page(title: &str, body: String) -> Html<String> {
 
 /// The same for a stranger and for someone whose link or sign-in ran out, so it has to help the one
 /// without telling the other anything.
-pub fn nothing() -> String {
-    "<h1>Nothing here</h1><p>If you were sent a link, ask for a new one.</p>".into()
+pub fn nothing(company: bool) -> String {
+    let next = if company { "If you expected something, ask whoever sent you here." } else { "If you were sent a link, ask for a new one." };
+    format!("<h1>Nothing here</h1><p>{next}</p>")
+}
+
+/// For everyone, so it doesn't say what signing in is good for.
+pub fn company(note: Option<&str>) -> String {
+    let note = note.map(|n| format!("<p role=\"alert\">{}</p>", esc(n))).unwrap_or_default();
+    format!("<h1>Sign in</h1>{note}<p>Use your company account.</p><a class=\"button\" href=\"/signin/company\">Sign in</a>")
 }
 
 pub fn signin(who: &Person, token: &str) -> String {
@@ -126,7 +133,10 @@ pub fn send(views: &[View], asks: &[&Ask], pick: Option<&[u32]>, version: u64, t
     }
     for a in asks {
         let name = format!("<span class=\"look\">You asked an AI</span> <ins>{}</ins>", esc(&plain(&a.text, 2000)));
-        rows += &row(a.id, on(a.id), false, &name, &[&place(&a.route), if a.seen { "" } else { "You haven't opened the result yet" }], "");
+        let then: Vec<String> = a.replies.iter().map(|r| format!("Then: {}", plain(r, 2000))).collect();
+        let on_page = place(&a.route);
+        let more: Vec<&str> = then.iter().map(String::as_str).chain([on_page.as_str()]).collect();
+        rows += &row(a.id, on(a.id), false, &name, &more, "");
     }
     format!(
         "<h1>Send your changes</h1>{note}<p>A developer checks them before they go live.</p><form method=\"post\" action=\"/send\"><input type=\"hidden\" name=\"token\" value=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{version}\"><ul>{rows}</ul><div class=\"row\"><button>Send</button>{back}</div></form>",

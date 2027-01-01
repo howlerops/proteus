@@ -11,11 +11,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hmac::{Hmac, KeyInit, Mac};
+use proteus_core::plain;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::company::Who;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -24,6 +27,21 @@ pub struct Person {
     /// New each time someone is added, so nothing from before they were removed works again.
     #[serde(default)]
     pub since: String,
+    /// Their company accounts, once they're known: one at each provider this gate has used. An address can
+    /// pass to someone else. An account can't.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Account>,
+}
+impl Person {
+    fn at(&self, issuer: &str) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.issuer == issuer)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub issuer: String,
+    pub id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,6 +63,10 @@ struct Session {
     /// The session on the gate's address that opened this one. Working in the app keeps that going too.
     #[serde(default)]
     parent: Option<String>,
+    /// Who vouched for them: a provider, or nobody but a link of ours. A change of ways in ends the sessions
+    /// from before.
+    #[serde(default)]
+    from: String,
 }
 
 /// Which address a cookie is for. The app's own code can use the app cookie, so it opens fewer doors.
@@ -88,6 +110,8 @@ pub struct Auth {
     key: [u8; 32],
     pub dir: PathBuf,
     app: String,
+    /// The provider people sign in with, and below it what it has to say of them. Empty if they get links.
+    company: String,
     /// One-time passes from the gate's address to the app's.
     passes: Mutex<HashMap<String, Pass>>,
     /// The same for a preview's address, by preview.
@@ -150,7 +174,30 @@ impl Auth {
             write_private(&file, &b)?;
         }
         let key = fs::read(&file)?.try_into().ok().context("the key file is damaged")?;
-        Ok(Self { key, dir: dir.into(), app: app.into(), passes: Mutex::default(), tickets: Mutex::default(), turning: Mutex::default() })
+        let company = fs::read_to_string(dir.join("company")).unwrap_or_default();
+        Ok(Self { key, dir: dir.into(), app: app.into(), company, passes: Mutex::default(), tickets: Mutex::default(), turning: Mutex::default() })
+    }
+    /// From now on people sign in with this provider, or with links if there is none. It's written down for
+    /// the commands that work on the same folder.
+    pub fn sign_in_with(&mut self, company: Option<String>) -> Result<()> {
+        let company = company.unwrap_or_default();
+        if company != self.company {
+            self.each_session(|_| true)?;
+            for e in fs::read_dir(self.dir.join("invites"))? {
+                let _ = fs::remove_file(e?.path());
+            }
+            let issuer = company.lines().next().unwrap_or_default();
+            if !issuer.is_empty() && self.people().iter().any(|p| !p.accounts.is_empty() && p.at(issuer).is_none()) {
+                eprintln!(
+                    "This is another provider than before. The first account to sign in with someone's verified address becomes theirs, as when you started."
+                );
+            }
+        }
+        self.company = company;
+        write_private(&self.dir.join("company"), self.company.as_bytes())
+    }
+    pub fn company(&self) -> Option<&str> {
+        self.company.lines().next()
     }
     /// The same, for a folder a gate has already used. A mistyped folder must not look like an empty list.
     pub fn existing(dir: &Path, app: &str) -> Result<Self> {
@@ -187,16 +234,59 @@ impl Auth {
         Ok(f)
     }
 
-    pub fn add_person(&self, email: &str, name: &str) -> Result<()> {
+    /// With `account`, they're tied to that company account as well, for a provider that doesn't vouch for addresses.
+    pub fn add_person(&self, email: &str, name: &str, account: Option<&str>) -> Result<()> {
         let email = &address(email);
         ensure!(email.contains('@') && !email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>\"".contains(c)), "that isn't an email address");
         ensure!(!name.trim().is_empty() && !name.chars().any(|c| c.is_control() || "<>".contains(c)), "that name can't be used");
         let _held = self.alone()?;
         let mut all = self.people();
-        let since = all.iter().find(|x| x.email == *email).map_or_else(random, |x| x.since.clone());
+        let (since, mut accounts) = all.iter().find(|x| x.email == *email).map_or_else(|| (random(), vec![]), |x| (x.since.clone(), x.accounts.clone()));
+        if let Some(id) = account {
+            let issuer = self.company().context("this gate doesn't use company accounts. Start it with --oidc-issuer first")?;
+            ensure!(!id.trim().is_empty(), "the account is empty");
+            let account = Account { issuer: issuer.into(), id: id.trim().into() };
+            ensure!(!all.iter().any(|p| p.accounts.contains(&account) && p.email != *email), "that account is someone else's on the list");
+            match accounts.iter().find(|a| a.issuer == issuer) {
+                Some(a) => ensure!(*a == account, "{email} has another account. Remove them first"),
+                None => accounts.push(account),
+            }
+        }
         all.retain(|x| x.email != *email);
-        all.push(Person { email: email.clone(), name: name.into(), since });
+        all.push(Person { email: email.clone(), name: name.into(), since, accounts });
         write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)
+    }
+
+    /// The person on the list that a company account belongs to. The first time, that goes by an address the
+    /// provider has verified, and from then on by the account alone. So nobody gets in by taking over an
+    /// address, and two accounts with one address aren't one person.
+    pub fn known_as(&self, who: &Who) -> Result<Person> {
+        let account = Account { issuer: who.issuer.clone(), id: who.id.clone() };
+        // In quotes for a shell, because it's for pasting into a command.
+        let id = if account.id.contains('\'') { format!("{:?}, which has an odd name", account.id) } else { format!("'{}'", account.id) };
+        let _held = self.alone()?;
+        let mut all = self.people();
+        if let Some(p) = all.iter().find(|p| p.accounts.contains(&account)) {
+            return Ok(p.clone());
+        }
+        let Some(email) = &who.email else {
+            let claimed = who.claimed.as_ref().map_or_else(|| "none".into(), |c| format!("{:?}", plain(c, 200)));
+            bail!(
+                "the provider doesn't say that it has verified this account's address. The account says it is {claimed}, which may not be true. If you're sure who it is, run invite for them with --account {id}"
+            );
+        };
+        // Some letters that aren't ASCII turn into ones that are when they're made small.
+        ensure!(email.is_ascii(), "the address of account {id} has unusual letters in it");
+        let email = email.to_lowercase();
+        let p = all.iter_mut().find(|p| p.email == email).with_context(|| format!("{:?} isn't on the list", plain(&email, 100)))?;
+        if p.at(&account.issuer).is_some() {
+            let email = plain(&email, 100);
+            bail!("{email:?} signed in with another account before, and now account {id} has that address. If it's them, remove them and invite them again");
+        }
+        p.accounts.push(account);
+        let p = p.clone();
+        write_private(&self.dir.join("people.json"), &serde_json::to_vec_pretty(&all)?)?;
+        Ok(p)
     }
 
     pub fn remove_person(&self, email: &str) -> Result<()> {
@@ -239,7 +329,15 @@ impl Auth {
     }
     pub fn child_session(&self, who: &Person, door: Door, parent: Option<String>) -> Result<(String, u64)> {
         self.sweep();
-        let life = 3600 * if door == Door::App { APP_HOURS } else { GATE_HOURS };
+        let company = !self.company.is_empty();
+        // Nobody tells the gate when an account is closed, so it asks the provider again this often. For most
+        // people that's one press. A session in the app ends with the one that opened it.
+        let hours = if door == Door::App || company { APP_HOURS } else { GATE_HOURS };
+        let mut life = 3600 * hours;
+        if company && let Some(p) = &parent {
+            let p = self.read_session(&self.dir.join("sessions").join(p), Door::Gate).context("the session that opened this one is over")?.0;
+            life = life.min(p.ends.saturating_sub(now()));
+        }
         let cookie = self.cookie(&random(), 0);
         let s = Session {
             email: who.email.clone(),
@@ -252,6 +350,7 @@ impl Auth {
             turn: 0,
             turned: now(),
             parent,
+            from: self.company.clone(),
         };
         write_private(&self.session_file(&cookie), &serde_json::to_vec(&s)?)?;
         Ok((cookie, life))
@@ -259,7 +358,7 @@ impl Auth {
 
     fn read_session(&self, file: &Path, door: Door) -> Option<(Session, Person)> {
         let s: Session = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
-        if s.door != door.tag() || s.app != self.app || s.ends <= now() || s.idle <= now() {
+        if s.door != door.tag() || s.app != self.app || s.from != self.company || s.ends <= now() || s.idle <= now() {
             return None;
         }
         let who = self.person(&s.email).filter(|p| p.since == s.since && self.epoch(&p.email) == s.epoch)?;
@@ -350,6 +449,7 @@ impl Auth {
 
     /// A sign-in link's secret. Only its hash is kept, and it works once.
     pub fn invite(&self, email: &str) -> Result<String> {
+        ensure!(self.company.is_empty(), "people sign in with their company accounts here, so links don't work");
         let email = &address(email);
         ensure!(self.person(email).is_some(), "add {email} first");
         let token = random();
@@ -362,6 +462,9 @@ impl Auth {
     }
 
     fn invited(&self, token: &str) -> Option<Person> {
+        if !self.company.is_empty() {
+            return None;
+        }
         let text = fs::read_to_string(self.dir.join("invites").join(digest(token))).ok()?;
         let mut parts = text.splitn(4, '\n');
         let (ends, since, epoch, email) = (parts.next()?.parse::<u64>().ok()?, parts.next()?, parts.next()?, parts.next()?);
@@ -419,7 +522,7 @@ mod tests {
     fn auth() -> (tempfile::TempDir, Auth, Person) {
         let d = tempfile::tempdir().unwrap();
         let a = Auth::open(d.path(), "https://app.example").unwrap();
-        a.add_person("ana@example.com", "Ana").unwrap();
+        a.add_person("ana@example.com", "Ana", None).unwrap();
         let p = a.person("ana@example.com").unwrap();
         (d, a, p)
     }
@@ -431,7 +534,7 @@ mod tests {
         assert!(a.people().is_empty());
         assert!(a.invite("ana@example.com").is_err());
         // A damaged list lets nobody in, rather than everybody.
-        a.add_person("ana@example.com", "Ana").unwrap();
+        a.add_person("ana@example.com", "Ana", None).unwrap();
         let (c, _) = a.session(&a.person("ana@example.com").unwrap(), Door::App).unwrap();
         fs::write(d.path().join("people.json"), "{").unwrap();
         assert!(a.check(&c, Door::App, true).is_none());
@@ -551,7 +654,7 @@ mod tests {
         a.remove_person("ana@example.com").unwrap();
         assert!(a.check(&c, Door::App, true).is_none() && a.check(&g, Door::Gate, true).is_none());
         // Added back later: old cookies, links and even restored files stay dead.
-        a.add_person("ana@example.com", "Ana").unwrap();
+        a.add_person("ana@example.com", "Ana", None).unwrap();
         fs::write(a.session_file(&c), saved).unwrap();
         assert!(a.check(&c, Door::App, true).is_none() && a.accept(&link).is_none());
     }
@@ -613,14 +716,14 @@ mod tests {
         assert!(a.use_pass(&p).is_none() && a.accept(&t).is_none());
         let p = a.pass(&who, "");
         a.remove_person("ana@example.com").unwrap();
-        a.add_person("ana@example.com", "Ana").unwrap();
+        a.add_person("ana@example.com", "Ana", None).unwrap();
         assert!(a.use_pass(&p).is_none());
     }
 
     #[test]
     fn one_person_however_the_address_is_typed() {
         let (d, a, _) = auth();
-        a.add_person(" Ana@Example.com ", "Ana").unwrap();
+        a.add_person(" Ana@Example.com ", "Ana", None).unwrap();
         assert_eq!(a.people().len(), 1);
         assert!(a.remove_person("anna@example.com").unwrap_err().to_string().contains("nobody was removed"));
         a.remove_person("ANA@example.com ").unwrap();
@@ -661,7 +764,7 @@ mod tests {
                 s.spawn(move || {
                     let a = Auth::open(d.path(), "").unwrap();
                     for n in 0..10 {
-                        a.add_person(&format!("p{i}-{n}@example.com"), "P").unwrap();
+                        a.add_person(&format!("p{i}-{n}@example.com"), "P", None).unwrap();
                         if n % 2 == 0 {
                             a.remove_person(&format!("p{i}-{n}@example.com")).unwrap();
                         }

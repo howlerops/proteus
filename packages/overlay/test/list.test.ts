@@ -1,7 +1,7 @@
 // The lists: one real dialog, usable with a keyboard alone, and nothing in it is for good by accident.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { active, at, change, document, FakeElement, location, open, page, request } from './kit.ts'
+import { active, at, change, document, Ev, FakeElement, location, open, page, request, Said, win } from './kit.ts'
 
 const two = () => [change({ id: 1, from: 'Todays jobs', to: 'Mine' }), change({ id: 2, from: 'Another line', to: 'Second', route: '/customers' })]
 const labels = (o: any, q: string) => o.$('.sheet').querySelectorAll(q).map(o.name)
@@ -196,7 +196,6 @@ test('what a request is removed with is a word, and it can be put back', async (
   await o.press('Changes')
   const ready = o.$('.item .meta').querySelectorAll('a, button')
   assert.deepEqual(ready.map((b: any) => b.textContent), ['Try it', 'Add to my changes', 'Remove'])
-  assert.ok(ready[0].className.includes('primary'))
   await o.press('Remove')
   at(o.button('Put it back'))
   assert.ok(!o.g.calls.includes('drop'))
@@ -218,8 +217,124 @@ test('a browser that can’t show the result says so before anyone asks', async 
   const was = navigator.userAgent
   ;(navigator as any).userAgent = 'Mozilla/5.0 (Macintosh) Version/26.0 Safari/605.1.15'
   await o.press('Ask')
-  assert.match(o.$('.pop').textContent, /only see the result in Chrome or Edge/)
+  assert.match(o.$('.pop').textContent, /have to look at the result before you can add it, and this browser can’t show it/)
+  await o.press('Close')
+  // One that's ready is never offered there, unless they looked at it somewhere else.
+  o.g.s.asks = [request({ step: 'ready', text: 'sort them' })]
+  await o.back()
+  await o.press('Changes')
+  const offers = () => o.$('.item .meta').querySelectorAll('a, button').map((b: any) => b.textContent)
+  assert.deepEqual(offers(), ['Remove'])
+  assert.match(o.$('.item').textContent, /this browser can’t show it\. Open the editor in Chrome or Edge, on a computer or an Android phone\./)
+  o.g.s.asks[0]!.seen = true
+  await o.back()
+  assert.deepEqual(offers(), ['Add to my changes', 'Nearly, but…', 'Remove'])
   ;(navigator as any).userAgent = was
+})
+
+test('a result is looked at before it’s added, and the next step stands out', async () => {
+  const o = await open({ state: { asks: [request({ step: 'ready', note: 'Done.' })] }, gate: { accept: async () => { throw new Said('Look at it first.') } } })
+  await o.press('Changes')
+  const main = () => o.$('.item .meta').querySelectorAll('.primary').filter((b: any) => !b.className.includes('dim')).map((b: any) => b.textContent)
+  assert.deepEqual(main(), ['Try it'])
+  assert.match(o.$('.item').textContent, /Try it first\. Then you can add it\./)
+  await o.press('Add to my changes')
+  assert.equal(o.$('.sheet [role=alert]').textContent, 'Look at it first.')
+  o.g.s.asks![0]!.seen = true
+  win.dispatchEvent(new Ev('focus'))
+  await o.wait()
+  assert.deepEqual(main(), ['Add to my changes'])
+  assert.doesNotMatch(o.$('.item').textContent, /Try it first/)
+})
+
+test('a reply says what it’s about, goes with the result it’s about, and shows what was said', async () => {
+  const o = await open({ state: { asks: [request({ step: 'ready', seen: true })] } })
+  await o.press('Changes')
+  await o.press('Nearly, but…')
+  assert.ok(!o.$('.sheet').open)
+  assert.match(o.$('.pop').textContent, /^Nearly, but….*goes on from its last result for “add a chart”/)
+  at(o.fields()[0])
+  await o.press('Ask', o.$('.pop'))
+  assert.match(o.$('.pop .err').textContent, /Say what should be different/)
+  await o.type('make it smaller')
+  await o.key('Escape')
+  assert.ok(o.has('.pop'), 'words that aren’t sent aren’t lost')
+  await o.press('Ask', o.$('.pop'))
+  assert.ok(o.g.calls.includes('ask after 90'))
+  Object.assign(o.g.s.asks![1]!, { text: 'add a chart', replies: ['make it smaller'] })
+  await o.back()
+  await o.press('Changes')
+  assert.match(o.$('.sheet').textContent, /add a chartThen: make it smallerWorking on it\. You keep the last result until then/)
+  // The next thing asked for is no reply.
+  await o.press('Close')
+  await o.press('Ask')
+  assert.match(o.$('.pop').textContent, /^Change this page/)
+})
+
+// ---- links ----
+
+const leads = (link: any, to: string) => {
+  link.setAttribute('href', to)
+  const [pathname, search = ''] = to.split('?')
+  Object.assign(link, { origin: 'http://app', pathname, search: search && `?${search}`, href: `http://app${to}` })
+}
+test('a link can be followed from its box, by the app itself, and editing goes on', async () => {
+  const o = await open()
+  const heard: string[] = []
+  o.link.addEventListener('click', (e: any) => (e.preventDefault(), heard.push('app'), (location.pathname = '/reports')))
+  leads(o.link, '/reports')
+  await o.tap(o.link)
+  assert.deepEqual(heard, [], 'a tap alone never follows it')
+  // Words that aren't kept yet are never lost by leaving.
+  await o.type('All reports')
+  await o.press('Go to this page')
+  assert.deepEqual(heard, [])
+  assert.match(o.$('.pop').textContent, /You haven’t pressed Change yet/)
+  await o.press('Don’t keep them')
+  await o.tap(o.link)
+  await o.press('Go to this page')
+  assert.deepEqual(heard, ['app'])
+  assert.ok(!o.has('.pop'))
+  assert.ok(o.button('Done'), 'still editing')
+  await o.tap(o.link)
+  assert.deepEqual(heard, ['app'], 'and taps are ours again')
+  assert.throws(() => o.button('Go to this page'), 'not from the page it leads to')
+  await o.wait(11_000)
+  assert.equal(sessionStorage.getItem('live-edit-on'), null)
+})
+
+test('a link that the page points elsewhere under an open box isn’t followed', async () => {
+  const o = await open()
+  let heard = 0
+  o.link.addEventListener('click', () => heard++)
+  leads(o.link, '/reports')
+  await o.tap(o.link)
+  leads(o.link, '/leave')
+  await o.press('Go to this page')
+  assert.equal(heard, 0)
+  await o.press('Go to this page')
+  assert.equal(heard, 1, 'though it is when pressed again')
+})
+
+test('a page that loads from scratch starts with editing on, once', async () => {
+  const o = await open({ on: false, page: () => sessionStorage.setItem('live-edit-on', '1') })
+  assert.ok(o.button('Done'))
+  assert.equal(sessionStorage.getItem('live-edit-on'), null)
+})
+
+test('only a link to another page of this site is one to go to', async () => {
+  const o = await open()
+  for (const [to, more] of [['/', {}], ['/#top', { pathname: '/' }], ['/__live/api', {}], ['/x', { origin: 'https://other.example' }], ['javascript:go()', { origin: 'null', pathname: 'go()' }]] as const) {
+    leads(o.link, to)
+    Object.assign(o.link, more)
+    await o.tap(o.link)
+    assert.throws(() => o.button('Go to this page'), to)
+    await o.press('Close')
+  }
+  leads(o.link, '/x')
+  o.link.setAttribute('download', '')
+  await o.tap(o.link)
+  assert.throws(() => o.button('Go to this page'))
 })
 
 // ---- without a pointer ----

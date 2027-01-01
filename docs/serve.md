@@ -46,7 +46,7 @@ Send both addresses to the gate. Whatever sits in between must:
 
 - pass on cookies, `Host` and the `Sec-Fetch-*` headers,
 - never keep an answer marked `no-store`, whatever its other rules say,
-- add the visitor's address to `X-Forwarded-For`, so that one visitor with slow requests can't hold up the rest.
+- write the visitor's address at the end of `X-Forwarded-For`, so that one visitor can't hold up the rest, or keep others from signing in.
 
 Then check, and check again after every change there:
 
@@ -60,13 +60,32 @@ For an uptime check, ask for `/`. Other pages only answer requests that accept `
 
 ## 4. Let people in
 
+People get in only if they're on the gate's list. There are two ways to prove who they are, and a gate uses one of them.
+
+**With their company account.** Pick this if your company has a provider that speaks OpenID Connect, as most do. At the provider, register a web app with one address to send people back to, `https://proteus.example.net/signin/back`, and add this to `serve`:
+
+```sh
+  --oidc-issuer https://login.example.com \
+  --oidc-client the-client-id --oidc-secret-file /run/secrets/oidc
+```
+
+The issuer is the address your provider gives for itself. People then go to the gate's own address and press **Sign in**. Links no longer work.
+
+- **The list still decides.** A company account opens nothing by itself. `invite` adds someone by email address, and prints no link.
+- **The provider has to say that it verified the address** (`email_verified`). If yours doesn't, which is how some big ones are set up, the gate refuses, and its log names the account. If you know whose it is, run `invite` again with `--account` and that id.
+- **The first sign-in ties someone to their account.** If the address later passes to somebody else, that person isn't let in. To move someone to a new account, `remove` and `invite` them. A change of provider starts this over for everyone, and the gate says so when it starts.
+- **Use a provider, or a part of one, that only your company has.** If people from outside can have accounts there too, as with Google, add `--oidc-claim` with something only your company's accounts say, such as `--oidc-claim hd=example.com`. Otherwise an outsider who once had someone's address could sign in before they do. If you add it later, `remove` and `invite` whoever was tied to a wrong account.
+- **Closing a company account** ends editing within 2 hours, which is how long a sign-in lasts. `remove` ends it at once.
+
+**With a link.** The gate prints one for each person, and you send it to them. Good for a trial, or without a provider. Everyone needs a new one each time theirs runs out.
+
 ```sh
 proteus-gate invite --data /var/lib/proteus --gate-origin https://proteus.example.net --name "Ana" ana@example.com
 proteus-gate people --data /var/lib/proteus
 proteus-gate remove --data /var/lib/proteus ana@example.com
 ```
 
-`invite` prints a link that works once, for 15 minutes. People stay signed in for 2 hours on the site and 8 on the gate's page, or until 30 minutes pass without work. After 2 hours on the site, pressing **Edit the site** on the gate's page is enough. After the rest, they need a new link. `remove` ends their access at once, on every device.
+Without company accounts, `invite` prints a link that works once, for 15 minutes. People stay signed in for 2 hours on the site and 8 on the gate's page, or until 30 minutes pass without work. After 2 hours on the site, pressing **Edit the site** on the gate's page is enough. After the rest, they need a new link. With company accounts both last 2 hours, and **Sign in** on the gate's page starts them again. `remove` ends their access at once, on every device.
 
 ## 5. Check pull requests
 
@@ -113,4 +132,4 @@ proteus-gate as --data /var/lib/proteus ana@example.com -- my-agent login
 
 If the gate runs under systemd, give its unit `Delegate=yes`. The kernel then holds each agent to its memory. Without it, memory is checked ten times a second, and a request can go over by about 2 GB in between.
 
-People see results only in Chrome or Edge 152 or later, on a computer or an Android phone. Edge uses the same engine and hasn't been tried. Other browsers can't lock a preview tightly enough.
+People have to look at a result before they can add it to their changes, and that works only in Chrome or Edge 152 or later, on a computer or an Android phone. On an iPhone, they can ask but not add, and the toolbar tells them so. Edge uses the same engine and hasn't been tried. Other browsers can't lock a preview tightly enough.

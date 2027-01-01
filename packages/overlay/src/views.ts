@@ -1,6 +1,6 @@
 // What every part of the toolbar says, from what is going on. Nothing here asks the gate for anything.
 import { type Child, h, icon, type Kid, type V } from './dom.ts'
-import { type Kind, nameOf, pageName, say, words } from './page.ts'
+import { type Kind, linkOf, nameOf, pageName, say, words } from './page.ts'
 import type { Ask, Change, Inspect, State } from './types.ts'
 
 export interface Picked {
@@ -22,8 +22,8 @@ export interface Model {
   out: boolean
   open: 'changes' | 'words' | undefined
   picked: Picked | undefined
-  /** Writing a request: about what was tapped, or about the page. */
-  asking: { marks: string[]; about: string } | undefined
+  /** Writing a request: about what was tapped, about the page, or in reply to an earlier result. */
+  asking: { marks: string[]; about: string; to?: Ask } | undefined
   draft: string
   /** They were leaving a box with words in it that aren't saved. */
   nag: boolean
@@ -51,6 +51,8 @@ export interface Acts {
   shut(): void
   close(): void
   ask(about?: Picked): void
+  reply(to: Ask): void
+  follow(el: HTMLElement, to: string): void
   send?(ids: number[]): void
   nothing(): void
   typed(i: number | undefined, text: string): void
@@ -170,9 +172,11 @@ export function views(m: Model, a: Acts): Kid[] {
     if (fields) body.push(...foot('Change', 'Changing…', a.save, 'You haven’t pressed Change yet, so these words aren’t kept.'))
     else body.push(...[error()].filter((x) => !!x))
     const warn = soon()
+    // As it leads now. The element itself may change under the box.
+    const link = linkOf(p.el)?.href
     return h('div', { key: 'pop', class: 'float pop', role: 'dialog', 'aria-labelledby': 'box-h', 'aria-describedby': !fields && info.texts.length < 2 ? 'why' : shared ? 'more' : undefined },
       head(nameOf(p.el), a.close), warn, ...body, info.lookAt && info.looks.length ? looks(p, !fields) : undefined,
-      s.ask && h('div', { key: 'bigger', class: 'row more' }, button('ask', 'Want something bigger? Ask for it', () => a.ask(p), 'outline sm')))
+      (link || s.ask) && h('div', { key: 'bigger', class: 'row more' }, link && button('follow', 'Go to this page', () => a.follow(p.el, link), 'outline sm'), s.ask && button('ask', 'Want something bigger? Ask for it', () => a.ask(p), 'outline sm')))
   }
 
   const looks = ({ marks, info }: Picked, open: boolean): V => {
@@ -190,12 +194,12 @@ export function views(m: Model, a: Acts): Kid[] {
     return h('details', { key: 'style', open, on: { toggle: a.sized } }, h('summary', { key: 'name' }, 'Style'), where && h('p', { class: 'hint' }, where), ...sets)
   }
 
-  const askBox = ({ about }: { about: string }): V => {
+  const askBox = ({ about, to }: { about: string; to?: Ask }): V => {
     const bad = !!m.note || m.nag
     return h('div', { key: 'askbox', class: 'float pop', role: 'dialog', 'aria-labelledby': 'box-h', 'aria-describedby': 'more' },
-      head(`Change ${about}`, a.close), soon(),
-      h('label', { key: 'ask' }, h('textarea', { key: 'area', id: 'f', value: m.draft, rows: 3, readOnly: m.busy, 'aria-label': 'What would you like?', placeholder: 'For example: show the newest ones first', 'aria-invalid': bad ? 'true' : undefined, 'aria-describedby': bad ? 'err' : undefined, on: { input: (el) => a.typed(undefined, el.value) } })),
-      more(`An AI makes the change in a copy, and you see it before anything is kept. It gets your words and the code, not what the page shows.${previews() ? '' : ' You can only see the result in Chrome or Edge, on a computer or an Android phone.'}`),
+      head(to ? 'Nearly, but…' : `Change ${about}`, a.close), soon(),
+      h('label', { key: 'ask' }, h('textarea', { key: 'area', id: 'f', value: m.draft, rows: 3, readOnly: m.busy, 'aria-label': to ? 'What should be different?' : 'What would you like?', placeholder: to ? 'For example: make it smaller' : 'For example: show the newest ones first', 'aria-invalid': bad ? 'true' : undefined, 'aria-describedby': bad ? 'err' : undefined, on: { input: (el) => a.typed(undefined, el.value) } })),
+      more(to ? `The AI goes on from its last result for “${to.text}”, and you look at the new one. You keep the last one until then.` : `An AI makes the change in a copy, and you see it before anything is kept. It gets your words and the code, not what the page shows.${previews() ? '' : ' You have to look at the result before you can add it, and this browser can’t show it. Chrome and Edge can, on a computer or an Android phone.'}`),
       ...foot('Ask', 'Asking…', a.request, 'You haven’t pressed Ask yet, so nobody has these words.'))
   }
 
@@ -231,14 +235,16 @@ export function views(m: Model, a: Acts): Kid[] {
     if (m.going.has(x.id)) return h('li', { key: x.id, class: 'item' }, h('span', { key: 'tick' }), h('p', { key: 'go', class: 'quiet' }, `Removed: ${x.text}`), button('putback', 'Put it back', () => a.putBack(x.id), 'sm outline', `Put it back: ${x.text}`))
     const remove = (word: string) => button('remove', word, () => a.remove(x.id), 'sm quiet', `${word}: ${x.text}`)
     const see = (cls: string) => away('try', a.look(x.id), 'Try it', `sm ${cls}`, `Try it: ${x.text}`)
-    const last = 'You can only see it in Chrome or Edge, on a computer or an Android phone.'
+    const nearly = () => button('reply', 'Nearly, but…', () => a.reply(x), 'outline sm', `Nearly, but… Ask for something different about: ${x.text}`)
+    const can = x.seen || previews()
+    const first = previews() ? 'Try it first. Then you can add it.' : 'You have to look at this before you can add it, and this browser can’t show it. Open the editor in Chrome or Edge, on a computer or an Android phone. It’s in your list there too.'
     const meta: Child[] = {
-      working: () => [h('p', { class: 'hint' }, 'Working on it. You can carry on.'), remove('Stop')],
-      ready: () => [x.note && h('p', { class: 'hint' }, x.note), !previews() && h('p', { key: 'where', class: 'hint' }, last), see('primary'), button('accept', 'Add to my changes', () => a.accept(x.id), 'outline sm', `Add to my changes: ${x.text}`), remove('Remove')],
-      kept: () => [h('p', { class: 'hint' }, 'You’ll see it here once it’s live.'), see('outline'), remove('Remove')],
+      working: () => [h('p', { class: 'hint' }, `Working on it. ${x.after ? 'You keep the last result until then.' : 'You can carry on.'}`), remove('Stop')],
+      ready: () => [x.note && h('p', { class: 'hint' }, x.note), !x.seen && h('p', { key: 'first', class: 'hint' }, first), previews() && see(x.seen ? 'outline' : 'primary'), can && button('accept', 'Add to my changes', () => a.accept(x.id), x.seen ? 'primary sm' : 'primary dim sm', `Add to my changes: ${x.text}`), x.seen && nearly(), remove('Remove')],
+      kept: () => [h('p', { class: 'hint' }, 'You’ll see it here once it’s live.'), previews() && see('outline'), nearly(), remove('Remove')],
       failed: () => [h('p', { class: 'hint err' }, `That didn’t work. ${x.note}`), remove('Remove')],
     }[x.step]()
-    return h('li', { key: x.id, class: 'item' }, x.step === 'kept' ? tick(x.id, x.text) : h('span', { key: 'tick', class: 'tick' }, icon('spark')), h('p', { key: 'go' }, x.text), h('div', { key: 'meta', class: 'meta' }, ...meta))
+    return h('li', { key: x.id, class: 'item' }, x.step === 'kept' ? tick(x.id, x.text) : h('span', { key: 'tick', class: 'tick' }, icon('spark')), h('p', { key: 'go' }, x.text, ...(x.replies ?? []).map((r) => h('span', { class: 'hint then' }, `Then: ${r}`))), h('div', { key: 'meta', class: 'meta' }, ...meta))
   }
 
   const sent = (x: State['sends'][number]): V => {

@@ -52,4 +52,4 @@ Any script on your app's page, yours or not, can do what the person there can do
 
 ## Requests to an AI agent
 
-The gate copies the release, starts the agent in that copy, out of reach of the gate's data and of your repo, and keeps only changes to source files. It builds them in another clean copy with no network. The result opens on a third address that can't reach anything but the gate, which reads your API for it with a read-only token. [Safety](safety.md#requests-to-an-ai-agent) has the details.
+The gate copies the release, starts the agent in that copy, out of reach of the gate's data and of your repo, and keeps only changes to source files. It builds them in another clean copy with no network. The result opens on a third address that can't reach anything but the gate, which reads your API for it with a read-only token. Only once the person has opened it there can they add it to their list. They can also reply that it's nearly right: the agent then goes on from that result, the whole of it is checked and built again, and the new result has to be looked at too. [Safety](safety.md#requests-to-an-ai-agent) has the details.

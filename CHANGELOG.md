@@ -5,6 +5,10 @@ Nothing has been released or published. This lists what's on the main branch.
 ## Unreleased
 
 ### Added
+- "Go to this page", to follow a link while editing.
+- "Nearly, but…", to ask an AI agent to go on from its last result.
+- A result of an AI agent can be added to the list only after it was looked at.
+- Sign-in with a company account, by OpenID Connect, for people on the list.
 - Local mode is tested on macOS.
 - An editor build of an app in a linked folder, such as `/tmp` on a Mac, is no longer empty.
 - The MIT license, and the notices of the packages that Proteus is built from.

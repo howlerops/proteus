@@ -17,6 +17,8 @@ let film: Buffer
 before(async () => {
   w = await world({ port: 4750 })
   film = randomBytes(9 * 1024 * 1024)
+  // No letters in it, or one time in a few hundred it would spell one of the signs by chance.
+  for (let i = 0; i < film.length; i++) film[i]! |= 0x80
   writeFileSync(join(w.site, 'film.mp4'), Buffer.concat([Buffer.from('\0\0\0\x20ftypisom', 'latin1'), film]))
   film = readFileSync(join(w.site, 'film.mp4'))
   for (const [root, name, said] of [[w.site, 'index.html', 'the shop desk'], [w.editor, 'index.html.editor', 'the shop desk /*__LE__*/']] as const) {

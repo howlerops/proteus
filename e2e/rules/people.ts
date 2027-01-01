@@ -9,10 +9,11 @@ export const web = join(import.meta.dirname, '../../examples/workshop/apps/web')
 export const manifest = JSON.parse(readFileSync(join(web, 'dist-live-edit.manifest.json'), 'utf8')) as { id: string; files: string[] }
 export const mark = (file: string, n: number) => `${manifest.files.findIndex((f) => f.endsWith(file))}.${n}`
 export const PAGE = { accept: 'text/html', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'none' }
+export const CHROME = { 'sec-ch-ua': '"Chromium";v="152"' }
 export const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
 export const INDEX = 'examples/workshop/apps/web/src/routes/index.tsx'
 
-export interface Ask { id: number; text: string; step: string; note: string; files: number; sent: string | null; seen: boolean }
+export interface Ask { id: number; text: string; step: string; note: string; files: number; sent: string | null; seen: boolean; replies: string[]; after: number | null }
 export interface Change { id: number; from: string; to: string; sent: string | null; clash: string | null; label?: string }
 export interface State { version: number; left: number; idle: number; changes: Change[]; asks: Ask[]; sends: { id: string; url: string | null; count: number; items: string[]; live: boolean; at: number }[]; looks: { name: string; options: { class: string }[] }[] }
 export interface Said { status: number; id: number; error?: string; state: State }
@@ -60,4 +61,18 @@ export async function editor(w: World, email = `e${people++}@example.com`) {
     }
   }
   return { email, gate, app, api, at, words, size, page, form, press, sendAll, ask }
+}
+
+/** Opens a request's preview as a current Chrome does, as far as `until`. */
+export async function look(w: World, e: { app: string }, id: number, until: 'page' | 'pass' | 'inside' = 'inside') {
+  const to = (await send(`${w.app}/__live/look/${id}`, { headers: { cookie: e.app } })).headers.location
+  const page = await send(`${w.app}${to}`, { headers: { ...PAGE, ...CHROME, cookie: e.app } })
+  if (until === 'page') return { page, at: to! }
+  const pass = /__enter\?pass=([^"]+)"/.exec(page.text)![1]
+  const into = await send(`${w.locked}/__enter?pass=${pass}`, { headers: { ...CHROME, 'sec-fetch-dest': 'iframe' } })
+  assert.equal(into.status, 303)
+  const cookie = into.headers['set-cookie']![0]!.split(';')[0]!
+  const inside = (path: string, dest = 'iframe') => send(`${w.locked}${path}`, { headers: { ...CHROME, 'sec-fetch-dest': dest, cookie } })
+  const first = until === 'inside' ? await inside(into.headers.location!.slice(w.locked.length)) : undefined
+  return { page, at: to!, into, inside, first }
 }

@@ -36,6 +36,8 @@
 | A blank page, signed in | The app didn't start. The browser's console says why. Often a variable is missing: see [Making the editor build](#making-the-editor-build) |
 | "The site was just updated" | The editor build was replaced. Restart the gate |
 | "That didn't go through" after Send | Nothing is lost. The gate's log has the reason, after `send failed:` |
+| "Nothing here", after signing in with a company account | The account isn't on the list, or the gate can't be sure whose it is. The log says which, after `was refused:` |
+| "That didn't work. Try again", on the sign-in page | The provider couldn't be reached, its answer wasn't right, or it took more than 10 minutes. The log says which |
 | "Nothing here" | The link was used, is older than 15 minutes, or you were signed out. Ask for a new one |
 | "This comes from your records" | The text isn't in the code. It's data from your API |
 | "This is in the code, but not where I can change it" | Code puts it together, or it's under a key that isn't on the list of [`words`](reference.md#proteusjson) |
@@ -48,6 +50,8 @@
 ## AI requests
 
 People see one plain sentence. The gate's log has the reason, with the build's last lines. "Your AI account needs signing in again" means running [`proteus-gate as`](reference.md#gate-commands) for that person.
+
+"Look at it first" means the result hasn't been opened with **Try it**. If the browser can't show it, as on an iPhone, open the editor in Chrome or Edge on a computer or an Android phone. The request is in the list there too.
 
 ## Still stuck
 

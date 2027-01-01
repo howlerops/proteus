@@ -3,6 +3,7 @@
 mod acp;
 mod ask;
 mod auth;
+mod company;
 mod confine;
 mod files;
 mod http;
@@ -34,6 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ask::Asks,
     auth::Auth,
+    company::Company,
     http::Gate,
     preview::Previews,
     repo::{Repo, Snapshot, on_disk, trouble},
@@ -54,7 +56,8 @@ enum Cmd {
     Serve(Box<Serve>),
     /// Try the editor on this machine only, with one sign-in link and no list of people. Nothing can be sent.
     Local(Box<Local>),
-    /// Let someone edit, and print their sign-in link. It works once, for 15 minutes.
+    /// Let someone edit, and print their sign-in link. It works once, for 15 minutes. With company accounts
+    /// there's no link: they sign in at the gate's address.
     Invite {
         /// The gate's data folder.
         #[arg(long)]
@@ -66,6 +69,10 @@ enum Cmd {
         /// How they're named in pull requests.
         #[arg(long)]
         name: String,
+        /// Their account's id at the provider, if it doesn't vouch for email addresses. The gate's log has it
+        /// once they've tried to sign in.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Stop someone editing, straight away.
     Remove {
@@ -208,6 +215,20 @@ struct Serve {
     /// Another address for GitHub's API.
     #[arg(long, default_value = "https://api.github.com")]
     github_api: String,
+    /// Let people sign in with their company account, by OpenID Connect, in place of links. This is the address
+    /// of the provider, as it writes it. Register GATE_ORIGIN/signin/back with it.
+    #[arg(long, requires_all = ["oidc_client", "oidc_secret_file"])]
+    oidc_issuer: Option<String>,
+    /// The client id that the provider gave the gate.
+    #[arg(long, requires = "oidc_issuer")]
+    oidc_client: Option<String>,
+    /// A file with the client secret.
+    #[arg(long, requires = "oidc_issuer")]
+    oidc_secret_file: Option<PathBuf>,
+    /// Something every ID token has to say, as name=value, such as hd=example.com. For a provider where people from
+    /// outside your company can have accounts too.
+    #[arg(long, requires = "oidc_issuer")]
+    oidc_claim: Vec<String>,
     /// Let people ask an AI agent for bigger changes, as this file sets out. Needs previews.
     #[arg(long)]
     ask: Option<PathBuf>,
@@ -261,10 +282,14 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
     match cmd {
         Cmd::Serve(s) => serve(*s)?,
         Cmd::Local(l) => local(*l)?,
-        Cmd::Invite { data, gate_origin, email, name } => {
+        Cmd::Invite { data, gate_origin, email, name, account } => {
             let auth = Auth::open(&data, "")?;
-            auth.add_person(&email, &name)?;
-            println!("{}/signin?token={}", gate_origin.trim_end_matches('/'), auth.invite(&email)?);
+            auth.add_person(&email, &name, account.as_deref())?;
+            let gate = gate_origin.trim_end_matches('/');
+            match auth.company() {
+                Some(_) => println!("{name} can sign in at {gate} with the company account of {}.", auth::address(&email)),
+                None => println!("{gate}/signin?token={}", auth.invite(&email)?),
+            }
         }
         Cmd::Remove { data, email } => {
             let auth = Auth::existing(&data, "")?;
@@ -466,11 +491,22 @@ fn serve(s: Serve) -> Result<()> {
         }
         _ => Host::None,
     };
+    let company = match (s.oidc_issuer, s.oidc_client, s.oidc_secret_file) {
+        (Some(issuer), Some(client), Some(secret)) => {
+            let must = s.oidc_claim.iter().map(|c| c.split_once('=').filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| (k.into(), v.into())));
+            let must = must.collect::<Option<_>>().context("--oidc-claim is name=value")?;
+            Some(Company::new(&issuer, client, secret, must, &gate_origin)?)
+        }
+        _ => None,
+    };
+    let mut auth = Auth::open(&s.common.data, &app_origin)?;
+    auth.sign_in_with(company.as_ref().map(Company::way))?;
     let target = Target { repo: Repo { dir: s.common.repo.clone() }, remote: s.remote, branch: s.branch, host };
     start(
         s.listen,
         Gate {
-            auth: Auth::open(&s.common.data, &app_origin)?,
+            auth,
+            company,
             store: Store(s.common.data.clone()),
             overlay: l.overlay,
             proxy: l.proxy,
@@ -505,7 +541,7 @@ fn local(l: Local) -> Result<()> {
     // Apart from any real list, so this person can never sign in there.
     let data = l.common.data.join("local");
     let auth = Auth::open(&data, &origin)?;
-    auth.add_person("you@localhost", "You")?;
+    auth.add_person("you@localhost", "You", None)?;
     let open = format!("Open {own}/signin?token={}\nOnly this machine can. The link works once, for 15 minutes.", auth.invite("you@localhost")?);
     start(
         SocketAddr::from(([127, 0, 0, 1], l.port)),
@@ -530,6 +566,7 @@ fn local(l: Local) -> Result<()> {
             local: true,
             previews: None,
             asks: None,
+            company: None,
             classes: loaded.classes,
             stale: loaded.stale,
             behind: Default::default(),

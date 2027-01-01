@@ -31,6 +31,7 @@ flate2 = "1"
 getrandom = "0.4"
 hmac = "0.13"
 http-body = "1"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 landlock = "0.4"
 seccompiler = "0.5"
 rustix = { version = "1", features = ["fs", "param", "process"] }

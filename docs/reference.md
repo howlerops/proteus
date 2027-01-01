@@ -53,7 +53,7 @@ Optional, at the root of the repo. The gate reads it from the deployed commit, s
 | --- | --- |
 | `local` | Try the editor on this machine only. Nothing can be sent |
 | `serve` | Serve the site to everyone and the editor to signed-in people |
-| `invite` `people` `remove` | Let someone edit, list who can, and end someone's access at once |
+| `invite` `people` `remove` | Let someone edit, list who can, and end someone's access at once. `invite --account <id>` names their company account, for a provider that doesn't verify addresses |
 | `trace <folder>` | Fails if there's any sign of the editor in a folder that's about to go online, or a script, style or page it can't read |
 | `probe` | Asks the live address for pages as an editor and then as a visitor. Fails if a visitor gets anything meant for the editor. `--route /page` adds a page, and `--through http://host:port` asks that server instead of looking the address up |
 | `check <base> <head>` | Says what kind of change `head` makes since it parted from `base`, as JSON. Exit code 0 for nothing, words or looks, 2 for anything more, 1 if it can't tell |
@@ -85,6 +85,8 @@ The flags above except `--port`, and:
 | `--remote` `--branch` | Where changes are sent, `origin` and `main` unless you say |
 | `--github owner/name` `--github-token-file` | Opens pull requests there. Without them, Send pushes a branch |
 | `--github-api` | Another address for GitHub's API |
+| `--oidc-issuer` `--oidc-client` `--oidc-secret-file` | Company accounts in place of links. Register `GATE_ORIGIN/signin/back` with the provider. All three go together |
+| `--oidc-claim <name=value>` | Something every company account has to say, such as `hd=example.com`. Text only, and not about the address. Can be given more than once, each about something else |
 | `--preview-origin` `--preview-api` `--preview-token-file` `--preview-path` | The locked preview: its address, the GraphQL endpoint it reads from, a read-only token for that, and the path your app uses for GraphQL |
 | `--ask` | The file below. Needs previews |
 
@@ -112,7 +114,7 @@ For [requests to an AI agent](serve.md#6-let-people-ask-an-ai-agent-for-more). I
 
 | | |
 | --- | --- |
-| Sign-in | A link works once, for 15 minutes. 2 hours on the site, 8 on the gate's page, 30 minutes without work. A new cookie every 5 minutes |
+| Sign-in | A link works once, for 15 minutes. 2 hours on the site, 8 on the gate's page, 30 minutes without work. A new cookie every 5 minutes. With company accounts, 2 hours on both, and 10 minutes to get through the provider's page |
 | One change | 2,000 characters |
 | One AI request | 2,000 characters asked, 40 files and 512 KB a file changed, 400 programs |
 | Previews | Two hours, for the person who asked |
@@ -125,7 +127,8 @@ Nobody but the gate's user can open what's in it. Back it up if people's unsent 
 
 | | |
 | --- | --- |
-| `people.json` | Who can edit |
+| `people.json` | Who can edit, and the company account each belongs to at each provider you've used |
+| `company` | The provider in use. Changing it signs everyone out |
 | `lists/` | Each person's changes |
 | `sessions/` `invites/` `epochs/` `key` | Sign-ins. Only hashes of cookies and links are kept |
 | `previews/` `ask/` | Previews, agents' home folders and copies of the code |

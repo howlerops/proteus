@@ -41,7 +41,7 @@ fieldset{margin:0 0 12px;padding:0}legend{padding:0;font-size:12px;color:var(--d
 .sheet .body{flex:1;overflow:auto;padding:6px 20px 20px;overscroll-behavior:contain}
 .sheet footer{padding:14px 20px max(14px,env(safe-area-inset-bottom));border-top-width:1px}.sheet footer .primary{width:100%;height:40px;margin-top:10px}
 .lead{padding:10px 0 4px}
-.go{display:block;width:calc(100% + 20px);margin:0 -10px;height:auto;min-height:36px;padding:8px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;font-weight:400}.go .hint{display:block}
+.go{display:block;width:calc(100% + 20px);margin:0 -10px;height:auto;min-height:36px;padding:8px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;font-weight:400}.go .hint,.then{display:block}
 .item{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:0 20px;padding:8px 0;border-top-width:1px;align-items:start;overflow-wrap:anywhere}.item:first-child{border-top-width:0}.item>p{padding:8px 0}
 .item>.sm{margin:2px -10px 0 -10px}.item .meta{grid-column:2/4;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:2px 0 8px}.meta p{flex-basis:100%}
 .tick{display:grid;place-items:center;width:36px;height:36px;margin:0 -8px;cursor:pointer}.tick input{appearance:auto;width:18px;height:18px;margin:0;accent-color:var(--primary)}

@@ -38,6 +38,14 @@ export function why(el: Element, t: TextState): string {
   return 'More than one place could set these words. A developer can change them.'
 }
 
+/** The link to another page of this site that something is, or is in. Taps don't follow links while editing. */
+export function linkOf(el: Element): HTMLAnchorElement | undefined {
+  const a = el.closest<HTMLAnchorElement>('a[href]')
+  if (!a || a.matches('[download]') || a.protocol !== location.protocol || a.origin !== location.origin || a.pathname.startsWith('/__live/')) return
+  // A link that leads to where they are is a button that only looks like one.
+  return a.pathname + a.search === location.pathname + location.search ? undefined : a
+}
+
 /** A page's address, in words, as the gate's Send page has it. One that holds no words is shown as it is. */
 export function pageName(route: string): string {
   const parts = route.split('/').filter(Boolean)

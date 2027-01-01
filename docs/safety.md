@@ -8,8 +8,8 @@ Four rules. Each fails closed: a mistake gives no editor, never one too many.
 
 1. **Off unless asked for twice.** A normal build holds nothing of the editor. An editor build needs both `--mode live-edit` and `PROTEUS_EDITOR_BUILD=yes`. With one missing or misspelled you get no editor build. A second copy of the plugin, source maps that something turns back on, or an output folder that could mix with the normal build stops it. Its pages are named so that a web server doesn't take them for pages, its scripts won't start without the gate, and `proteus-gate trace` fails a pipeline on any sign of it.
 2. **The gate decides, on every request.** Nothing in the page counts: no address, storage, script or plugin option. The build's own files, the person's changes and every edit need a session the gate issued, asked for by the page itself.
-3. **Named people only.** The list starts empty. Signing in lasts 2 hours on the site and 8 on the gate's own page, and both end after 30 minutes without work. While someone works, their cookie is swapped for a new one every 5 minutes. `proteus-gate remove` works on the next request, stops a Send that hasn't left yet, and takes the toolbar off an open page within a few seconds.
-4. **Everyone else gets what a missing file gives:** the same status, headers and body. The gate's own address does answer, and says "Nothing here" to anyone without a good link.
+3. **Named people only.** The list starts empty, and a company account alone opens nothing. Signing in lasts 2 hours on the site and 8 on the gate's own page, or 2 on both with company accounts, and both end after 30 minutes without work. While someone works, their cookie is swapped for a new one every 5 minutes. `proteus-gate remove` works on the next request, stops a Send that hasn't left yet, and takes the toolbar off an open page within a few seconds.
+4. **Everyone else gets what a missing file gives:** the same status, headers and body. The gate's own address does answer, and says "Nothing here" to anyone without a good link. With company accounts it shows a **Sign in** button to anyone, without saying what for. Pressing it leads to your provider's page, which usually names your company.
 
 ### Attacks run
 
@@ -19,6 +19,11 @@ By the author, and then by a separate reviewer who was given the code and the fo
 | --- | --- |
 | Cookies that are forged, cut, swapped between the two addresses, expired, idle, copied after sign-out, or made by a staging gate | No editor. Sessions are kept on the gate, so there's nothing to forge |
 | Sign-in links and passes used twice, late, after a removal, or from another site to sign a visitor in | Refused. *Got through at first:* an editor could sign a visitor in from a page of their own, and a pass outlived signing out |
+| Company sign-in answers that are forged, unsigned, signed with a key both sides know, old, from another provider, meant for another app, used twice, or given to another browser | Refused, and no session is made. The gate fetches the answer itself, and checks its signature, issuer, audience, age and one-time numbers. Answers from before the gate was restarted don't count either |
+| A stranger floods the company sign-in | The gate asks the provider at most 32 things at once, and at most 4 for one visitor. The site keeps going. *Got through at first:* requests that hung up didn't count, so 700 of them slowed the whole site to 7 seconds a page, and junk answers kept real people from signing in. Many visitors together can still do the latter |
+| A company account whose address isn't verified, or has another person's address | Refused. An account is tied to someone on the list at their first sign-in, and from then on, at that provider, the address counts for nothing. *Got through at first:* after a change of provider and back, someone else with the address could be tied in their place |
+| Words on the address that read like the gate's advice in its log | They are put in quotes and cut short. *Got through at first* |
+| Someone removed from the list but not at the company, or the other way round | Out at once, or within 2 hours, and no way back in |
 | Someone removed mid-session: open page, back button, held-open request, a Send under way | Ends at once. *Got through at first:* the held request, the Send, and a mistyped `remove` that said nothing |
 | A cookie copied off an editor's device | Whichever of the two moves on first, the other's copy is then an old one. When it comes back, that person is signed out everywhere and the log says so. The site's cookie can't press Send: that takes another one, on another site |
 | A shared cache, a cache that ignores its rules, and a site's own service worker | Editor answers are never to be kept, workers are cleared out, and a visitor who is sent an editor's page gets no toolbar. `probe` catches a cache that breaks the rules. *Got through at first:* the probe itself filled such a cache |
@@ -33,7 +38,7 @@ By the author, and then by a separate reviewer who was given the code and the fo
 ### What stays your job
 
 - **Your CDN or front server.** Proteus marks every editor answer `private, no-store`, and a CDN can be told to ignore that. Leave this site out of any "cache everything" rule, pass cookies and the `Host` and `Sec-Fetch-*` headers through, and run `proteus-gate probe` after each change there. If it fails, turn editing off and empty the cache.
-- **Your front server** has to add each visitor's address to `X-Forwarded-For`. Without it, or behind a CDN that hides visitors, many people share one visitor's limit.
+- **Your front server** has to add each visitor's address to `X-Forwarded-For`. If it passes on what visitors write there themselves, anyone can pretend to be many. Without the header, a front server on the gate's own machine leaves nobody limited, and one elsewhere, or a CDN that hides visitors, makes many people share one visitor's limit: then a stranger can keep everyone from signing in.
 - **Your pipeline.** Run `proteus-gate trace dist` on every build before it goes online, and set `PROTEUS_EDITOR_BUILD` only in the job that makes the editor build.
 - **Two unrelated domains** for the app and the gate. The gate refuses to start with two names under one.
 - **The devices editors use.** Someone who copies a cookie off an editor's device can use it until the editor's own browser next asks for something, which an open page does every half minute, once the cookie has been swapped. If the editor has stopped for the day, that can be up to 2 hours on the site, or 8 with the gate's cookie. Signing out ends it at once.
@@ -83,10 +88,11 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 | Its code attacks the machine while being built | The build runs in a clean copy, held the same way, with no network |
 | Its code sends out what the page shows | It opens only in the locked preview: a third site, a sandboxed frame, no sign-in, and a browser rule that allows no connection except to the gate. Links, forms, new windows, images, sockets, WebRTC, `preconnect` and `prefetch` were each tried, with control runs that show such attempts working outside the lock |
 | Its code changes data | The gate reads the API for it with a read-only token it never sees, and refuses anything but a single GraphQL query |
+| It's sent without anyone looking at it | The gate refuses to add a result to someone's list until its preview was opened, whatever the page says. Each reply makes a new result, which has to be opened too |
 | A reviewer mistakes it for a typo fix | The pull request and the commit say that an AI agent wrote it. `proteus-gate check` fails it if it changes more than words and approved styles. If it doesn't, `check` passes it, so don't merge on `check` alone |
 
-- The lock needs Chrome or Edge 152 or later. Other browsers are told so and shown nothing.
-- The pull request says whether the person opened the preview. A hostile script on your app's page could open it in a window and make that untrue.
+- The lock needs Chrome or Edge 152 or later. Other browsers, which includes every one on an iPhone, are told so and shown nothing. People there can ask, but not add the result.
+- That someone looked means that the preview was opened in a window, not that they understood it. A hostile script on your app's page could open one too.
 - The preview opens at the page the person asked from.
 - **The preview's token decides what an agent's code can show to the person looking.** Give it test data, or no more than every editor may see.
 - **The agent can reach the internet** on the ports you allow, and on the one for looking up names, since it has to reach its model. The code it was given could be sent there. It holds nothing else.
@@ -102,7 +108,7 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 - **A wrong but harmless-looking change.** Someone can type something untrue. That's what review is for.
 - **Strings your code also compares against.** If a listed key such as `label` is used in logic, changing it changes behaviour. Keep such keys off the `words` list.
 - **The gate's own host.** Whoever controls it can push branches with its token. Give its Git sign-in and its token access to one repo only.
-- **Signing in.** One-time links are only as private as the channel you send them through. The page shows whose link it is before it's used. Single sign-on isn't built yet.
+- **Signing in.** One-time links are only as private as the channel you send them through. The page shows whose link it is before it's used. With company accounts, the gate trusts what your provider says about who someone is, second factor included. If outsiders can have accounts there too, `--oidc-claim` has to tell them apart. Signing out of the gate doesn't sign anyone out at the provider, so on a shared computer they have to do that too.
 
 ## Reporting a problem
 

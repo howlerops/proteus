@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -28,6 +28,7 @@ use tower::ServiceExt;
 use crate::{
     ask::{self, Ask, Asks, Step},
     auth::{Auth, Door, IDLE_MINUTES, Person, now},
+    company::{self, Company},
     files::{self, Kind, Parts},
     origin,
     preview::{self, Previews},
@@ -64,6 +65,8 @@ pub struct Gate {
     pub app_csp: Option<String>,
     /// Local mode: reads the working folder, and can't send. Only ever set on a loopback address.
     pub local: bool,
+    /// People sign in with an account there. Without one, they get links.
+    pub company: Option<Company>,
     pub previews: Option<Previews>,
     pub asks: Option<Asks>,
     /// The approved styles this build has rules for. Nothing if the build doesn't say.
@@ -96,10 +99,13 @@ pub fn router(gate: G) -> Router {
     let own = Router::new()
         .route("/", get(home))
         .route("/signin", get(signin).post(signin_post))
+        .route("/signin/company", get(company_start))
+        .route("/signin/back", get(company_back))
         .route("/signout", post(signout))
         .route("/send", get(send_page).post(send_post))
-        .fallback(|| async { nothing() })
         .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css")], view::STYLE) }))
+        .fallback(|State(g): State<G>| async move { nothing(&g) })
+        .method_not_allowed_fallback(|State(g): State<G>| async move { nothing(&g) })
         .with_state(gate.clone());
     let locked = gate.previews.is_some().then(|| preview::router(gate.clone()));
     Router::new().fallback(move |req: Request| {
@@ -113,6 +119,8 @@ pub fn router(gate: G) -> Router {
                 let mut res = own.oneshot(req).await.into_response();
                 gate.turn(cookie, Door::Gate, &mut res);
                 let h = res.headers_mut();
+                // Says that there is something here after all.
+                h.remove(header::ALLOW);
                 let app = &gate.app_origin;
                 // Nothing runs here, nothing frames it, and its forms only post back to it or open the app.
                 let csp = format!("default-src 'none'; style-src 'self'; img-src data:; form-action 'self' {app}; base-uri 'none'; frame-ancestors 'none'");
@@ -147,6 +155,8 @@ const AHEAD: usize = 1024 * 1024;
 /// How many bodies may be on their way in, and how many requests one visitor may have under way.
 static ARRIVING: Semaphore = Semaphore::const_new(256);
 const EACH: usize = 32;
+/// And at a sign-in with a company account, which makes the gate ask the provider.
+const EACH_SIGNING_IN: usize = 4;
 /// How much of a body that's too big is read before giving up on it.
 const SPILL: usize = 64 * 1024 * 1024;
 
@@ -305,7 +315,8 @@ impl Gate {
             "asks": list.asks.iter().map(Ask::view).collect::<Vec<_>>(),
             "looks": self.looks(),
             "send": self.target.as_ref().map(|_| format!("{}/send", self.gate_origin)),
-            "home": self.gate_origin,
+            // With a company account, one press there starts the next two hours.
+            "home": if self.company.is_some() { format!("{}/signin/company", self.gate_origin) } else { self.gate_origin.clone() },
             "idle": IDLE_MINUTES * 60,
             "local": self.local,
             "stale": self.stale,
@@ -445,6 +456,8 @@ struct Added {
 #[derive(Deserialize)]
 struct Asked {
     text: String,
+    #[serde(default)]
+    after: Option<u32>,
     route: String,
     marks: Vec<String>,
     seen: Vec<String>,
@@ -564,6 +577,7 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
             run(Box::new(move |g, l| {
                 let r = ask::Request {
                     text: a.text,
+                    after: a.after,
                     route: route(&a.route),
                     marks: a.marks.into_iter().take(64).collect(),
                     seen: a.seen.into_iter().take(400).collect(),
@@ -582,6 +596,10 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
                 if accept {
                     if l.asks[i].step != Step::Ready {
                         return Ok(Err("That request isn't ready.".into()));
+                    }
+                    // The preview says so itself, and only when it's opened as a page of its own.
+                    if !l.asks[i].seen {
+                        return Ok(Err("Look at it first. Press Try it, and then you can add it.".into()));
                     }
                     l.asks[i].step = Step::Kept;
                 } else {
@@ -681,28 +699,48 @@ async fn site(g: G, req: Request, editing: bool) -> Reply {
 
 /// Who is asking, as far as that can be told. Something in front that ends https adds the visitor's
 /// address last, and anything before that is only what the visitor says. Without it, and from this
-/// machine, nobody knows.
+/// machine, nobody knows. What isn't an address at all is one visitor, whoever sent it.
 fn visitor(req: &Request) -> Option<String> {
     let from = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let told = req.headers().get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next()).map(str::trim);
-    match told.filter(|t| !t.is_empty()) {
-        Some(t) => Some(format!("{from:?} {t}")),
-        None => from.filter(|ip| !ip.is_loopback()).map(|ip| ip.to_string()),
+    match req.headers().get_all("x-forwarded-for").iter().next_back() {
+        Some(v) => {
+            let last = v.as_bytes().rsplit(|b| *b == b',').next().unwrap_or_default();
+            Some(format!("{from:?} {}", network(last).unwrap_or_default()))
+        }
+        None => from.filter(|ip| !ip.is_loopback()).map(household),
     }
 }
-/// One of this visitor's places. They wait for one like anyone else.
-async fn place(who: Option<String>) -> Option<Option<OwnedSemaphorePermit>> {
-    static ALL: Mutex<Option<HashMap<String, Arc<Semaphore>>>> = Mutex::new(None);
-    let Some(who) = who else { return Some(None) };
-    let own = {
-        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-        let all = all.get_or_insert_default();
-        if all.len() > 10_000 {
-            all.retain(|_, s| Arc::strong_count(s) > 1);
-        }
-        all.entry(who).or_insert_with(|| Arc::new(Semaphore::new(EACH))).clone()
-    };
-    tokio::time::timeout(Duration::from_secs(2), own.acquire_owned()).await.ok()?.ok().map(Some)
+/// The address in the last part of that header, with or without a port.
+fn network(part: &[u8]) -> Option<String> {
+    let t = std::str::from_utf8(part).ok()?.trim();
+    let ip = t.trim_start_matches('[').trim_end_matches(']').parse().or_else(|_| t.parse::<SocketAddr>().map(|a| a.ip()));
+    ip.ok().map(household)
+}
+/// With IPv6, one visitor has all the addresses that start the same way.
+fn household(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("{:x?}", &ip.segments()[..4]),
+    }
+}
+/// Places by visitor, so that one of them can't take everyone's.
+struct Places(Mutex<Option<HashMap<String, Arc<Semaphore>>>>);
+static PASSING: Places = Places(Mutex::new(None));
+static SIGNING_IN: Places = Places(Mutex::new(None));
+impl Places {
+    /// One of this visitor's places. They wait for one like anyone else.
+    async fn one(&self, who: Option<String>, each: usize) -> Option<Option<OwnedSemaphorePermit>> {
+        let Some(who) = who else { return Some(None) };
+        let own = {
+            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all.get_or_insert_default();
+            if all.len() > 10_000 {
+                all.retain(|_, s| Arc::strong_count(s) > 1);
+            }
+            all.entry(who).or_insert_with(|| Arc::new(Semaphore::new(each))).clone()
+        };
+        tokio::time::timeout(Duration::from_secs(2), own.acquire_owned()).await.ok()?.ok().map(Some)
+    }
 }
 
 /// A body, if it's no bigger than that. One that is gets read a while longer and thrown away, because a
@@ -742,7 +780,7 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     if climbs(parts.uri.path()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(own) = place(who).await else { return busy() };
+    let Some(own) = PASSING.one(who, EACH).await else { return busy() };
     // All of it first, because a slow visitor must not hold a place that others wait for.
     let body = if axum::body::HttpBody::is_end_stream(&body) {
         vec![]
@@ -772,8 +810,9 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     let Ok(out) = out.body(body) else { return StatusCode::BAD_REQUEST.into_response() };
     let Ok(Ok(turn)) = tokio::time::timeout(soon, BEHIND.acquire()).await else { return busy() };
     let answer = blocking(move || {
-        // Held for as long as this thread is, whether or not anyone still waits for it.
+        // Both held for as long as this thread is, whether or not anyone still waits for it.
         let _turn = turn;
+        let own = own;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -795,7 +834,7 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
             body.by_ref().take(AHEAD as u64).read_to_end(&mut first)?;
         }
         let more = live || first.len() == AHEAD;
-        Ok((head, first, more.then_some(body)))
+        Ok((head, first, more.then_some((body, own))))
     })
     .await;
     let (head, first, rest) = match answer {
@@ -807,7 +846,7 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     };
     let body = match rest {
         None => Body::from(first),
-        Some(rest) => {
+        Some((rest, own)) => {
             let Ok(Ok(long)) = tokio::time::timeout(soon, LONG.acquire()).await else { return busy() };
             Body::new(Parts::new(std::io::Cursor::new(first).chain(rest), None, (own, long)))
         }
@@ -824,7 +863,9 @@ fn without_ours(cookies: &str) -> String {
     cookies
         .split(';')
         .map(str::trim)
-        .filter(|c| !["live=", "live-gate=", "__Host-Http-live=", "__Host-Http-live-gate="].iter().any(|n| c.starts_with(n)))
+        .filter(|c| {
+            !["live=", "live-gate=", "live-trip=", "__Host-Http-live=", "__Host-Http-live-gate=", "__Host-Http-live-trip="].iter().any(|n| c.starts_with(n))
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -832,13 +873,15 @@ fn without_ours(cookies: &str) -> String {
 // ---- the gate's own address ----
 
 /// What anyone sees here without a good link. It doesn't say what this address is for.
-fn nothing() -> Response {
-    (StatusCode::NOT_FOUND, view::page("Nothing here", view::nothing())).into_response()
+fn nothing(g: &Gate) -> Response {
+    (StatusCode::NOT_FOUND, view::page("Nothing here", view::nothing(g.company.is_some()))).into_response()
 }
 
 async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
     let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
-    let Some(who) = g.who(&headers, Door::Gate) else { return Ok(nothing()) };
+    let Some(who) = g.who(&headers, Door::Gate) else {
+        return Ok(if g.company.is_some() { view::page("Sign in", view::company(None)).into_response() } else { nothing(&g) });
+    };
     let list = {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
@@ -852,10 +895,11 @@ struct Token {
     token: String,
 }
 /// Opening the link doesn't use it up, because mail scanners open links too. Pressing the button does.
-async fn signin(State(g): State<G>, Query(q): Query<Token>) -> Response {
+async fn signin(State(g): State<G>, uri: axum::http::Uri) -> Response {
+    let q = Query::<Token>::try_from_uri(&uri).map_or_else(|_| Token { token: String::new() }, |q| q.0);
     match g.auth.peek(&q.token) {
         Some(who) => view::page("Sign in", view::signin(&who, &q.token)).into_response(),
-        None => nothing(),
+        None => nothing(&g),
     }
 }
 async fn signin_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
@@ -863,11 +907,108 @@ async fn signin_post(State(g): State<G>, headers: HeaderMap, body: String) -> Re
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
     let token = body.strip_prefix("token=").unwrap_or("");
-    let Some(who) = g.auth.accept(token) else { return Ok(nothing()) };
+    let Some(who) = g.auth.accept(token) else { return Ok(nothing(&g)) };
     let (value, life) = g.auth.session(&who, Door::Gate)?;
     let mut res = Redirect::to("/").into_response();
     res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life))?);
     Ok(res)
+}
+
+fn trip_cookie(g: &Gate, value: &str, life: u64) -> Result<HeaderValue> {
+    let (name, secure) = if g.secure() { ("__Host-Http-live-trip", "; Secure") } else { ("live-trip", "") };
+    Ok(HeaderValue::from_str(&format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={life}{secure}"))?)
+}
+
+/// Off to the provider. What the browser has to bring back goes along in a cookie, so an answer that was
+/// meant for one browser is no good in another.
+async fn company_start(State(g): State<G>, req: Request) -> Reply {
+    let Some(company) = &g.company else { return Ok(nothing(&g)) };
+    let said = |r: Result<(String, company::Trip)>| r.inspect_err(|e| eprintln!("nobody can be sent to sign in with a company account: {e:#}")).ok();
+    let me = g.clone();
+    // Nearly always there is nobody to ask, so there is nothing to wait for.
+    let started = match company.start_now() {
+        Some(r) => Some(said(r)),
+        None => few_at_a_time(&STARTING, visitor(&req), move || Ok(me.company.as_ref().and_then(|c| said(c.start())))).await?,
+    };
+    let Some((to, trip)) = started.flatten() else { return Ok(again()) };
+    let mut res = (StatusCode::SEE_OTHER, [(header::LOCATION, HeaderValue::from_str(&to)?)]).into_response();
+    let value = g.auth.sign(&format!("trip\n{}", serde_json::to_string(&trip)?));
+    res.headers_mut().insert(header::SET_COOKIE, trip_cookie(&g, &value, company::MINUTES * 60)?);
+    Ok(res)
+}
+
+/// Back from the provider. Someone who isn't on the list sees what any stranger sees, and the log says why.
+async fn company_back(State(g): State<G>, req: Request) -> Reply {
+    if g.company.is_none() {
+        return Ok(nothing(&g));
+    }
+    let name = if g.secure() { "__Host-Http-live-trip=" } else { "live-trip=" };
+    let Ok(Query(back)) = Query::<company::Back>::try_from_uri(req.uri()) else { return Ok(again()) };
+    let cookies = req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
+    let trip: Option<company::Trip> =
+        cookies.filter_map(|c| c.trim().strip_prefix(name)).find_map(|v| serde_json::from_str(g.auth.unsign(v)?.strip_prefix("trip\n")?).ok());
+    let Some(trip) = trip else { return Ok(again()) };
+    if !trip.fits(&back) {
+        // The cookie may belong to a sign-in in another tab, so it stays.
+        // Anyone can cause this, and at no cost, so the log isn't theirs to fill.
+        static TOLD: Mutex<(u64, u32)> = Mutex::new((0, 0));
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        *told = if told.0 == now() / 60 { (told.0, told.1 + 1) } else { (now() / 60, 1) };
+        if told.1 <= 20 {
+            eprintln!("a sign-in with a company account didn't work: the answer belongs to another sign-in");
+        }
+        return Ok(again());
+    }
+    let me = g.clone();
+    let done = few_at_a_time(&COMING_BACK, visitor(&req), move || {
+        let who = match me.company.as_ref().expect("checked above").finish(&trip, &back) {
+            Ok(who) => who,
+            Err(e) => {
+                eprintln!("a sign-in with a company account didn't work: {e:#}");
+                return Ok(None);
+            }
+        };
+        Ok(Some(match me.auth.known_as(&who) {
+            Ok(p) => Some(me.auth.session(&p, Door::Gate)?),
+            Err(e) => {
+                eprintln!("a sign-in with a company account was refused: {e:#}");
+                None
+            }
+        }))
+    });
+    let mut res = match done.await?.flatten() {
+        None => again(),
+        Some(None) => nothing(&g),
+        Some(Some((value, life))) => {
+            let mut res = Redirect::to("/").into_response();
+            res.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&g.set_cookie(Door::Gate, &value, life))?);
+            res
+        }
+    };
+    res.headers_mut().append(header::SET_COOKIE, trip_cookie(&g, "", 0)?);
+    Ok(res)
+}
+fn again() -> Response {
+    view::page("Sign in", view::company(Some("That didn't work. Try again."))).into_response()
+}
+/// Strangers can get this far, so they can't make the gate ask the provider more than a few things at once.
+/// The two steps don't share places: a provider that is slow with one holds up nobody at the other.
+static STARTING: Semaphore = Semaphore::const_new(4);
+static COMING_BACK: Semaphore = Semaphore::const_new(32);
+async fn few_at_a_time<T: Send + 'static>(
+    places: &'static Semaphore,
+    who: Option<String>,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
+    let Some(own) = SIGNING_IN.one(who, EACH_SIGNING_IN).await else { return Ok(None) };
+    let Ok(Ok(all)) = tokio::time::timeout(Duration::from_secs(5), places.acquire()).await else { return Ok(None) };
+    // Held for as long as the thread is, also when whoever asked has hung up.
+    blocking(move || {
+        let _held = (own, all);
+        f()
+    })
+    .await
+    .map(Some)
 }
 
 /// Signs out everywhere: this device, any other, and any copy of a cookie.
@@ -893,7 +1034,8 @@ fn numbers(s: &str) -> Vec<u32> {
     s.split(',').filter_map(|n| n.parse().ok()).collect()
 }
 
-async fn send_page(State(g): State<G>, Query(q): Query<Pick>, headers: HeaderMap) -> Reply {
+async fn send_page(State(g): State<G>, uri: axum::http::Uri, headers: HeaderMap) -> Reply {
+    let q = Query::<Pick>::try_from_uri(&uri).map_or(Pick { pick: None }, |q| q.0);
     let Some(who) = g.who(&headers, Door::Gate) else { return Ok(Redirect::to("/").into_response()) };
     let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
     review(g, who, cookie, q.pick.as_deref().map(numbers), None).await
@@ -904,7 +1046,7 @@ async fn review(g: G, who: Person, cookie: String, pick: Option<Vec<u32>>, note:
     let app = g.app_origin.clone();
     let (list, views) = blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?;
     let open: Vec<_> = views.into_iter().filter(|v| v.sent.is_none()).collect();
-    let asks: Vec<_> = list.asks.iter().filter(|a| a.step == Step::Kept && a.sent.is_none()).collect();
+    let asks: Vec<_> = list.asks.iter().filter(|a| a.to_go()).collect();
     let title = if note.is_some() { "Error: Send your changes" } else { "Send your changes" };
     Ok(view::page(title, view::send(&open, &asks, pick.as_deref(), list.set.version, &token, &app, note.as_deref())).into_response())
 }
@@ -939,7 +1081,7 @@ fn deliver(g: &Gate, who: &Person, pick: &[u32], version: u64, cookie: &str) -> 
             c.sent = Some(done.id.clone());
         }
         let mut asks = vec![];
-        for a in list.asks.iter().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()) {
+        for a in list.asks.iter().filter(|a| pick.contains(&a.id) && a.to_go()) {
             asks.push(a.text.clone());
             if let Some(a) = l.asks.iter_mut().find(|x| x.id == a.id) {
                 a.sent = Some(done.id.clone());
@@ -982,7 +1124,7 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
             let (title, body) = view::sent(n, asks, &done, &g.app_origin);
             Ok(view::page(title, body).into_response())
         }
-        _ if !g.auth.still(&cookie, Door::Gate) => Ok(nothing()),
+        _ if !g.auth.still(&cookie, Door::Gate) => Ok(nothing(&g)),
         Ok(Err(stop)) => review(g, who, cookie, Some(pick), Some(stop.0)).await,
         Err(e) => {
             eprintln!("send failed: {e:#}");

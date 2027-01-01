@@ -13,7 +13,7 @@ use proteus_core::{Change, ChangeSet, Edit, Files, Level, Policy, Rendered, Stat
 use serde_json::{Value, json};
 
 use crate::{
-    ask::{Ask, Step, apply},
+    ask::{Ask, apply},
     auth::{Person, random},
     repo::{Repo, Snapshot, Step as Commit, trouble},
     store::{Left, List, branch},
@@ -87,7 +87,7 @@ impl Target {
     ) -> Result<Done> {
         let mut set = list.set.clone();
         set.changes.retain(|c| pick.contains(&c.id) && c.sent.is_none());
-        let asks: Vec<&Ask> = list.asks.iter().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()).collect();
+        let asks: Vec<&Ask> = list.asks.iter().filter(|a| pick.contains(&a.id) && a.to_go()).collect();
         ensure!(!set.changes.is_empty() || !asks.is_empty(), Stop("Pick at least one change to send.".into()));
         ensure!(
             set.changes.iter().all(|c| c.status == Status::Ready),
@@ -140,7 +140,8 @@ impl Target {
                 continue;
             }
             now.extend(files.clone());
-            let message = inert(&format!("{}\n\nAsked for on {} with Proteus. An AI agent wrote this change.\n", short(&a.text), line(&a.route)));
+            let then: String = a.replies.iter().map(|r| format!("Then: {}\n", line(r))).collect();
+            let message = inert(&format!("{}\n\n{then}Asked for on {} with Proteus. An AI agent wrote this change.\n", short(&a.text), line(&a.route)));
             steps.push(Commit { files, message });
         }
         ensure!(!steps.is_empty(), Stop(ALREADY.into()));
@@ -302,8 +303,8 @@ fn body(views: &[View], asks: &[&Ask], who: &Person) -> String {
     if !asks.is_empty() {
         out.push_str(&format!("{who} asked for this on the live page, and **an AI agent wrote the code**. Nobody has read the code yet.\n\n"));
         for a in asks {
-            let seen = if a.seen { "They looked at the result in a locked preview" } else { "**Nobody has looked at the result yet**" };
-            out.push_str(&format!("- On {}: {}. {seen}.\n", code_span(&a.route), code_span(&a.text)));
+            let then: String = a.replies.iter().map(|r| format!(", then {}", code_span(r))).collect();
+            out.push_str(&format!("- On {}: {}{then}. They looked at the result in a locked preview.\n", code_span(&a.route), code_span(&a.text)));
             for p in &a.pieces {
                 let what = match (&p.before, &p.after) {
                     (None, _) => "New file",

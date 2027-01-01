@@ -346,7 +346,7 @@ Object.defineProperty(document, 'activeElement', {
 /** What became of the page. */
 export const page = { reloads: 0, pushed: [] as string[] }
 const store = new Map<string, string>()
-export const location: Any = { pathname: '/', reload: () => void page.reloads++ }
+export const location: Any = { pathname: '/', search: '', origin: 'http://app', assign: (to: string) => page.pushed.push(`load ${to}`), reload: () => void page.reloads++ }
 Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36' }, configurable: true, writable: true })
 Object.assign(globalThis, {
   document, location, innerWidth: 1280, innerHeight: 720, visualViewport: null,

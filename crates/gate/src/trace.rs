@@ -334,7 +334,7 @@ pub fn probe(auth: &Auth, app: &str, through: Option<&str>, routes: &[String]) -
         }
     }
     let email = format!("probe-{}@localhost", random()[..12].replace(['-', '_'], "x").to_lowercase());
-    auth.add_person(&email, "Probe")?;
+    auth.add_person(&email, "Probe", None)?;
     let made_up = Nobody(auth, email);
     let who = auth.person(&made_up.1).context("just added")?;
     let (cookie, _) = auth.session(&who, Door::App)?;

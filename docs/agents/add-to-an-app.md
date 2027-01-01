@@ -150,6 +150,7 @@ Tell the person, in plain words:
 - that nothing can be sent and only this machine can open it,
 - what to try: a heading, a button, a menu item, a table header, something from a record, and something in each workspace package,
 - that **Changes** counts the labels found, and **Copy results** copies numbers only,
+- that a tap on a link selects it, and **Go to this page** follows it,
 - how to start it again, for a new link or after the code changes: the exact commands from steps 3 and 4, with the one for the test API, and the process ids to stop,
 - what you changed: the dev dependency and the lockfile, the line in the Vite config, the line in `.gitignore`, and any `sources`, `.env.live-edit` or analytics line,
 - what you couldn't check, such as how it looks in a browser.

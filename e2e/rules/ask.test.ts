@@ -7,11 +7,12 @@ import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { confines, gateBinary, type World, world } from '../fixture.ts'
 import { send, signIn } from './client.ts'
+import { look } from './people.ts'
 
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
 const manifest = JSON.parse(readFileSync(join(import.meta.dirname, '../../examples/workshop/apps/web/dist-live-edit.manifest.json'), 'utf8')) as { id: string; files: string[] }
 const mark = (file: string, n: number) => `${manifest.files.findIndex((f) => f.endsWith(file))}.${n}`
-interface Ask { id: number; text: string; step: string; note: string; files: number; sent: string | null }
+interface Ask { id: number; text: string; step: string; note: string; files: number; sent: string | null; seen: boolean; replies: string[]; after: number | null }
 
 let w: World
 before(async () => void (w = await world({ port: 4730 })))
@@ -61,6 +62,62 @@ test('a change is built and waits for the person to look', async () => {
   assert.equal((await e.ask('add a file')).step, 'ready')
   const b = await e.ask('break it first')
   assert.deepEqual([b.step, b.note], ['ready', 'Done, after 2 tries.'])
+})
+
+test('a reply goes on from the last result, and takes its place once it’s ready', async () => {
+  const e = await editor()
+  const asks = async () => (await e.api('state')).state.asks.map((x) => [x.id, x.step, x.text, x.replies, x.seen])
+  await e.words('Todays jobs', "Today's jobs")
+  const a = await e.ask('show how late')
+  await look(w, e, a.id)
+  await e.api('accept', { id: a.id })
+  // One that fails, or does nothing, leaves the last result where it was.
+  for (const [text, why] of [['and ruin it', /couldn't get this to work/], ['leave it alone', /fine as it is/]] as const) {
+    const no = await e.ask(text, { after: a.id })
+    assert.deepEqual([no.step, no.files, no.after], ['failed', 0, a.id], text)
+    assert.match(no.note, why)
+    await e.api('drop', { id: no.id })
+  }
+  assert.deepEqual(await asks(), [[a.id, 'kept', 'show how late', [], true]])
+  const b = await e.ask('say it shorter', { after: a.id, route: '/customers' })
+  assert.deepEqual([b.step, b.files, b.note], ['ready', 1, 'It now only says to call.'])
+  // It's a new result, so they have to look again. The old one can't be opened, kept or replied to.
+  assert.deepEqual(await asks(), [[b.id, 'ready', 'show how late', ['say it shorter'], false]])
+  assert.equal((await send(`${w.app}/__live/look/${a.id}`, { headers: { cookie: e.app } })).status, 404)
+  for (const after of [a.id, 99]) assert.match((await e.start('say it shorter', { after })).error!, /isn't in your list any more/)
+  assert.match((await e.api('accept', { id: b.id })).error!, /Look at it first/)
+  // The agent hears what was said before, what it's replying to, and nothing the page shows.
+  const c = await e.ask('read me all of it', { after: b.id })
+  for (const part of [/asked for first[^]*show how late[^]*first result:[^]*say it shorter[^]*different:[^]*read me all of it/, /- examples\/workshop\/apps\/web\/src\/features\/job-row\.tsx/]) assert.match(c.note, part)
+  assert.doesNotMatch(c.note, /Ines|a\d+@example/)
+  // Someone else's result is no use to anyone.
+  const other = await editor()
+  assert.ok((await other.start('say it shorter', { after: b.id })).error)
+  await look(w, e, b.id)
+  assert.equal((await e.api('accept', { id: b.id })).status, 200)
+  const page = await send(`${w.gate}/send`, { headers: { accept: 'text/html', cookie: e.gate } })
+  assert.match(page.text, /show how late<\/ins>.*Then: say it shorter/)
+  const f = Object.fromEntries([...page.text.matchAll(/name="(token|version)" value="([^"]*)"/g)].map((m) => [m[1], m[2]]))
+  await send(`${w.gate}/send`, { method: 'POST', headers: { ...FORM, origin: w.gate, cookie: e.gate }, body: `pick=${b.id}&token=${f.token}&version=${f.version}` })
+  const pr = w.pulls.at(-1)!
+  assert.match(pr.body, /`show how late`, then `say it shorter`\. They looked at the result/)
+  // One commit, with the whole of it.
+  assert.deepEqual(w.git('log', '--format=%s', `main..${pr.head}`).split('\n'), ['show how late'])
+  const text = w.git('show', `${pr.head}:examples/workshop/apps/web/src/features/job-row.tsx`)
+  assert.ok(text.includes('(call)') && !text.includes('(call them)'))
+})
+
+test('a reply can undo the whole of it, and the limits hold for both together', async () => {
+  const e = await editor()
+  const a = await e.ask('show how late')
+  const none = await e.ask('put it back', { after: a.id })
+  assert.deepEqual([none.step, none.note], ['failed', 'It is as it was.'])
+  const b = await e.ask('change the settings', { after: a.id })
+  assert.deepEqual([b.step, b.files], ['failed', 0])
+  assert.match(b.note, /needs a developer/)
+  const forty = await e.ask('forty files')
+  const more = await e.ask('add a file', { after: forty.id })
+  assert.deepEqual([more.step, more.note], ['failed', 'That was too big for one go. Ask for a smaller part.'])
 })
 
 test('anything outside the app’s own code is refused, and nothing of it is kept', async () => {
@@ -218,6 +275,7 @@ test('kept requests go with the next Send, on top of words changed before and af
   const e = await editor()
   await e.words('Todays jobs', "Today's jobs")
   const a = await e.ask('add a file')
+  await look(w, e, a.id)
   assert.equal((await e.api('accept', { id: a.id })).status, 200)
   await e.words("Today's jobs", 'Jobs for today')
   // A developer changes another part of the same file in the meantime.
@@ -246,7 +304,8 @@ test('kept requests go with the next Send, on top of words changed before and af
 test('a request that no longer fits is flagged, not forced', async () => {
   const e = await editor()
   const a = await e.ask('add a file')
-  await e.api('accept', { id: a.id })
+  await look(w, e, a.id)
+  assert.equal((await e.api('accept', { id: a.id })).status, 200)
   w.develop('examples/workshop/apps/web/src/routes/index.tsx', (t) => t.replace("import { JobRow } from '../features/job-row.tsx'", "import { JobRow } from '../features/job-row.tsx' // moved"))
   const page = await send(`${w.gate}/send`, { headers: { accept: 'text/html', cookie: e.gate } })
   const f = Object.fromEntries([...page.text.matchAll(/name="(token|version)" value="([^"]*)"/g)].map((m) => [m[1], m[2]]))

@@ -64,7 +64,7 @@ export async function open(options: { state?: Partial<State>; texts?: (text: str
     undo: (id) => answer('undo', () => ((s.changes = s.changes.filter((c) => c.id !== id)), s.version++, s)),
     keep: (id) => answer('keep', () => ((s.changes.find((c) => c.id === id)!.clash = null), s)),
     back: (id) => answer('back', () => ((s.changes = s.changes.filter((c) => c.id !== id)), s)),
-    ask: (text) => answer('ask', () => (s.asks!.push(request({ text })), s)),
+    ask: (text, _r, _m, _s, after) => answer(after ? `ask after ${after}` : 'ask', () => (s.asks!.push(request({ text, after })), s)),
     accept: (id) => answer('accept', () => ((s.asks!.find((a) => a.id === id)!.step = 'kept'), s)),
     drop: (id) => answer('drop', () => ((s.asks = s.asks!.filter((a) => a.id !== id)), s)),
     look: (id) => `/look/${id}`,

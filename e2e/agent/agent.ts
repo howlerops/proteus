@@ -35,6 +35,15 @@ async function may(client: Client, sessionId: string, kind: acp.ToolKind, title:
 
 /** What to do for each request, and what to say about it. */
 const jobs: Record<string, (c: { client: Client; sessionId: string; text: string; signal: AbortSignal }) => Promise<string>> = {
+  // Replies to an earlier result.
+  'say it shorter': async () => {
+    swap(row, '(call them)', '(call)')
+    return 'It now only says to call.'
+  },
+  'leave it alone': async () => 'I think it is fine as it is.',
+  'put it back': async () => (swap(row, '{late && <strong> (call them)</strong>}', ''), 'It is as it was.'),
+  'read me all of it': async ({ text }) => text,
+  'and ruin it': async () => (writeFileSync(join(cwd, page), `not code at all, try ${turns} <`), 'Done.'),
   'show how late': async ({ client, sessionId }) => {
     if ((await may(client, sessionId, 'edit', 'Edit the job row')) !== 'yes') return 'I was not allowed to.'
     swap(row, '{job.bike}, {job.work}', "{job.bike}, {job.work}{late && <strong> (call them)</strong>}")
@@ -138,7 +147,9 @@ acp
   .onRequest('session/prompt', async ({ params, client, signal }) => {
     turns++
     const text = params.prompt.map((p) => (p.type === 'text' ? p.text : '')).join('')
-    asked ??= Object.keys(jobs).find((k) => text.includes(k))
+    // The last one named: a reply comes after all that was said before it.
+    const at = (k: string) => text.lastIndexOf(k)
+    asked ??= Object.keys(jobs).filter((k) => at(k) >= 0).sort((a, b) => at(b) - at(a))[0]
     const say = (t: string) => client.notify('session/update', { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } } })
     await say('Let me look. ')
     await client.notify('session/update', { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'c1', title: 'Read', kind: 'read', status: 'completed' } })

@@ -9,7 +9,7 @@ Proteus lets people who don't code edit a running Vite and React app and send th
 | Path | What it is | Start reading at |
 | --- | --- | --- |
 | `crates/core` | Finds, checks, applies and compiles edits. Pure functions of source text | `scan.rs`, `edit.rs`, `classify.rs`, `changes.rs` |
-| `crates/gate` | The server and every command | `main.rs`, `http.rs`, `auth.rs`, `send.rs` |
+| `crates/gate` | The server and every command | `main.rs`, `http.rs`, `auth.rs`, `company.rs`, `send.rs` |
 | `packages/vite` | The plugin. `core.wasm` is the same core, built by `pnpm build` | `src/index.ts`, `runtime.js` |
 | `packages/overlay` | The toolbar | `src/overlay.ts`, `src/views.ts`, `src/types.ts` |
 | `examples/workshop` | The sample app. Its spelling mistakes are there on purpose | `apps/web/src` |
@@ -61,7 +61,7 @@ The files named are where to look and what to run. Tests can't catch everything 
 3. **The gate decides, on every request.** Nothing in the page, its address, its storage or a script may count. `e2e/rules/gate.test.ts`, `e2e/tests/rules.spec.ts`
 4. **Everyone else gets what a missing file gives:** same status, headers and body. An error message, a redirect or a special header is a leak. `gate.test.ts`
 5. **Editor answers are never cached** and never share a validator or a cache key with the site's. `files.test.ts`
-6. **Access ends at once.** Check the session again after anything slow, and just before anything leaves. `gate.test.ts`, `more.test.ts`
+6. **Access ends at once,** and only the gate's list gives it. A company account says who someone is, never that they may edit. Check the session again after anything slow, and just before anything leaves. `gate.test.ts`, `more.test.ts`, `company.test.ts`
 7. **An edit changes one string or one approved class and nothing else.** `classify` compares before and after without trusting the edit. Don't route around it. `crates/core/tests/check.rs`
 8. **Never guess a place.** If two fit, say so. After a release, if it isn't certain, flag it. A wrong button label is worse than a refused change. `words.rs` and `moves.rs` in `crates/core/tests`, `edits.test.ts`
 9. **Send stays on the gate's own address,** with no scripts and no framing. The app's page may only change that person's private list and ask the AI agent. `gate.test.ts`, `more.test.ts`, `e2e/tests/rules.spec.ts`
@@ -99,4 +99,4 @@ Also:
 
 ## Needs a person
 
-Ask before you: loosen anything under "What must never break", publish a package, make a release, change the license or accept a new one in `scripts/notices.mjs`, deploy the gate anywhere, use a real token or a real AI model, add a dependency that runs code at install time, or decide whether a change may merge without review.
+Ask before you: loosen anything under "What must never break", publish a package, make a release, change the license or accept a new one in `scripts/notices.mjs`, deploy the gate anywhere, use a real token, a real sign-in provider or a real AI model, add a dependency that runs code at install time, or decide whether a change may merge without review.

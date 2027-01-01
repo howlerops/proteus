@@ -33,7 +33,7 @@ export function http(runtime: Runtime): Transport {
     undo: async (id) => (await ask<{ state: State }>('undo', { id })).state,
     keep: async (id) => (await ask<{ state: State }>('keep', { id })).state,
     back: async (id) => (await ask<{ state: State }>('back', { id })).state,
-    ask: async (text, route, marks, seen) => (await ask<{ state: State }>('ask', { text, route, marks, seen })).state,
+    ask: async (text, route, marks, seen, after) => (await ask<{ state: State }>('ask', { text, route, marks, seen, after })).state,
     accept: async (id) => (await ask<{ state: State }>('accept', { id })).state,
     drop: async (id) => (await ask<{ state: State }>('drop', { id })).state,
     look: (id) => `${base}look/${id}`,

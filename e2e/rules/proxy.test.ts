@@ -96,6 +96,18 @@ test('one visitor can’t take every place', async () => {
   assert.equal((await quick(() => ask('/api/y', from(1)))).text, 'small')
 })
 
+test('nor by hanging up each time', async () => {
+  for (let i = 0; i < 80; i++) {
+    const s = stuck('GET /api/wait HTTP/1.1')
+    s.write('x-forwarded-for: 192.0.2.3\r\n\r\n')
+    setTimeout(() => s.destroy(), 20)
+  }
+  await new Promise((ok) => setTimeout(ok, 500))
+  assert.ok(waiting.length > 0 && waiting.length <= 32, `${waiting.length} at once`)
+  assert.equal((await quick(() => ask('/api/y', from(4)))).text, 'small')
+  for (let i = 0; i < 40 && waiting.length; i++) (waiting.splice(0).forEach((r) => r.end('late')), await new Promise((ok) => setTimeout(ok, 50)))
+})
+
 test('long answers arrive whole, and events as they happen', async () => {
   const got = await new Promise<Buffer>((ok, fail) => {
     http.get({ host: '127.0.0.1', port: 4775, path: '/api/big', headers: { host: w.app.slice(7) }, agent: false }, async (res) => {

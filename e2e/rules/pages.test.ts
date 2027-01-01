@@ -7,11 +7,10 @@ import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { type World, world } from '../fixture.ts'
 import { ageSessions, type Answer, send } from './client.ts'
-import { editor, FORM, INDEX, mark, PAGE } from './people.ts'
+import { CHROME, editor, FORM, INDEX, look as open, mark, PAGE } from './people.ts'
 
 const root = join(import.meta.dirname, '../..')
 const BIKES = 'Bikes in the workshop, and who is waiting for them.'
-const CHROME = { 'sec-ch-ua': '"Chromium";v="152"' }
 const NASTY = '</title></h1><script>alert(1)</script><img src=x onerror=alert(1)>"\' `@someone` | [x](https://evil.example)'
 let w: World
 before(async () => void (w = await world({ port: 4790, ask: { build: [process.execPath, join(root, 'e2e/agent/build.ts')] } })))
@@ -25,22 +24,11 @@ const branches = () => w.git('for-each-ref', '--format=%(refname) %(objectname)'
 const kept = async (e: Editor, text: string, more: object = {}) => {
   const a = await e.ask(text, more)
   assert.equal(a.step, 'ready', a.note)
+  await look(e, a.id)
   assert.equal((await e.api('accept', { id: a.id })).status, 200)
   return a
 }
-/** Opens a request's preview as a current Chrome does, as far as `until`. */
-async function look(e: Editor, id: number, until: 'page' | 'pass' | 'inside' = 'inside') {
-  const to = (await send(`${w.app}/__live/look/${id}`, { headers: { cookie: e.app } })).headers.location
-  const page = await send(`${w.app}${to}`, { headers: { ...PAGE, ...CHROME, cookie: e.app } })
-  if (until === 'page') return { page, at: to! }
-  const pass = /__enter\?pass=([^"]+)"/.exec(page.text)![1]
-  const into = await send(`${w.locked}/__enter?pass=${pass}`, { headers: { ...CHROME, 'sec-fetch-dest': 'iframe' } })
-  assert.equal(into.status, 303)
-  const cookie = into.headers['set-cookie']![0]!.split(';')[0]!
-  const inside = (path: string, dest = 'iframe') => send(`${w.locked}${path}`, { headers: { ...CHROME, 'sec-fetch-dest': dest, cookie } })
-  const first = until === 'inside' ? await inside(into.headers.location!.slice(w.locked.length)) : undefined
-  return { page, at: to!, into, inside, first }
-}
+const look = (e: Editor, id: number, until?: 'page' | 'pass') => open(w, e, id, until)
 
 test('something sent can be taken off the list, its words changed again, and the request is left alone', async () => {
   const e = await editor(w)
@@ -151,12 +139,29 @@ test('a list from before any of this still opens', async () => {
   assert.equal((await e.api('back', { id: asked.id })).status, 200)
 })
 
-test('the reviewer is told whether anyone looked', async () => {
+test('a result that an older gate let in without a look has to be looked at now, and isn’t sent before', async () => {
   const e = await editor(w)
-  const [a, b] = [await kept(e, 'forty files one'), await kept(e, 'a build that two')]
+  await e.words('Todays jobs', 'Jobs')
+  const a = await kept(e, 'forty files')
+  const list = JSON.parse(readFileSync(listOf(e), 'utf8'))
+  list.asks[0].seen = false
+  writeFileSync(listOf(e), JSON.stringify(list))
+  assert.doesNotMatch((await e.page()).text, /forty files/)
+  const f = e.form(await e.page())
+  assert.match((await e.press(`pick=${a.id}&${f}`)).text, /<h1>Sent/)
+  assert.doesNotMatch(w.pulls.at(-1)!.body, /forty files|AI/)
+  assert.deepEqual((await e.api('state')).state.asks.map((x) => [x.step, x.sent]), [['ready', null]])
+})
+
+test('a request can be added once they looked at the result, and nothing else counts as looking', async () => {
+  const e = await editor(w)
+  const [a, b] = [await e.ask('forty files one'), await e.ask('a build that two')]
   const seen = async () => (await e.api('state')).state.asks.map((x) => x.seen)
-  assert.deepEqual(await seen(), [false, false])
-  assert.match(words((await e.page()).text), /a build that two Home page You haven't opened the result yet/)
+  const refused = async (id: number) => {
+    const r = await e.api('accept', { id })
+    assert.deepEqual([r.status, r.error], [409, 'Look at it first. Press Try it, and then you can add it.'])
+  }
+  await refused(a.id)
   // The way there doesn't count, nor a browser that shows nothing, nor a script that fetches it.
   const { at } = await look(e, a.id, 'page')
   assert.match((await send(`${w.app}${at}`, { headers: { ...PAGE, 'sec-ch-ua': '"Firefox";v="160"', cookie: e.app } })).text, /You can only see this in Chrome/)
@@ -169,17 +174,22 @@ test('the reviewer is told whether anyone looked', async () => {
   assert.equal((await inside!('/', 'document')).status, 403)
   const version = (await e.api('state')).state.version
   assert.deepEqual(await seen(), [false, false])
+  await refused(a.id)
   assert.equal((await inside!('/')).status, 200)
   assert.deepEqual(await seen(), [true, false])
   // Looking changes nothing that is about to be sent, so an open Send page still works.
   assert.equal((await e.api('state')).state.version, version)
-  await e.sendAll()
-  const { body } = w.pulls.at(-1)!
-  assert.match(body, /`forty files one`\. They looked at the result in a locked preview\./)
-  assert.match(body, /`a build that two`\. \*\*Nobody has looked at the result yet\*\*\./)
-  assert.equal(body.match(/looked at the result in/g)!.length, 1)
-  // One made by hand belongs to no request.
-  assert.equal(b.seen, false)
+  // Looking at one says nothing about the other, and the Send page can't be told to take one that wasn't added.
+  await refused(b.id)
+  assert.equal((await e.api('accept', { id: a.id })).status, 200)
+  const body = e.form(await e.page())
+  const from = w.pulls.length
+  await e.press(`pick=${b.id}&${body}`)
+  const sent = w.pulls.slice(from).map((p) => p.body).join()
+  assert.doesNotMatch(sent, /a build that two/)
+  if (w.pulls.length === from) await e.sendAll()
+  assert.match(w.pulls.at(-1)!.body, /`forty files one`\. They looked at the result in a locked preview\./)
+  assert.deepEqual((await e.api('state')).state.asks.map((x) => [x.step, !!x.sent]), [['kept', true], ['ready', false]])
 })
 
 test('the preview says what it is, and opens where they asked from', async () => {

@@ -14,7 +14,8 @@ Someone who doesn't code opens the real app, taps some text, types new words and
 - **Looks:** a short list of approved styles that you choose.
 - **The list:** only the person sees their changes until they send them. They can undo one, compare before and after, send some and keep the rest. The list survives a reload and a new release.
 - **No AI for words and looks:** a parser finds and changes them.
-- **Bigger changes, if you turn them on:** someone asks in plain words, and an AI agent you choose writes the code in a copy of the repo. It opens in a locked preview, never on the live page.
+- **Bigger changes, if you turn them on:** someone asks in plain words, and an AI agent you choose writes the code in a copy of the repo. It opens in a locked preview, never on the live page. They look at it, reply if it's nearly right, and add it to their list.
+- **Two ways in:** one-time links, or your company's sign-in, for the people on your list.
 
 ## Quick start
 
@@ -85,10 +86,10 @@ More in [How it works](docs/how-it-works.md).
 - React 19 and Vite 8, in apps that run only in the browser and sit at the top of their address. No server rendering, so no TanStack Start yet.
 - Serving a team needs Linux, and requests to an AI agent need Linux 6.12. Local mode also runs on macOS, and is tested there on every pull request. Windows isn't tested.
 - Pull requests open on GitHub only. Elsewhere, Send pushes a branch and names it.
-- Requests to an AI agent need a GraphQL API, for the preview to read from.
+- Requests to an AI agent need a GraphQL API, for the preview to read from. Their results can't be looked at on an iPhone or in Safari or Firefox, so they can't be added there.
 - Words that code puts together, such as `` `Sent ${n} loaves` ``, or that come from translation files can't be changed. In `Late by {n} days`, the words around the number can.
 - Some changes are saved but show only after the next build, and the toolbar says so. That goes for class components, components written inside a call, and code the gate can't compile by itself.
-- Sign-in is by one-time links. There's no single sign-on.
+- Company sign-in works with providers that speak OpenID Connect, tested against a stand-in and no real one yet. SAML isn't there.
 
 ## Documentation
 

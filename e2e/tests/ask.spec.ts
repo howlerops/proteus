@@ -9,8 +9,8 @@ async function ask(e: Editor, words: string) {
   await expect(e.pop).toBeHidden()
 }
 
-test('asks, tries it in the locked preview, keeps it and sends it', async ({ editor: e, page, w, browserName }) => {
-  test.setTimeout(60_000)
+test('asks, tries it in the locked preview, replies, keeps it and sends it', async ({ editor: e, page, w, browserName }) => {
+  test.setTimeout(90_000)
   await e.on()
   await e.tap(page.getByText('Ines Okafor'))
   await e.pop.getByRole('button', { name: 'Want something bigger? Ask for it' }).click()
@@ -26,16 +26,38 @@ test('asks, tries it in the locked preview, keeps it and sends it', async ({ edi
   await expect(e.sheet).toContainText('Late bikes now say to call the customer.')
   await e.shot('ask-ready')
 
-  const [tab] = await Promise.all([page.context().waitForEvent('page'), e.sheet.getByRole('link', { name: 'Try it' }).click()])
-  if (browserName === 'chromium') {
+  if (browserName !== 'chromium') {
+    // Nothing to press that wouldn't work, and why.
+    await expect(e.sheet).toContainText('You have to look at this before you can add it, and this browser can’t show it. Open the editor in Chrome or Edge')
+    await expect(e.sheet.getByRole('link', { name: 'Try it' })).toHaveCount(0)
+    await expect(e.sheet.getByRole('button', { name: 'Add to my changes' })).toHaveCount(0)
+    await expect(e.sheet.getByRole('button', { name: 'Remove' })).toBeVisible()
+    return
+  }
+  await e.sheet.getByRole('button', { name: 'Add to my changes' }).click()
+  await expect(e.sheet.getByRole('alert')).toHaveText('Look at it first. Press Try it, and then you can add it.')
+  await e.tryIt(async (tab) => {
     await expect(tab.frameLocator('iframe').getByText('(call them)').first()).toBeVisible()
     await tab.screenshot({ path: `shots/${e.project}-ask-preview.png` })
-  } else {
-    await expect(tab.getByText('You can only see this in Chrome or Edge')).toBeVisible()
-    await expect(tab.locator('iframe')).toHaveCount(0)
-  }
-  await tab.close()
+  })
+  await expect(e.sheet).not.toContainText('Try it first')
 
+  // Nearly right. The next result has to be looked at too, and then it's the only one.
+  await e.sheet.getByRole('button', { name: 'Nearly, but…' }).click()
+  await expect(e.pop.getByRole('heading')).toHaveText('Nearly, but…')
+  await e.shot('reply')
+  await e.pop.getByLabel('What should be different?').fill('say it shorter')
+  await e.pop.getByRole('button', { name: 'Ask', exact: true }).click()
+  await expect(e.toast).toContainText('Ready to look at: show how late', { timeout: 30_000 })
+  await e.toast.getByRole('button', { name: 'See it' }).click()
+  await expect(e.sheet).toContainText('Then: say it shorter')
+  await expect(e.sheet).toContainText('Try it first. Then you can add it.')
+  await expect(e.sheet.getByRole('link', { name: 'Try it' })).toHaveCount(1)
+  await e.shot('reply-ready')
+  await e.tryIt(async (tab) => {
+    await expect(tab.frameLocator('iframe').getByText('(call)').first()).toBeVisible()
+    await expect(tab.frameLocator('iframe').getByText('(call them)')).toHaveCount(0)
+  })
   await e.sheet.getByRole('button', { name: 'Add to my changes' }).click()
   await expect(e.sheet).toContainText('You’ll see it here once it’s live')
   const before = w.pulls.length
@@ -82,7 +104,7 @@ test('typing isn’t lost while something else finishes', async ({ editor: e, pa
   await box.press('Enter')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Half a sentence')
   await e.open()
-  await expect(e.sheet.getByRole('link', { name: 'Try it' })).toBeVisible()
+  await expect(e.sheet).toContainText('Late bikes now say to call the customer.')
 })
 
 test.describe('hostile code from an agent', () => {
