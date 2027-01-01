@@ -161,7 +161,7 @@ The file has the shape that Claude Code, Cursor and others use, and takes one mo
 | Sign-in | A link works once, for 15 minutes. 2 hours on the site, 8 on the gate's page, 30 minutes without work. A new cookie every 5 minutes. With company accounts, 2 hours on both, and 10 minutes to get through the provider's page |
 | One change | 2,000 characters |
 | One AI request | 2,000 characters asked, 40 files and 512 KB a file changed, 400 programs |
-| MCP servers, for one AI request | 200 calls, 8 waiting at once, 2 minutes each, and 256 KB an answer |
+| MCP servers, for one AI request | 200 calls, 8 at once with 64 more waiting, 2 minutes each, and 256 KB an answer |
 | A recorded error | What happened last on the page, 120 things at most. 60 of them and about 20 KB go along |
 | Previews | Two hours, for the person who asked |
 | API requests passed on | 256 at once, 64 for one visitor, 5 minutes each. What a visitor sends has to arrive in 10 seconds, and an answer may be quiet for 30, so let an event stream say something more often |

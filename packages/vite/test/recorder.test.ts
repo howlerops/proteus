@@ -241,3 +241,47 @@ test('logging something large costs next to nothing', () => {
   console.log(big)
   assert.ok(performance.now() - from < 200, `${performance.now() - from} ms`)
 })
+
+test('an answer of a kind that can’t be told is said to be there, and a picture isn’t', async () => {
+  for (const [type, unsure] of [['image/png', false], ['application/octet-stream', true]] as const) {
+    answer = async () => new Response('Mark Bell', { headers: { 'content-type': type } })
+    await fetch('/x')
+    await wait()
+    assert.equal(rec.told().unsure, unsure, type)
+  }
+})
+
+test('an answer that is still arriving counts as not looked at', async () => {
+  let more: ReadableStreamDefaultController
+  answer = async () => new Response(new ReadableStream({ start: (c) => void (more = c) }), { headers: { 'content-type': 'application/json' } })
+  const res = await fetch('/x')
+  await wait()
+  assert.deepEqual([rec.all().at(-1).status, rec.told().unsure], [200, true])
+  more!.enqueue(new TextEncoder().encode('{}'))
+  more!.close()
+  await res.text()
+  await wait()
+  assert.equal(rec.told().unsure, false)
+})
+
+test('a stream can be ended by the app without a long wait', async () => {
+  answer = async () => new Response(new ReadableStream({ start: (c) => c.enqueue(new Uint8Array(3)) }), { headers: { 'content-type': 'text/plain' } })
+  const res = await fetch('/x')
+  const from = performance.now()
+  await res.body!.cancel()
+  assert.ok(performance.now() - from < 900, `${performance.now() - from} ms`)
+})
+
+test('what was typed over is still known', () => {
+  const el = new El('input')
+  for (const value of ['Mar', 'Mark', '', 'x']) fire('input', { composedPath: () => [Object.assign(el, { value })] })
+  assert.ok(rec.told().names.has('Mark'))
+})
+
+test('a request that was stopped for a reason of the app’s own isn’t a failure', async () => {
+  const c = new AbortController()
+  answer = () => Promise.reject('unmounted')
+  c.abort('unmounted')
+  await fetch('/x', { signal: c.signal }).catch(() => {})
+  assert.deepEqual(heard, [])
+})

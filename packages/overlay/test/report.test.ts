@@ -136,6 +136,12 @@ test('a name that is a word in the code stays here too, however it got on the pa
     'small letters': [get({ name: 'Will Mark' }), log('link will-mark, will')],
     login: [get({ login: 'will', email: 'will.mark@x.test' }), log('error for will, will.mark')],
     'address of a request': [get({}, 'http://app/search?q=Will'), log('error for Will')],
+    'an address in an error': [get({ errors: [{ message: 'No login for will.mark@x.test' }] }, undefined, { bad: true }), log('link mark')],
+    'an address in a text': [get({ note: 'link to will.mark@x.test on the job' }), log('link will.mark@x.test')],
+    'an address as a key': [get({ 'will.mark@x.test': 1 }), log('link will.mark@x.test')],
+    'a path': [get({ login: 'will' }, 'http://app/link/will'), log('error')],
+    'a path that says it in full': [get({}, 'http://app/note/Will%20Mark'), log('error for Will Mark')],
+    'lines of JSON': [get('{"login":"will"}\n{"login":"mark"}'), log('link will, mark')],
     'a form': [asked({ sent: [{ note: 'Will' }] }), log('error for Will')],
     'an address as a body': [asked({ body: 'owner=Will&note=x' }), log('error for Will')],
     'an answer that is a page': [get('<p>Hello Will</p>'), log('error for Will')],
@@ -150,6 +156,18 @@ test('a name that is a word in the code stays here too, however it got on the pa
     const { text, what } = of(all)
     assert.doesNotMatch(text + what, /\bwill\b|sandra|\bmark\b/i, `${name}: ${text}`)
   }
+})
+
+test('after a long day the newest still counts', () => {
+  const rows = (n: number) => Array.from({ length: 300 }, (_, i) => ({ id: `J-${n}-${i}`, note: `Person ${n} ${i}` }))
+  const all = [...Array.from({ length: 100 }, (_, n) => call({}, rows(n))), call({}, { note: 'customer is broken on the job', login: 'mark' }), { ...at, at: 1400, kind: 'log', level: 'log', text: 'note: customer is broken on the job, mark' } as Entry]
+  assert.match(text(all), /: note: …$/)
+})
+
+test('zeros and the names of fields are shown', () => {
+  const error = boom("Cannot read properties of null (reading 'daysLate')", { parts: [{ id: '4 JobRow', times: 1, props: '{job: {}}', state: ['0', '0', '0', '0'] }] })
+  const all = [asked({ body: JSON.stringify({ sort: 'daysLate' }) }), error]
+  assert.match(report(having(all), all, wordsOf(['daysLate job']), error).text, /reading 'daysLate'[^]*the state 0, 0, 0, 0$/)
 })
 
 test('where something couldn’t be looked at, words with a capital are left out, and the code’s own aren’t', () => {

@@ -83,6 +83,11 @@ test('the way to the tools ends with the request', async () => {
   assert.match((await e.ask(`try the old tools at ${url}`)).note, /It said 404\./)
 })
 
+test('asking for many things at once is fine', async () => {
+  const { note } = await (await editor(w)).ask('ask forty things at once')
+  assert.deepEqual(JSON.parse(note), Array.from({ length: 40 }, (_, i) => `found ${i}`))
+})
+
 test('one request can only ask so often', async () => {
   assert.equal((await (await editor(w)).ask('use one tool up')).note, '200 calls')
 })

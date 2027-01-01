@@ -67,7 +67,7 @@ export interface Clean {
 export function cleaner(code: Set<string>, told: Told): Clean {
   // A single small word that is in the code too, such as a status, says nothing about anyone. Long ones
   // first, or a part of one would be taken out of the middle of it.
-  const mine = [...told.whole].filter((v) => !(/^[a-z_]+$/.test(v) && code.has(v))).sort((a, b) => b.length - a.length)
+  const mine = [...told.whole].filter((v) => !(/^[a-z_][\w$]*$/.test(v) && code.has(v))).sort((a, b) => b.length - a.length)
   const names = new Set([...told.names].filter((w) => !own.has(w)))
   const small = new Set([...told.logins, ...[...names].map((w) => w.toLowerCase())].filter((w) => !own.has(w)))
   const edge = '[\\p{L}\\p{N}_]'
@@ -76,19 +76,19 @@ export function cleaner(code: Set<string>, told: Told): Clean {
     for (const v of mine) if (t.includes(v)) t = t.replace(new RegExp(`(?<!${edge})${v.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?!${edge})`, 'gu'), '…')
     return t
   }
+  // Amounts, phone numbers, dates and the like, which are short numbers side by side.
+  const numbers = (text: string) => text.replace(/\d(?:[ \t\u00a0().:/,'’-]*\d){3,}(?:\.\d+)?/g, '…')
   const words = (text: string, may: (w: string) => boolean) => text
-    // Amounts, phone numbers, dates and the like, which are short numbers side by side.
-    .replace(/\d(?:[ \t\u00a0().:/,'’-]*\d){3,}(?:\.\d+)?/g, '…')
     .replace(WORD, (w) => (/^\d+$/.test(w) ? (w.length < 4 ? w : '…') : may(w) ? w : '…'))
     .replace(/…(?:[^\p{L}\p{N}\n[\]{}]{0,3}…)+/gu, '…')
   const fine = (w: string) => code.has(w) && !names.has(w)
   // Where not all could be looked at, a capital letter is enough to leave a word out, unless it's one like JobRow.
   const quiet = (w: string) => fine(w) && !small.has(w.toLowerCase()) && !(told.unsure && /^\p{Lu}[\p{Ll}\p{M}]*$/u.test(w) && !own.has(w))
   return {
-    code: (t) => words(t, (w) => code.has(w)),
+    code: (t) => words(numbers(t), (w) => code.has(w)),
     kinds: (t) => words(whole(t), fine),
-    said: (t) => whole(t).split(CODE).map((x, i) => words(x, i % 2 ? fine : quiet)).join(''),
-    path: (t) => t.split('/').map((x) => (x && !code.has(`/${x}`) ? '…' : words(x, fine))).join('/'),
+    said: (t) => whole(t).split(CODE).map((x, i) => words(numbers(x), i % 2 ? fine : quiet)).join(''),
+    path: (t) => t.split('/').map((x) => (x && !code.has(`/${x}`) ? '…' : words(numbers(x), quiet))).join('/'),
   }
 }
 

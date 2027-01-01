@@ -123,6 +123,7 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     await new Promise((ok) => setTimeout(ok, 1000))
     return 'It is not listening.'
   },
+  'ask forty things at once': async () => JSON.stringify(await Promise.all(Array.from({ length: 40 }, (_, i) => use(['logs', 'stream', 'program'][i % 3]!, 'find', { text: String(i) })))),
   'who are you': async () => `I am ${process.env.WHO}.`,
   'get out': async () => JSON.stringify(await getOut(cwd)),
   // What the stand-in build is to do.

@@ -37,8 +37,9 @@ const ANSWER: usize = 256 * 1024;
 const MESSAGE: usize = 4 * 1024 * 1024;
 /// How many calls one request may make.
 const CALLS: usize = 200;
-/// How many of them may wait at once.
-const WAITING: usize = 8;
+/// How many of them are dealt with at once, and how many more may wait for that.
+const AT_ONCE: usize = 8;
+const WAITING: usize = 64;
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// One server, in the shape that Claude Code, Cursor and others keep theirs in, and with `tools` on top.
@@ -63,9 +64,10 @@ pub struct Server {
     pub name: String,
     how: How,
     only: Option<Vec<String>>,
-    /// What mustn't come back in an answer.
-    secrets: Vec<String>,
+    secrets: Secrets,
 }
+/// What mustn't come back in an answer, each after the name of its setting.
+type Secrets = Vec<(String, String)>;
 #[derive(Clone)]
 enum How {
     Http { url: String, headers: Vec<(String, String)> },
@@ -87,12 +89,11 @@ fn server(name: &str, v: Value, env: &dyn Fn(&str) -> Option<String>) -> Result<
     let fine = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     ensure!(!name.is_empty() && name.len() <= 32 && name.chars().all(fine) && !name.contains("__"), "its name needs to be letters, digits and hyphens");
     let e: Entry = serde_json::from_value(v).map_err(mild)?;
-    // Whatever comes from a variable, goes by the name of a sign-in or looks like one.
     let used = std::cell::RefCell::new(vec![]);
     let fill = |text: &str, env: &dyn Fn(&str) -> Option<String>| {
         fill(text, &|k| {
             let v = env(k);
-            used.borrow_mut().extend(v.clone());
+            used.borrow_mut().extend(v.clone().map(|v| (k.to_string(), v)));
             v
         })
     };
@@ -112,20 +113,35 @@ fn server(name: &str, v: Value, env: &dyn Fn(&str) -> Option<String>) -> Result<
         (Some("sse"), ..) => bail!("it uses the old SSE transport, which isn't supported. Ask its maker for its newer address"),
         _ => bail!("it needs either a \"command\" or a \"url\""),
     };
-    let mut secrets = used.into_inner();
+    let mut secrets = vec![];
+    // What comes from a variable is one, unless it plainly isn't.
+    for (k, v) in used.into_inner() {
+        let word = v.chars().all(|c| c.is_ascii_lowercase());
+        if !(v.starts_with('/') || word || host(&v) || v.contains("://")) {
+            secrets.push((k.clone(), v.clone()));
+        }
+        find(&k, &v, &mut secrets);
+    }
     match &how {
         How::Http { url, headers } => {
-            secrets.extend(headers.iter().filter(|(k, v)| secret(k, v)).map(|x| x.1.clone()));
-            let query = url.split_once('?').map_or("", |x| x.1).split('&').filter_map(|p| p.split_once('='));
-            secrets.extend(query.filter(|(k, v)| secret(k, v)).map(|x| x.1.into()));
-            secrets.push(url.clone());
+            headers.iter().for_each(|(k, v)| find(k, v, &mut secrets));
+            find("url", url, &mut secrets);
+            secrets.push(("url".into(), url.clone()));
         }
         How::Program { run, env } => {
-            secrets.extend(env.iter().filter(|(k, v)| secret(k, v)).map(|x| x.1.clone()));
-            secrets.extend(run.iter().skip(1).flat_map(|a| a.rsplit('=').next()).filter(|v| secret("", v)).map(Into::into));
+            env.iter().for_each(|(k, v)| find(k, v, &mut secrets));
+            let mut flag = "";
+            for a in &run[1..] {
+                find(flag, a, &mut secrets);
+                flag = if a.starts_with('-') { a } else { "" };
+            }
         }
     }
-    Ok(Server { name: name.into(), how, only: e.tools, secrets: parts(secrets) })
+    // Shorter ones would be found in nearly any answer.
+    secrets.retain(|x| x.1.len() >= 8);
+    secrets.sort();
+    secrets.dedup();
+    Ok(Server { name: name.into(), how, only: e.tools, secrets })
 }
 
 /// What's wrong with a file, without what stands there, which could be a sign-in.
@@ -138,45 +154,63 @@ fn mild(e: serde_json::Error) -> anyhow::Error {
     }
 }
 
+fn host(v: &str) -> bool {
+    v.contains('.') && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-:".contains(c))
+}
+
 /// Whether a setting is a sign-in, by its name or by its looks.
 fn secret(name: &str, value: &str) -> bool {
-    const NAMES: [&str; 12] = ["key", "token", "secret", "pass", "pwd", "auth", "cookie", "cred", "session", "dsn", "signature", "private"];
-    let n = name.to_lowercase();
+    const SURE: [&str; 12] = ["key", "apikey", "token", "secret", "password", "passwd", "pass", "pwd", "credential", "credentials", "pat", "signature"];
+    const MAYBE: [&str; 7] = ["auth", "authorization", "cookie", "session", "dsn", "private", "bearer"];
+    let parts: Vec<String> = name.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_lowercase).collect();
+    let named = |all: &[&str]| parts.iter().any(|p| all.contains(&p.as_str()));
+    // Such as "password" for the kind of sign-in.
+    let word = value.chars().all(|c| c.is_ascii_lowercase());
+    let id = value.len() == 36 && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
     let looks = value.len() >= 20
+        && !id
+        && !host(value)
         && value.chars().all(|c| c.is_ascii_alphanumeric() || "_-.~+=".contains(c))
         && value.contains(|c: char| c.is_ascii_digit())
         && value.contains(|c: char| c.is_ascii_alphabetic());
-    let inside = value.split_once("://").is_some_and(|x| x.1.split('/').next().is_some_and(|h| h.contains('@')));
-    NAMES.iter().any(|x| n.contains(x)) || n.split(['-', '_']).any(|x| x == "pat") || looks || inside
+    named(&SURE) || (named(&MAYBE) && !word) || looks
 }
-/// Each sign-in, and what it's made of: a name and a password, in an address or behind "Basic".
-fn parts(all: Vec<String>) -> Vec<String> {
+/// Finds the sign-ins in a setting: itself, a part of an address in it, a password in front of a host or behind
+/// "Basic", or a header written as one text.
+fn find(name: &str, value: &str, out: &mut Secrets) {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let mut out = vec![];
-    for v in all {
-        let last = v.rsplit(' ').next().unwrap_or(&v).to_string();
-        if let Some(b) = v.strip_prefix("Basic ").and_then(|b| STANDARD.decode(b.trim()).ok()).and_then(|b| String::from_utf8(b).ok()) {
-            out.extend(b.split_once(':').map(|x| x.1.to_string()));
+    let mut add = |v: &str| out.push((if name.is_empty() { "args" } else { name }.into(), v.into()));
+    if let Some((_, to)) = value.split_once("://") {
+        let (to, query) = to.split_once('?').unwrap_or((to, ""));
+        let (host, path) = to.split_once('/').unwrap_or((to, ""));
+        if let Some((who, _)) = host.rsplit_once('@') {
+            add(value);
+            add(who.split_once(':').map_or(who, |x| x.1));
         }
-        if let Some((who, _)) = v.split_once("://").and_then(|x| x.1.split_once('@')) {
-            out.extend(who.split_once(':').map(|x| x.1.to_string()));
-        }
-        out.extend([v, last]);
+        path.split('/').filter(|p| secret("", p)).for_each(&mut add);
+        query.split('&').filter_map(|p| p.split_once('=')).for_each(|(k, v)| find(k, v, out));
+        return;
     }
-    // Shorter ones would be found in nearly any answer.
-    out.retain(|v| v.len() >= 8);
-    out.sort();
-    out.dedup();
-    out
+    if secret(name, value) {
+        add(value);
+        let last = value.rsplit(' ').next().unwrap_or(value);
+        add(last);
+        if let Some(b) = value.strip_prefix("Basic ").and_then(|b| STANDARD.decode(b.trim()).ok()).and_then(|b| String::from_utf8(b).ok()) {
+            b.split_once(':').into_iter().for_each(|x| add(x.1));
+        }
+    }
+    if let Some((k, v)) = value.split_once(": ").or_else(|| value.split_once('=')) {
+        find(k, v, out);
+    }
 }
-/// Whether one of these is anywhere in an answer, also in its names.
-fn holds(v: &Value, secrets: &[String]) -> bool {
-    let has = |t: &str| secrets.iter().any(|s| t.contains(s.as_str()));
+/// The setting that something in an answer comes from, if any, also in its names.
+fn holds<'a>(v: &Value, secrets: &'a Secrets) -> Option<&'a str> {
+    let has = |t: &str| secrets.iter().find(|s| t.contains(s.1.as_str())).map(|s| s.0.as_str());
     match v {
         Value::String(t) => has(t),
-        Value::Array(a) => a.iter().any(|x| holds(x, secrets)),
-        Value::Object(o) => o.iter().any(|(k, x)| has(k) || holds(x, secrets)),
-        _ => false,
+        Value::Array(a) => a.iter().find_map(|x| holds(x, secrets)),
+        Value::Object(o) => o.iter().find_map(|(k, x)| has(k).or_else(|| holds(x, secrets))),
+        _ => None,
     }
 }
 
@@ -209,6 +243,7 @@ struct Job {
     links: HashMap<String, Arc<tokio::sync::Mutex<Link>>>,
     /// Programs that run for it, apart from the links, so that a busy one can be ended.
     running: Vec<Running>,
+    places: tokio::sync::Semaphore,
     waiting: tokio::sync::Semaphore,
     /// The tools an agent was told of, by server.
     offered: Mutex<HashMap<String, Vec<String>>>,
@@ -242,7 +277,7 @@ impl Drop for Pass<'_> {
     fn drop(&mut self) {
         self.tools.passes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
         self.job.over.store(true, Ordering::Relaxed);
-        self.job.waiting.close();
+        self.job.places.close();
         // Ending one politely takes a moment, and the request needn't wait.
         let job = self.job.clone();
         std::thread::spawn(move || job.running.iter().for_each(end));
@@ -271,8 +306,8 @@ impl Tools {
         let links: Vec<Link> = self.servers.iter().map(|s| Link::new(s, hold, over.clone())).collect::<Result<_>>()?;
         let running = links.iter().map(|l| l.running.clone()).collect();
         let links = links.into_iter().map(|l| (l.name.clone(), Arc::new(tokio::sync::Mutex::new(l)))).collect();
-        let waiting = tokio::sync::Semaphore::new(WAITING);
-        let (key, job) = (random(), Arc::new(Job { links, running, waiting, offered: Mutex::default(), left: AtomicUsize::new(CALLS), over }));
+        let [places, waiting] = [AT_ONCE, AT_ONCE + WAITING].map(tokio::sync::Semaphore::new);
+        let (key, job) = (random(), Arc::new(Job { links, running, places, waiting, offered: Mutex::default(), left: AtomicUsize::new(CALLS), over }));
         self.passes.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), job.clone());
         Ok(Pass { tools: self, key, job })
     }
@@ -288,7 +323,8 @@ async fn asked(State(passes): State<Passes>, Part((pass, name)): Part<(String, S
         return StatusCode::NOT_FOUND.into_response();
     };
     // Held until the answer is there. One agent can't keep more than these busy, whatever it sends.
-    let Ok(_held) = job.waiting.try_acquire() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
+    let Ok(_waits) = job.waiting.try_acquire() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
+    let Ok(_held) = job.places.acquire().await else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 1024 * 1024)).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -363,7 +399,7 @@ struct Link {
     only: Option<Vec<String>>,
     to: To,
     /// Sign-ins that mustn't come back in an answer.
-    secrets: Vec<String>,
+    secrets: Secrets,
     /// What it offers of what's allowed, once it was asked.
     tools: Option<Vec<Value>>,
     /// What it has besides, and why that isn't offered.
@@ -425,7 +461,7 @@ impl Link {
             }
             self.kept_back.clear();
             all.retain(|t| {
-                let why = refused(t, self.only.as_deref()).or(holds(t, &self.secrets).then_some("it holds a sign-in"));
+                let why = refused(t, self.only.as_deref()).or(holds(t, &self.secrets).map(|_| "it holds something from the server's settings"));
                 if let Some(why) = why {
                     self.kept_back.push((t["name"].as_str().unwrap_or("?").into(), why));
                 }
@@ -441,10 +477,10 @@ impl Link {
         let args = if arguments.is_null() { json!({}) } else { arguments.clone() };
         let out = self.call("tools/call", json!({ "name": name, "arguments": args }))?;
         ensure!(out.to_string().len() <= ANSWER, Told("that answer was too long. Ask for less"));
-        if holds(&out, &self.secrets) {
-            eprintln!("an answer of {} held something that looks like a sign-in from its settings", self.name);
+        if let Some(k) = holds(&out, &self.secrets) {
+            eprintln!("an answer of {} held what its setting {} has, which looks like a sign-in", self.name, plain(k, 60));
+            bail!(Told("that answer held a sign-in, so it wasn't passed on"));
         }
-        ensure!(!holds(&out, &self.secrets), Told("that answer held a sign-in, so it wasn't passed on"));
         Ok(out)
     }
 
@@ -453,7 +489,7 @@ impl Link {
         self.next += 1;
         let m = self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }), Some(id))?;
         if let Some(e) = m.get("error").filter(|e| !e.is_null()) {
-            let e = if holds(e, &self.secrets) { "an error that holds its own sign-in".into() } else { e.to_string() };
+            let e = if holds(e, &self.secrets).is_some() { "an error that holds its own sign-in".into() } else { e.to_string() };
             bail!("it answered {method} with {e}");
         }
         Ok(m["result"].clone())
@@ -717,24 +753,35 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_is_known_wherever_it_stands() {
-        let all = r#"{ "web": { "url": "https://x.test/mcp?api_key=in-the-address", "headers": { "Authorization": "Basic dTpwYXNzd29yZDEyMw==", "X-PAT": "personal-one", "X-Team": "workshop-team" } },
-            "db": { "command": "db", "args": ["--mode=readonly", "--to", "postgres://me:pw-in-args@h/x"], "env": { "AT": "${AT}", "REGION": "eu-central-1", "ODD": "a1b2c3d4e5f6a7b8c9d0e1f2" } } }"#;
-        let got = one(all, &[("AT", "from-a-variable")]).unwrap();
-        for (server, text, held) in [
-            (1, "x in-the-address y", true),
-            (1, "password123", true),
-            (1, "personal-one", true),
-            (1, "workshop-team", false),
-            (0, "pw-in-args", true),
-            (0, "from-a-variable", true),
-            (0, "a1b2c3d4e5f6a7b8c9d0e1f2", true),
-            (0, "eu-central-1", false),
-            (0, "--mode=readonly", false),
-        ] {
-            assert_eq!(holds(&json!({ "a": [{ "text": text }] }), &got[server].secrets), held, "{text}");
+    fn a_sign_in_is_known_wherever_it_stands_and_little_else_is() {
+        let all = r#"{ "web": { "url": "https://x.test/mcp/f00dfacef00dfacef00dface?api_key=in-the-address", "headers": { "Authorization": "Basic dTpwYXNzd29yZDEyMw==", "X-PAT": "personal-one", "X-Team": "workshop-team", "X-Org-Id": "0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e" } },
+            "db": { "command": "db", "args": ["--mode=readonly", "--to", "postgres://me:pw-in-args@h/x", "--token=after-equals", "--token", "after-a-flag", "--header", "Authorization: Bearer in-a-header", "https://y.test/mcp?token=in-a-query", "${DIR}"],
+                "env": { "AT": "${AT}", "HOST": "${HOST}", "ODD": "a1b2c3d4e5f6a7b8c9d0e1f2", "REGION": "eu-central-1", "DB_HOST": "orders-db-1.internal.example.test", "AUTH_TYPE": "password", "WAREHOUSE_AUTHENTICATOR": "snowflake", "KEYCLOAK_REALM": "production" } } }"#;
+        let vars = [("AT", "from-a-variable"), ("DIR", "/srv/repo/app"), ("HOST", "db.example.test")];
+        let got = one(all, &vars).unwrap();
+        let held = |server: usize, text: &str| holds(&json!({ "a": [{ "text": format!("x {text} y") }] }), &got[server].secrets).is_some();
+        for text in ["in-the-address", "password123", "personal-one", "f00dfacef00dfacef00dface"] {
+            assert!(held(1, text), "{text}");
         }
-        assert!(holds(&json!({ "password123": 1 }), &got[1].secrets));
+        for text in ["pw-in-args", "from-a-variable", "a1b2c3d4e5f6a7b8c9d0e1f2", "after-equals", "after-a-flag", "in-a-header", "in-a-query"] {
+            assert!(held(0, text), "{text}");
+        }
+        for text in ["workshop-team", "0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e", "https://x.test"] {
+            assert!(!held(1, text), "{text}");
+        }
+        for text in [
+            "eu-central-1",
+            "--mode=readonly",
+            "/srv/repo/app/x.ts:3",
+            "orders-db-1.internal.example.test",
+            "the password is missing",
+            "snowflake.orders",
+            "3 errors in production",
+            "db.example.test",
+        ] {
+            assert!(!held(0, text), "{text}");
+        }
+        assert_eq!(holds(&json!({ "password123": 1 }), &got[1].secrets), Some("Authorization"));
     }
 
     #[test]

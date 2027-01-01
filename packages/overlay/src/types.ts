@@ -120,7 +120,7 @@ interface Thrown {
 /** One thing that happened on the page. Raw, so it never leaves it: see `report.ts`. */
 export type Entry = { at: number; route: string } & (
   | { kind: 'error'; how: string; error: Thrown; cause?: Thrown; parts: { id: string; times: number; props?: string; state?: string[] }[] }
-  | { kind: 'asked'; method: string; to: URL; body?: string; sent?: object[]; answer?: string; status?: number; failed?: boolean; took?: number; bad?: boolean }
+  | { kind: 'asked'; method: string; to: URL; body?: string; sent?: object[]; answer?: string; status?: number; failed?: boolean; reading?: boolean; took?: number; bad?: boolean }
   | { kind: 'log'; level: string; text: string }
   | { kind: 'did'; what: string; tag: string; mark?: string }
   | { kind: 'went'; to: string }
