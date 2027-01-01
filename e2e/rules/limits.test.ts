@@ -10,7 +10,7 @@ import { after, before, test } from 'node:test'
 import { gateBinary, type World, world } from '../fixture.ts'
 import { type Provider, provider } from '../provider.ts'
 import { type Answer, cookie, freshPass, send } from './client.ts'
-import { editor, FORM, PAGE } from './people.ts'
+import { CHROME, editor, FORM, PAGE } from './people.ts'
 
 const PORT = 4785
 const tmp = mkdtempSync(join(tmpdir(), 'proteus-limits-'))
@@ -25,7 +25,7 @@ before(async () => {
   upstream = http.createServer((req, res) => {
     heard.push(req)
     if (req.url === '/api/quiet') return void (res.writeHead(200, { 'content-type': 'text/event-stream' }), res.flushHeaders())
-    if (req.url === '/api/cookies') return void res.writeHead(200, { 'set-cookie': ['live=x; Path=/', 'theme=dark', '__Host-Http-live=x; Path=/'], connection: 'x-inner, close', 'x-inner': '1' }).end()
+    if (req.url === '/api/cookies') return void res.writeHead(200, { 'set-cookie': ['live=x; Path=/', 'theme=dark', 'live-gate =x; Path=/'], connection: 'x-inner, close', 'x-inner': '1' }).end()
     res.end('small')
   })
   await new Promise<void>((ok) => upstream.listen(0, '127.0.0.1', ok))
@@ -67,8 +67,8 @@ test('one visitor who opens quiet streams and hangs up each time holds up nobody
     s.write(`GET /api/quiet HTTP/1.1\r\nhost: ${w.app.slice(7)}\r\nx-forwarded-for: 192.0.2.1\r\n\r\n`)
     setTimeout(() => s.destroy(), 1000)
   })
-  for (let i = 0; i < 4; i++) await Promise.all(Array.from({ length: 40 }, one))
-  assert.ok(heard.length >= 32 && heard.length <= 33, `${heard.length} streams`)
+  for (let i = 0; i < 4; i++) await Promise.all(Array.from({ length: 80 }, one))
+  assert.ok(heard.length >= 64 && heard.length <= 65, `${heard.length} streams`)
   const t = Date.now()
   assert.equal((await send(`${w.app}/`, { headers: from('192.0.2.2') })).status, 200)
   assert.ok(Date.now() - t < 1000)
@@ -84,17 +84,27 @@ test('junk answers from one place reach the provider only so often, and keep nob
     return send(`${w.gate}/signin/back?code=junk&iss=${encodeURIComponent(p.issuer)}&state=${s.state}`, { headers: from(ip, s.trip) })
   }
   const from0 = w.log().length
-  for (let i = 0; i < 40; i++) await junk('192.0.2.5')
-  // Two minutes, at worst.
-  assert.ok(p.swaps.length - swaps <= 20, `${p.swaps.length - swaps} for one visitor`)
+  // One after another, and then all at once, where each could be let through before any has failed.
+  for (let i = 0; i < 30; i++) await junk('192.0.2.5')
+  await Promise.all(Array.from({ length: 60 }, () => junk('192.0.2.5')))
+  // Two minutes, at worst, and a few that were under way.
+  assert.ok(p.swaps.length - swaps <= 27, `${p.swaps.length - swaps} for one visitor`)
+  await Promise.all(Array.from({ length: 60 }, () => junk('2001:db8:7:100::1')))
+  assert.ok(gateCookie(await signIn('2001:db8:7:101::1')), 'a neighbour gets in')
   for (let i = 0; i < 60; i++) await junk(`2001:db8:7:${(i * 256).toString(16)}::1`)
-  assert.ok(p.swaps.length - swaps <= 60, `${p.swaps.length - swaps} with a block of homes`)
+  assert.ok(p.swaps.length - swaps <= 110, `${p.swaps.length - swaps} with a block of homes`)
+  // An account of their own at the provider buys them no more.
+  const before = p.swaps.length
+  p.user = { sub: 'eve', email: 'eve@elsewhere.example', email_verified: true }
+  for (let i = 0; i < 40; i++) assert.equal(gateCookie(await signIn('192.0.2.11')), '')
+  assert.ok(p.swaps.length - before <= 20, `${p.swaps.length - before} by someone who isn't on the list`)
+  p.user = { sub: 'ana', email: 'ana@example.com', email_verified: true }
   assert.ok(gateCookie(await signIn('192.0.2.6')), 'someone else gets in')
   // Nor is the log theirs to fill.
   const s = await start('192.0.2.7')
   for (let i = 0; i < 80; i++) await send(`${w.gate}/signin/back?error=no&state=${s.state}`, { headers: from('192.0.2.7', s.trip) })
   await sleep(100)
-  assert.ok(w.log().slice(from0).split('\n').length < 140, `${w.log().slice(from0).split('\n').length} lines`)
+  assert.ok(w.log().slice(from0).split('\n').length < 220, `${w.log().slice(from0).split('\n').length} lines`)
 })
 
 test('the app’s address answers a request that stops halfway the same way, whatever it’s for', async () => {
@@ -132,8 +142,51 @@ test('the API hears nothing a visitor made up, and can’t touch an editor’s c
   for (const path of ['/api/..;/admin', '/api/%252e%252e/admin', '/api/%252e%252e%252fadmin']) assert.equal((await last(path)).req, undefined, path)
   assert.equal((await last('/api/100%25')).req!.url, '/api/100%25')
   assert.equal((await last('/api/x', { method: 'TRACE' })).req, undefined)
+  const made = await last('/api/x', { headers: { 'true-client-ip': '10.0.0.1', remote_user: 'admin', content_length: '9', cookie: 'live =x; theme=dark' } })
+  for (const h of ['true-client-ip', 'remote_user', 'content_length']) assert.ok(!(h in made.req!.headers), h)
+  assert.equal(made.req!.headers.cookie, 'theme=dark')
   const { a } = await last('/api/cookies')
   assert.deepEqual([a.headers['set-cookie'], a.headers['x-inner']], [['theme=dark'], undefined])
+})
+
+test('signing out works while the list can’t be read', async () => {
+  const mine = gateCookie(await signIn('192.0.2.12'))
+  const file = join(w.data, 'people.json')
+  const good = readFileSync(file, 'utf8')
+  writeFileSync(file, good + ',')
+  await send(`${w.gate}/signout`, { method: 'POST', headers: { ...FORM, origin: w.gate, cookie: mine } })
+  writeFileSync(file, good)
+  assert.doesNotMatch((await send(`${w.gate}/`, { headers: { ...PAGE, cookie: mine } })).text, /Hello/)
+})
+
+test('a preview ends with a change of how people sign in', async () => {
+  const mine = gateCookie(await signIn('192.0.2.13'))
+  const pass = await freshPass(send, w.gate, mine)
+  const app = cookie(await send(`${w.app}/__live/enter`, { method: 'POST', headers: { ...FORM, origin: w.gate }, body: `pass=${pass}` }))
+  const at = w.preview('ana@example.com', w.editor.replace(/editor-.*/, 'site'))
+  const open = async () => /src="[^"]+\/__enter\?pass=([^"]+)"/.exec((await send(at, { headers: { ...PAGE, ...CHROME, cookie: app } })).text)?.[1]
+  const got = await send(`${w.locked}/__enter?pass=${await open()}`, { headers: { ...CHROME, 'sec-fetch-dest': 'iframe' } })
+  const held = cookie(got)
+  const page = () => send(`${w.locked}/`, { headers: { ...CHROME, accept: 'text/html', 'sec-fetch-dest': 'iframe', cookie: held } })
+  assert.equal((await page()).status, 200)
+  const flags = ['--oidc-issuer', p.issuer, '--oidc-client', 'proteus', '--oidc-secret-file', join(tmp, 'secret')]
+  const api = `/api=http://127.0.0.1:${(upstream.address() as net.AddressInfo).port}`
+  await w.restart(['--proxy', api, ...flags, '--oidc-claim', 'hd=example.com'])
+  assert.notEqual((await page()).status, 200)
+  await w.restart(['--proxy', api, ...flags])
+})
+
+test('people typed into the list by hand are let in once they’re invited', async () => {
+  const file = join(w.data, 'people.json')
+  const all = JSON.parse(readFileSync(file, 'utf8')) as object[]
+  writeFileSync(file, JSON.stringify([...all, { email: 'Bea@Example.com', name: 'Bea' }]))
+  p.user = { sub: 'bea', email: 'bea@example.com', email_verified: true }
+  assert.equal(gateCookie(await signIn('192.0.2.14')), '')
+  assert.match(w.cli('people', '--data', w.data).out, /bea@example\.com \(not before you invite them\)/)
+  w.invite('bea@example.com', 'Bea')
+  assert.ok(gateCookie(await signIn('192.0.2.14')))
+  assert.equal(w.cli('remove', '--data', w.data, 'BEA@example.com').code, 0)
+  p.user = { sub: 'ana', email: 'ana@example.com', email_verified: true }
 })
 
 test('a second gate that can’t start changes nothing for the first', async () => {
@@ -168,7 +221,8 @@ test('someone new with an old address finds nothing of the last one’s', async 
     const old = await editor(x, 'role@example.com')
     await old.words('Todays jobs', 'My private note')
     const home = (script: string) => x.cli('as', '--data', x.data, 'role@example.com', '--', 'sh', '-c', script).out.trim()
-    const where = home('echo secret > "$HOME/signin"; echo "$HOME"')
+    // Also from a folder that the agent shut.
+    const where = home('mkdir "$HOME/shut"; echo secret | tee "$HOME/signin" > "$HOME/shut/signin"; chmod 500 "$HOME/shut"; echo "$HOME"')
     assert.ok(existsSync(join(where, 'signin')))
     assert.equal(x.cli('remove', '--data', x.data, 'role@example.com').code, 0)
     assert.ok(!existsSync(where), 'the last one’s sign-in is gone')

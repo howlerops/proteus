@@ -17,6 +17,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
     sync::{Semaphore, watch},
     time::{Instant, Sleep, sleep},
 };
@@ -27,12 +28,14 @@ use crate::log;
 /// From the end of one answer, or the start, until the whole head of the next request is here. A front server
 /// keeps connections open to use them again, and should be the one that lets go first.
 const QUIET: Duration = Duration::from_secs(120);
-/// How long an answer may wait for a visitor who takes none of it.
-const TAKEN: Duration = Duration::from_secs(60);
-/// What's under way when the gate is told to stop may take this long.
-const LAST: Duration = Duration::from_secs(30);
+/// How long an answer may wait for a visitor who takes none of it. The system only says that some was taken
+/// once a good part of what it holds has gone, so it may not hold much, or a slow visitor looks like a stuck one.
+const TAKEN: Duration = Duration::from_secs(120);
+const HELD: usize = 256 * 1024;
+/// What's under way when the gate is told to stop may take this long. Anyone can have something under way.
+const LAST: Duration = Duration::from_secs(5);
 
-/// How many connections fit. Each can need a second file, for what it asks for.
+/// How many connections fit. Each can need a second file, for what it asks for, and the gate needs some itself.
 fn most() -> usize {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let now = getrlimit(Resource::Nofile);
@@ -41,14 +44,17 @@ fn most() -> usize {
     if now.current.is_some_and(|c| c < want) {
         let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(want), maximum: now.maximum });
     }
-    (getrlimit(Resource::Nofile).current.unwrap_or(65_536) / 2).clamp(32, 16_384) as usize
+    (getrlimit(Resource::Nofile).current.unwrap_or(65_536).saturating_sub(512) / 2).clamp(32, 16_384) as usize
 }
 
 pub async fn run(l: TcpListener, app: Router) {
     let most = most();
     let places = Arc::new(Semaphore::new(most));
     let (stop, stopping) = watch::channel(());
-    let mut end = pin!(async { _ = tokio::signal::ctrl_c().await });
+    let mut told = signal(SignalKind::terminate()).expect("the system has signals");
+    let mut end = pin!(async {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = told.recv() => {} }
+    });
     loop {
         if places.available_permits() == 0 {
             log::limited("new visitors have to wait", &format!("all {most} connections are in use"));
@@ -72,6 +78,7 @@ pub async fn run(l: TcpListener, app: Router) {
         tokio::spawn(async move {
             let _place = place;
             let _ = stream.set_nodelay(true);
+            let _ = rustix::net::sockopt::set_socket_send_buffer_size(&stream, HELD);
             let answer = service_fn(move |req: Request<Incoming>| {
                 let mut req = req.map(Body::new);
                 req.extensions_mut().insert(ConnectInfo::<SocketAddr>(from));

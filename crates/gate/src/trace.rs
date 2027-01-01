@@ -333,11 +333,16 @@ pub fn probe(auth: &Auth, app: &str, through: Option<&str>, routes: &[String]) -
             }
         }
     }
+    // Left by one that was stopped in the middle. Its session is over by now, or will be in a few minutes.
+    for p in auth.list()?.iter().filter(|p| p.email.starts_with("probe-") && p.email.ends_with("@localhost")) {
+        auth.remove_person(&p.email)?;
+    }
     let email = format!("probe-{}@localhost", random()[..12].replace(['-', '_'], "x").to_lowercase());
     auth.add_person(&email, "Probe", None)?;
     let made_up = Nobody(auth, email);
     let who = auth.person(&made_up.1).context("just added")?;
     let (cookie, _) = auth.session(&who, Door::App)?;
+    auth.shorten(&cookie, 300)?;
     let cookie = format!("{}={cookie}", Door::App.cookie(app.starts_with("https://")));
 
     let agent: ureq::Agent =

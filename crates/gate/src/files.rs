@@ -23,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use rustix::io::Errno;
 use tokio::task::JoinHandle;
 
 use crate::trace;
@@ -144,7 +145,12 @@ fn one(root: &Path, name: &str, kind: Kind, headers: &HeaderMap) -> Option<Respo
     if kind == Kind::Editor && matches!(kind_of.as_str(), "html" | "htm") {
         path.as_mut_os_string().push(PAGE);
     }
-    let mut file = fs::File::open(&path).ok()?;
+    let mut file = match fs::File::open(&path) {
+        Ok(f) => f,
+        // It's there, and the machine is out of files. A "not found" could be kept, and would be wrong.
+        Err(e) if matches!(Errno::from_io_error(&e), Some(Errno::MFILE | Errno::NFILE)) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        Err(_) => return None,
+    };
     if !file.metadata().ok()?.is_file() {
         return None;
     }

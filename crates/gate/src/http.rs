@@ -149,16 +149,16 @@ fn own_rules(app: &str) -> HeaderValue {
 /// How long a request may take to arrive.
 const BODY: Duration = Duration::from_secs(10);
 /// How many requests may wait on servers behind this one, and how long each may take to start an answer.
-static BEHIND: Semaphore = Semaphore::const_new(128);
+static BEHIND: Semaphore = Semaphore::const_new(256);
 const ANSWER: Duration = Duration::from_secs(30);
 /// How many long answers may be under way, with places of their own, and how long each may take.
-static LONG: Semaphore = Semaphore::const_new(128);
+static LONG: Semaphore = Semaphore::const_new(256);
 const ALL_OF_IT: Duration = Duration::from_secs(300);
 /// An answer up to this size is taken in at once, so a slow visitor holds up nobody.
 const AHEAD: usize = 1024 * 1024;
 /// How many bodies may be on their way in, and how many requests one visitor may have under way.
 static ARRIVING: Semaphore = Semaphore::const_new(256);
-const EACH: usize = 32;
+const EACH: usize = 64;
 /// And at a sign-in with a company account, which makes the gate ask the provider.
 const EACH_SIGNING_IN: usize = 4;
 /// How much of a body that's too big is read before giving up on it.
@@ -651,11 +651,12 @@ fn sentence(s: &str) -> String {
 /// Opens a finished request in the locked preview.
 async fn look(State(g): State<G>, axum::extract::Path(id): axum::extract::Path<u32>, headers: HeaderMap) -> Reply {
     let (Some(who), Some(asks)) = (g.who(&headers, Door::App), &g.asks) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+    let ends = g.cookie(&headers, Door::App).and_then(|c| g.auth.ends(&c, Door::App));
     let dir = asks.built(&who, id);
     let (g2, who2) = (g.clone(), who.clone());
     let ask = blocking(move || g2.with_list(&who2, |l| Ok(l.asks.iter().find(|a| a.id == id && matches!(a.step, Step::Ready | Step::Kept)).cloned()))).await?;
     let Some(ask) = ask.filter(|_| dir.join("index.html").is_file()) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let id = g.auth.add_preview(&who.email, dir, Some(preview::Asked { id, text: ask.text, route: ask.route }))?;
+    let id = g.auth.add_preview(&who.email, dir, Some(preview::Asked { id, text: ask.text, route: ask.route }), ends)?;
     Ok(Redirect::to(&format!("/__live/preview/{id}")).into_response())
 }
 
@@ -678,7 +679,7 @@ fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
 async fn site(g: G, req: Request, editing: bool) -> Reply {
     let path = req.uri().path().to_string();
     if let Some(to) = g.passes_on(&path) {
-        return Ok(proxy(to.clone(), g.proxy_body, req).await);
+        return Ok(proxy(to.clone(), g.proxy_body, ours(g.secure()), req).await);
     }
     let get = reads(&req);
     // A service worker from the editor build would stay in this browser after signing out.
@@ -722,8 +723,8 @@ fn visitor(req: &Request) -> Option<Visitor> {
     match req.headers().get_all("x-forwarded-for").iter().next_back() {
         Some(v) => {
             let last = v.as_bytes().rsplit(|b| *b == b',').next().unwrap_or_default();
-            let v = network(last).map_or_else(|| Visitor { home: String::new(), block: None }, Visitor::at);
-            Some(Visitor { home: format!("{from:?} {}", v.home), block: v.block.map(|b| format!("{from:?} {b}")) })
+            let v = network(last).map_or_else(|| Visitor(vec![String::new()]), Visitor::at);
+            Some(Visitor(v.0.into_iter().map(|n| format!("{from:?} {n}")).collect()))
         }
         None => from.filter(|ip| !ip.is_loopback()).map(Visitor::at),
     }
@@ -733,22 +734,24 @@ fn network(part: &[u8]) -> Option<IpAddr> {
     let t = std::str::from_utf8(part).ok()?.trim();
     t.trim_start_matches('[').trim_end_matches(']').parse().or_else(|_| t.parse::<SocketAddr>().map(|a| a.ip())).ok()
 }
-/// With IPv6, a home has up to 256 networks, and a rented server can have as many homes' worth. The first
-/// counts as one visitor, and everyone in a block of the second size has twice as much between them.
+/// Everything one visitor counts as, the narrowest first. With IPv6, a phone has one network to itself, a home
+/// has up to 256, and a rented server up to 256 times that. Each wider one has room for one more visitor's
+/// worth, so that nobody gets everyone's share by moving, and a neighbour can't use up yours alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Visitor {
-    home: String,
-    block: Option<String>,
-}
+struct Visitor(Vec<String>);
 impl Visitor {
     fn at(ip: IpAddr) -> Self {
         match ip.to_canonical() {
-            IpAddr::V4(ip) => Self { home: ip.to_string(), block: None },
+            IpAddr::V4(ip) => Self(vec![ip.to_string()]),
             IpAddr::V6(ip) => {
                 let [a, b, c, d, ..] = ip.segments();
-                Self { home: format!("{a:x}:{b:x}:{c:x}:{:x}/56", d & 0xff00), block: Some(format!("{a:x}:{b:x}:{c:x}/48")) }
+                Self(vec![format!("{a:x}:{b:x}:{c:x}:{d:x}/64"), format!("{a:x}:{b:x}:{c:x}:{:x}/56", d & 0xff00), format!("{a:x}:{b:x}:{c:x}/48")])
             }
         }
+    }
+    /// Each of them, with how many times one visitor's share it has.
+    fn shares(&self) -> impl Iterator<Item = (&String, u32)> {
+        self.0.iter().zip(1..)
     }
 }
 /// Places by visitor, so that one of them can't take everyone's.
@@ -765,10 +768,7 @@ impl Places {
             if all.len() > 10_000 {
                 all.retain(|_, s| Arc::strong_count(s) > 1);
             }
-            [(Some(who.home), each), (who.block, each * 2)]
-                .into_iter()
-                .filter_map(|(k, n)| Some(all.entry(k?).or_insert_with(|| Arc::new(Semaphore::new(n))).clone()))
-                .collect()
+            who.shares().map(|(k, n)| all.entry(k.clone()).or_insert_with(|| Arc::new(Semaphore::new(each * n as usize))).clone()).collect()
         };
         let take = async {
             let mut held = vec![];
@@ -789,17 +789,17 @@ const MISSES_A_MINUTE: u32 = 10;
 impl Misses {
     fn many(&self, who: &Visitor, minute: u64) -> bool {
         let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let over = |k: &String, most| all.as_ref().and_then(|a| a.get(k)).is_some_and(|(m, n)| *m == minute && *n >= most);
-        over(&who.home, MISSES_A_MINUTE) || who.block.as_ref().is_some_and(|b| over(b, MISSES_A_MINUTE * 2))
+        let had = |k: &String| all.as_ref().and_then(|a| a.get(k)).filter(|(m, _)| *m == minute).map_or(0, |(_, n)| *n);
+        who.shares().any(|(k, n)| had(k) >= MISSES_A_MINUTE * n)
     }
-    fn add(&self, who: Visitor, minute: u64) {
+    fn add(&self, who: &Visitor, minute: u64) {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let all = all.get_or_insert_default();
         if all.len() > 10_000 {
             all.retain(|_, (m, _)| *m == minute);
         }
-        for k in [Some(who.home), who.block].into_iter().flatten() {
-            let one = all.entry(k).or_default();
+        for k in &who.0 {
+            let one = all.entry(k.clone()).or_default();
             *one = if one.0 == minute { (minute, one.1 + 1) } else { (minute, 1) };
         }
     }
@@ -826,7 +826,7 @@ async fn all_of(mut body: Body, most: usize) -> Option<Vec<u8>> {
 
 /// Passes a request on to the app's API, for a site with nothing else in front. Whatever goes wrong,
 /// the answer is a bare status, because anyone can cause one.
-async fn proxy(to: String, most: usize, req: Request) -> Response {
+async fn proxy(to: String, most: usize, ours: [&str; 3], req: Request) -> Response {
     let soon = Duration::from_secs(2);
     let busy = || StatusCode::SERVICE_UNAVAILABLE.into_response();
     let who = visitor(&req);
@@ -854,17 +854,20 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     let hop = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "keep-alive", "te", "trailer", "expect", "accept-encoding"];
     // A visitor can write these themselves, and the API may believe them. Some servers take `_` for `-`.
     let claims = |k: &str| {
-        let k = k.replace('_', "-");
-        k.starts_with("x-forwarded-") || ["forwarded", "x-real-ip", "x-client-ip", "via", "x-original-url", "x-original-uri", "x-rewrite-url"].contains(&&*k)
+        let who = ["x-real-ip", "x-client-ip", "true-client-ip", "cf-connecting-ip", "x-cluster-client-ip", "fastly-client-ip", "remote-user", "remote-addr"];
+        k.starts_with("x-forwarded-") || who.contains(&k) || ["forwarded", "via", "x-original-url", "x-original-uri", "x-rewrite-url"].contains(&k)
     };
     // Ones that are only for the gate, as the visitor's side says itself.
     let named = named(&parts.headers);
-    let kept = |k: &str| !hop.contains(&k) && !claims(k) && !named.iter().any(|n| n == k);
+    let kept = |k: &str| {
+        let plain = k.replace('_', "-");
+        !hop.contains(&&*plain) && !claims(&plain) && !named.iter().any(|n| n == k)
+    };
     let mut out = axum::http::Request::builder().method(parts.method).uri(format!("{to}{path}"));
     for (k, v) in parts.headers.iter().filter(|(k, _)| kept(k.as_str())) {
         // The app's API has no business seeing the editor's cookie.
         let v = if k == header::COOKIE {
-            HeaderValue::from_str(&without_ours(&String::from_utf8_lossy(v.as_bytes()))).unwrap_or(HeaderValue::from_static(""))
+            HeaderValue::from_str(&without_ours(&String::from_utf8_lossy(v.as_bytes()), &ours)).unwrap_or(HeaderValue::from_static(""))
         } else {
             v.clone()
         };
@@ -921,7 +924,8 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
     let named = self::named(&head.headers);
     for (k, v) in &head.headers {
         // A cookie with one of our names would take the place of the editor's.
-        let ours = *k == header::SET_COOKIE && OURS.iter().any(|n| v.as_bytes().trim_ascii_start().starts_with(n.as_bytes()));
+        let name = |v: &HeaderValue| v.as_bytes().split(|b| *b == b'=' || *b == b';').next().map(|n| n.trim_ascii().to_vec()).unwrap_or_default();
+        let ours = *k == header::SET_COOKIE && ours.iter().any(|n| name(v).eq_ignore_ascii_case(n.as_bytes()));
         if !hop.contains(&k.as_str()) && *k != header::CONTENT_ENCODING && !ours && !named.iter().any(|n| n == k.as_str()) {
             res.headers_mut().append(k, v.clone());
         }
@@ -930,23 +934,52 @@ async fn proxy(to: String, most: usize, req: Request) -> Response {
 }
 
 /// Whether a path could lead out of the one that was opened, by the reading of any server behind this one:
-/// some read names twice, and some leave out what follows a `;`.
+/// some read names twice, and some leave out what follows a `;`. One that still isn't plain after a few
+/// readings is refused, so a long one costs no more than a few looks at it.
 fn climbs(path: &str) -> bool {
-    let mut p = path.to_lowercase();
-    while p.contains("%25") {
-        p = p.replace("%25", "%");
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16)).map(|d| d as u8);
+    let mut p = path.as_bytes().to_vec();
+    for reading in 0..4 {
+        // A slash that was written as a number is one that the address didn't show.
+        let slashes = |p: &[u8]| p.iter().filter(|b| **b == b'/').count();
+        if p.contains(&b'\\') || p.split(|b| *b == b'/').any(|s| matches!(s.split(|b| *b == b';').next(), Some(b"." | b".."))) {
+            return true;
+        }
+        let (mut next, mut i) = (Vec::with_capacity(p.len()), 0);
+        while i < p.len() {
+            match (p[i], hex(p.get(i + 1)), hex(p.get(i + 2))) {
+                (b'%', Some(a), Some(b)) => {
+                    next.push(a << 4 | b);
+                    i += 3;
+                }
+                (b, ..) => {
+                    next.push(b);
+                    i += 1;
+                }
+            }
+        }
+        if next.len() == p.len() {
+            return false;
+        }
+        if slashes(&next) > slashes(&p) || reading == 3 {
+            return true;
+        }
+        p = next;
     }
-    let p = p.replace("%2e", ".").replace("%3b", ";");
-    p.contains('\\') || p.contains("%2f") || p.contains("%5c") || p.split('/').any(|s| matches!(s.split(';').next(), Some("." | "..")))
+    true
 }
 /// The headers that `Connection` says are only for the next server.
 fn named(h: &HeaderMap) -> Vec<String> {
     h.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(|n| n.trim().to_lowercase()).collect()
 }
 
-const OURS: [&str; 6] = ["live=", "live-gate=", "live-trip=", "__Host-Http-live=", "__Host-Http-live-gate=", "__Host-Http-live-trip="];
-fn without_ours(cookies: &str) -> String {
-    cookies.split(';').map(str::trim).filter(|c| !OURS.iter().any(|n| c.starts_with(n))).collect::<Vec<_>>().join("; ")
+/// The names of our cookies. The app may have one of its own called `live`, where ours has the longer name.
+fn ours(secure: bool) -> [&'static str; 3] {
+    [Door::App.cookie(secure), Door::Gate.cookie(secure), trip_name(secure)]
+}
+fn without_ours(cookies: &str, ours: &[&str]) -> String {
+    let name = |c: &str| c.split('=').next().unwrap_or_default().trim().to_string();
+    cookies.split(';').map(str::trim).filter(|c| !ours.iter().any(|n| name(c).eq_ignore_ascii_case(n))).collect::<Vec<_>>().join("; ")
 }
 
 // ---- the gate's own address ----
@@ -996,8 +1029,11 @@ async fn signin_post(State(g): State<G>, req: Request) -> Reply {
     Ok(res)
 }
 
+fn trip_name(secure: bool) -> &'static str {
+    if secure { "__Host-Http-live-trip" } else { "live-trip" }
+}
 fn trip_cookie(g: &Gate, value: &str, life: u64) -> Result<HeaderValue> {
-    let (name, secure) = if g.secure() { ("__Host-Http-live-trip", "; Secure") } else { ("live-trip", "") };
+    let (name, secure) = (trip_name(g.secure()), if g.secure() { "; Secure" } else { "" });
     Ok(HeaderValue::from_str(&format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={life}{secure}"))?)
 }
 
@@ -1025,11 +1061,12 @@ async fn company_back(State(g): State<G>, req: Request) -> Reply {
     if g.company.is_none() {
         return Ok(nothing(&g));
     }
-    let name = if g.secure() { "__Host-Http-live-trip=" } else { "live-trip=" };
+    let name = trip_name(g.secure());
     let Ok(Query(back)) = Query::<company::Back>::try_from_uri(req.uri()) else { return Ok(again()) };
     let cookies = req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
-    let trip: Option<company::Trip> =
-        cookies.filter_map(|c| c.trim().strip_prefix(name)).find_map(|v| serde_json::from_str(g.auth.unsign(v)?.strip_prefix("trip\n")?).ok());
+    let trip: Option<company::Trip> = cookies
+        .filter_map(|c| c.trim().strip_prefix(name))
+        .find_map(|v| serde_json::from_str(g.auth.unsign(v.strip_prefix('=')?)?.strip_prefix("trip\n")?).ok());
     let Some(trip) = trip else { return Ok(again()) };
     if !trip.fits(&back) {
         // The cookie may belong to a sign-in in another tab, so it stays.
@@ -1037,19 +1074,19 @@ async fn company_back(State(g): State<G>, req: Request) -> Reply {
         return Ok(again());
     }
     let from = visitor(&req);
-    if from.as_ref().is_some_and(|v| MISSES.many(v, now() / 60)) {
-        log::limited("a sign-in with a company account was put off", "too many from the same place went wrong this minute");
-        return Ok(again());
-    }
     let me = g.clone();
     let done = few_at_a_time(&COMING_BACK, from.clone(), move || {
+        // Only once it has a place, or a crowd sent at once would all be let through before the first has failed.
+        if from.as_ref().is_some_and(|v| MISSES.many(v, now() / 60)) {
+            log::limited("a sign-in with a company account was put off", "too many from the same place went wrong this minute");
+            return Ok(None);
+        }
+        let miss = || from.iter().for_each(|v| MISSES.add(v, now() / 60));
         let who = match me.company.as_ref().expect("checked above").finish(&trip, &back) {
             Ok(who) => who,
             Err(e) => {
                 log::limited("a sign-in with a company account didn't work", &format!("{e:#}"));
-                if let Some(v) = from {
-                    MISSES.add(v, now() / 60);
-                }
+                miss();
                 return Ok(None);
             }
         };
@@ -1057,6 +1094,7 @@ async fn company_back(State(g): State<G>, req: Request) -> Reply {
             Ok(p) => Some(me.auth.session(&p, Door::Gate)?),
             Err(e) => {
                 log::limited("a sign-in with a company account was refused", &format!("{e:#}"));
+                miss();
                 None
             }
         }))
@@ -1101,8 +1139,9 @@ async fn signout(State(g): State<G>, headers: HeaderMap) -> Reply {
     if !own_form(&g, &headers) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
-    if let Some(who) = g.who(&headers, Door::Gate) {
-        g.auth.sign_out(&who.email)?;
+    // Also when the list can't be read just now. Otherwise this would say nothing, and end nothing.
+    if let Some(c) = g.cookie(&headers, Door::Gate) {
+        g.auth.sign_out_with(&c)?;
     }
     Ok(Redirect::to("/").into_response())
 }
@@ -1231,10 +1270,12 @@ mod tests {
         let at = |s: &str| network(s.as_bytes()).map(Visitor::at);
         assert_eq!(at(" 192.0.2.1:443 "), at("::ffff:192.0.2.1"));
         assert_ne!(at("192.0.2.1"), at("192.0.2.2"));
-        // One home, whichever of its networks. Then two homes in one block, and then another block.
-        assert_eq!(at("2001:db8:1:2200::1"), at("[2001:db8:1:22ff:9::1]:80"));
-        let (a, b, c) = (at("2001:db8:1:2200::1").unwrap(), at("2001:db8:1:2300::1").unwrap(), at("2001:db8:2:2200::1").unwrap());
-        assert!(a.home != b.home && a.block == b.block && a.block != c.block);
+        assert_eq!(at("2001:db8:1:2200::1"), at("[2001:db8:1:2200:9::1]:80"));
+        // What two visitors have in common: a network in one home, a home in one block, and nothing.
+        let same = |a: &str, b: &str| at(a).unwrap().0.iter().zip(&at(b).unwrap().0).filter(|(a, b)| a == b).count();
+        assert_eq!(same("2001:db8:1:2200::1", "2001:db8:1:22ff::1"), 2);
+        assert_eq!(same("2001:db8:1:2200::1", "2001:db8:1:2300::1"), 1);
+        assert_eq!(same("2001:db8:1:2200::1", "2001:db8:2:2200::1"), 0);
         assert!(at("unknown").is_none() && at("").is_none());
     }
 
@@ -1243,14 +1284,17 @@ mod tests {
         let m = Misses(Mutex::new(None));
         let at = |s: &str| Visitor::at(s.parse().unwrap());
         for _ in 0..10 {
-            assert!(!m.many(&at("192.0.2.1"), 5));
-            m.add(at("192.0.2.1"), 5);
-            m.add(at("2001:db8:0:100::"), 5);
-            m.add(at("2001:db8:0:200::"), 5);
+            assert!(!m.many(&at("192.0.2.1"), 5) && !m.many(&at("2001:db8:0:100::"), 5));
+            m.add(&at("192.0.2.1"), 5);
+            m.add(&at("2001:db8:0:100::"), 5);
         }
         assert!(m.many(&at("192.0.2.1"), 5) && !m.many(&at("192.0.2.2"), 5) && !m.many(&at("192.0.2.1"), 6));
-        assert!(m.many(&at("2001:db8:0:300::"), 5), "the whole block");
-        assert!(!m.many(&at("2001:db8:1:300::"), 5));
+        // One network can't use up its neighbours' share. Two can, in one home, and three in a block.
+        assert!(m.many(&at("2001:db8:0:100::"), 5) && !m.many(&at("2001:db8:0:101::"), 5));
+        (0..10).for_each(|_| m.add(&at("2001:db8:0:101::"), 5));
+        assert!(m.many(&at("2001:db8:0:102::"), 5) && !m.many(&at("2001:db8:0:200::"), 5));
+        (0..10).for_each(|_| m.add(&at("2001:db8:0:200::"), 5));
+        assert!(m.many(&at("2001:db8:0:300::"), 5) && !m.many(&at("2001:db8:1:300::"), 5));
     }
 
     #[test]
@@ -1265,10 +1309,18 @@ mod tests {
             "/api/..%3ba=b/x",
             "/api/a%2fb",
             "/api/%255c",
+            "/api/%25%32%65%25%32%65/admin",
+            "/api/%252%65%252%65/admin",
+            "/api/%2%65%2%65/admin",
+            "/api/%25%32%66x",
+            "/api/%2e%2e%3bx/y",
             "/api/a\\b",
         ] {
             assert!(climbs(p), "{p}");
         }
+        let long = format!("/api/%{}", "25".repeat(30_000));
+        let t = std::time::Instant::now();
+        assert!(climbs(&long) && t.elapsed() < Duration::from_millis(200));
         for p in ["/api/x", "/api/100%25", "/api/a..b", "/api/a;v=1/b", "/api/...", "/api/%41"] {
             assert!(!climbs(p), "{p}");
         }

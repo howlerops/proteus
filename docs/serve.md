@@ -89,7 +89,9 @@ proteus-gate remove --data /var/lib/proteus ana@example.com
 
 Without company accounts, `invite` prints a link that works once, for 15 minutes. People stay signed in for 2 hours on the site and 8 on the gate's page, or until 30 minutes pass without work. After 2 hours on the site, pressing **Edit the site** on the gate's page is enough. After the rest, they need a new link. With company accounts both last 2 hours, and **Sign in** on the gate's page starts them again. `remove` ends their access at once, on every device. It also deletes their AI agent's sign-in. Their unsent changes stay in the data folder, but nobody gets them back, not even the same person invited again.
 
-The list is `people.json` in the data folder. If you edit it by hand and something is wrong with it, nobody can edit, and every command says so and changes nothing until it's right again.
+The list is `people.json` in the data folder. If you edit it by hand and something is wrong with it, nobody can edit, and every command says so and changes nothing until it's right again. Add people with `invite`, not by hand: someone who was typed in can't edit until they're invited.
+
+One gate at a time can run on a data folder. Give a staging gate its own.
 
 ## 5. Check pull requests
 

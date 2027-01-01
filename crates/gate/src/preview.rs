@@ -55,6 +55,9 @@ pub struct Preview {
     /// It ends when they sign out or are taken off the list.
     since: String,
     epoch: String,
+    /// It ends with a change of how people sign in, as their sessions do.
+    #[serde(default)]
+    from: String,
     pub dir: PathBuf,
     pub ends: u64,
     /// Nothing for one that was made by hand.
@@ -63,12 +66,14 @@ pub struct Preview {
 }
 
 impl Auth {
-    pub fn add_preview(&self, owner: &str, dir: PathBuf, ask: Option<Asked>) -> Result<String> {
+    /// Open for two hours, though never past `most`, when the session it's opened from ends.
+    pub fn add_preview(&self, owner: &str, dir: PathBuf, ask: Option<Asked>, most: Option<u64>) -> Result<String> {
         ensure!(dir.join("index.html").is_file(), "{} has no index.html", dir.display());
         let who = self.person(owner).with_context(|| format!("{owner} isn't an editor"))?;
         let all = self.dir.join("previews");
         super::auth::private_dir(&all)?;
-        let p = Preview { epoch: self.epoch(&who.email), owner: who.email, since: who.since, dir: dir.canonicalize()?, ends: now() + HOURS * 3600, ask };
+        let ends = (now() + HOURS * 3600).min(most.unwrap_or(u64::MAX));
+        let p = Preview { epoch: self.epoch(&who.email), owner: who.email, since: who.since, from: self.way().into(), dir: dir.canonicalize()?, ends, ask };
         let mut id = None;
         for e in std::fs::read_dir(&all)? {
             let name = e?.file_name().to_string_lossy().into_owned();
@@ -92,7 +97,7 @@ impl Auth {
             return None;
         }
         let p: Preview = serde_json::from_slice(&std::fs::read(self.dir.join("previews").join(id)).ok()?).ok()?;
-        (p.ends > now() && self.person(&p.owner).is_some_and(|x| x.since == p.since) && self.epoch(&p.owner) == p.epoch).then_some(p)
+        (p.ends > now() && p.from == self.way() && self.person(&p.owner).is_some_and(|x| x.since == p.since) && self.epoch(&p.owner) == p.epoch).then_some(p)
     }
 }
 

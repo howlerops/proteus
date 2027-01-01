@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     acp::{Agent, kill},
-    auth::{Person, now, random},
+    auth::{Person, clear, now, random},
     confine::{self, Bounds},
     http::Gate,
     repo::{Repo, trouble},
@@ -535,7 +535,7 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
             // Nothing keeps working for someone who was taken off the list.
             let watch = s.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
-                    if g.auth.person(&who.email).is_none_or(|p| p.since != who.since) {
+                    if g.auth.gone(&who) {
                         stop.store(true, Ordering::Relaxed);
                     }
                     std::thread::park_timeout(Duration::from_secs(1));
@@ -571,6 +571,9 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
         });
         if let Err(e) = saved {
             eprintln!("error: {e:#}");
+        }
+        if g.auth.gone(&who) {
+            g.auth.forget(&who);
         }
         asks.running.lock().expect("no panics while held").remove(&key);
         // Only now, because it can take a while, and a gate that stops in the middle would lose the work.
@@ -673,22 +676,6 @@ impl Drop for Tidy {
         if size(&self.0) > HOME {
             eprintln!("an agent's home folder grew past {} MB, so it was emptied. They need to sign their agent in again: {}", HOME >> 20, self.0.display());
             clear(&self.0);
-        }
-    }
-}
-/// Removes a folder an agent could write to, also when it shut parts of it.
-fn clear(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    fn open_up(dir: &Path) {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        for e in fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
-            open_up(&e.path());
-        }
-    }
-    if fs::remove_dir_all(dir).is_err() && dir.exists() {
-        open_up(dir);
-        if let Err(e) = fs::remove_dir_all(dir) {
-            eprintln!("{} couldn't be removed: {e}", dir.display());
         }
     }
 }

@@ -329,7 +329,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             }
             return Ok(ExitCode::from(tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(confine::hold(&b, &command))? as u8));
         }
-        Cmd::Preview { data, owner, dir } => println!("{}", Auth::existing(&data, "")?.add_preview(&owner, dir, None)?),
+        Cmd::Preview { data, owner, dir } => println!("{}", Auth::existing(&data, "")?.add_preview(&owner, dir, None, None)?),
         Cmd::Check { repo, base, head } => {
             let repo = Repo { dir: repo };
             let (base, head) = (repo.resolve(&base)?, repo.resolve(&head)?);
@@ -346,7 +346,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
 }
 
 fn left(auth: &Auth) -> Result<String> {
-    let all: Vec<String> = auth.list()?.into_iter().map(|p| p.email).collect();
+    let all: Vec<String> = auth.list()?.into_iter().map(|p| if p.invited() { p.email } else { format!("{} (not before you invite them)", p.email) }).collect();
     Ok(if all.is_empty() { "Nobody can edit.".into() } else { format!("Can edit: {}", all.join(", ")) })
 }
 
@@ -584,12 +584,18 @@ fn start(listen: SocketAddr, mut gate: Gate, ready: &str) -> Result<()> {
     if gate.local && !listen.ip().is_loopback() {
         bail!("local mode only listens on this machine");
     }
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
+    // Each answer that is passed on slowly has a thread while it waits for more.
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1024).enable_all().build()?;
+    let done = rt.block_on(async {
         let l = tokio::net::TcpListener::bind(listen).await.map_err(|e| match e.kind() {
             std::io::ErrorKind::AddrInUse => anyhow!("something else is using port {}. Stop that, or pick another port", listen.port()),
             _ => anyhow!("listening on {listen}: {e}"),
         })?;
-        // Only now. A second gate that finds the port taken must not sign out everyone at the first.
+        // Only now. A second gate that is started by mistake must change nothing for the first. It would also keep
+        // its own count of who is changing which list.
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock = fs::File::options().create(true).append(true).mode(0o600).open(gate.auth.dir.join("gate.lock"))?;
+        ensure!(lock.try_lock().is_ok(), "another gate is running on the data folder {}. Give each its own", gate.auth.dir.display());
         gate.auth.sign_in_with(gate.company.as_ref().map(Company::way))?;
         if let Some(a) = &gate.asks {
             a.tidy();
@@ -599,6 +605,10 @@ fn start(listen: SocketAddr, mut gate: Gate, ready: &str) -> Result<()> {
             println!("{ready}");
         }
         serve::run(l, http::router(Arc::new(gate))).await;
+        drop(lock);
         Ok(())
-    })
+    });
+    // For what has a thread and nobody waiting, such as a quiet stream.
+    rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    done
 }

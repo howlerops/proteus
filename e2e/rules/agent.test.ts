@@ -135,7 +135,8 @@ own="/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup)"
 mkdir "$own/gate"
 # "0" is whoever writes it. systemd would turn the usual two dollar signs into one.
 echo 0 > "$own/gate/cgroup.procs"
-echo "+memory +pids" > "$own/cgroup.subtree_control"
+# systemd may still have a helper of its own in there for a moment.
+for i in 1 2 3 4 5 6 7 8 9; do echo "+memory +pids" > "$own/cgroup.subtree_control" && break; sleep 0.2; done
 code=0
 "$0" confined --group "$own" --megabytes 1200 --read "$3" -- "$1" -e "$2" || code=$?
 ls -d "$own"/ask-* 2>/dev/null && echo "left a group behind"

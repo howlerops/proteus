@@ -83,27 +83,27 @@ test('visitors who read slowly hold up nobody', async () => {
 })
 
 test('one visitor can’t take every place', async () => {
-  const held = Array.from({ length: 80 }, () => ask('/api/wait', from(1)).catch(() => undefined))
+  const held = Array.from({ length: 120 }, () => ask('/api/wait', from(1)).catch(() => undefined))
   await new Promise((ok) => setTimeout(ok, 500))
   assert.equal((await quick(() => ask('/api/y', from(2)))).text, 'small')
-  assert.ok(waiting.length <= 32, `${waiting.length} at once`)
+  assert.ok(waiting.length <= 64, `${waiting.length} at once`)
   // What they write in front of their own address changes nothing.
   assert.equal((await ask('/api/y', { 'x-forwarded-for': '192.0.2.2, 192.0.2.1' })).status, 503)
   for (let i = 0; i < 40 && waiting.length; i++) (waiting.splice(0).forEach((r) => r.end('late')), await new Promise((ok) => setTimeout(ok, 50)))
   const all = await Promise.all(held)
-  assert.equal(all.filter((a) => a?.text === 'late').length, 32)
+  assert.equal(all.filter((a) => a?.text === 'late').length, 64)
   assert.ok(all.every((a) => !a || [200, 503].includes(a.status)))
   assert.equal((await quick(() => ask('/api/y', from(1)))).text, 'small')
 })
 
 test('nor by hanging up each time', async () => {
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 120; i++) {
     const s = stuck('GET /api/wait HTTP/1.1')
     s.write('x-forwarded-for: 192.0.2.3\r\n\r\n')
     setTimeout(() => s.destroy(), 20)
   }
   await new Promise((ok) => setTimeout(ok, 500))
-  assert.ok(waiting.length > 0 && waiting.length <= 32, `${waiting.length} at once`)
+  assert.ok(waiting.length > 0 && waiting.length <= 64, `${waiting.length} at once`)
   assert.equal((await quick(() => ask('/api/y', from(4)))).text, 'small')
   for (let i = 0; i < 40 && waiting.length; i++) (waiting.splice(0).forEach((r) => r.end('late')), await new Promise((ok) => setTimeout(ok, 50)))
 })

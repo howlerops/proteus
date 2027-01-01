@@ -18,7 +18,7 @@ use proteus_core::plain;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::company::Who;
+use crate::{company::Who, log};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -36,6 +36,10 @@ impl Person {
     /// What their things are kept under. An address can pass to someone else, who must not find them there.
     pub fn key(&self) -> String {
         digest(&format!("{}\n{}", self.email, self.since))
+    }
+    /// Someone typed into the list by hand can't be told from the next person with that address until they're invited.
+    pub fn invited(&self) -> bool {
+        !self.since.is_empty()
     }
     fn at(&self, issuer: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.issuer == issuer)
@@ -164,12 +168,20 @@ fn put(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let write = || {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
+        // Made by root, such as with sudo, it would be one the gate can't read.
+        alike(&tmp, if path.exists() { path } else { path.parent().unwrap_or(path) })?;
         if sync {
             f.sync_all()?;
         }
         fs::rename(&tmp, path)
     };
     Ok(write().inspect_err(|_| _ = fs::remove_file(&tmp))?)
+}
+/// Gives a file or folder the owner that another one has.
+fn alike(new: &Path, old: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let (is, want) = (fs::metadata(new)?, fs::metadata(old)?);
+    if is.uid() == want.uid() { Ok(()) } else { chown(new, Some(want.uid()), Some(want.gid())) }
 }
 /// Writes less over more, which takes no room. Cut off in the middle, it leaves a list that lets nobody in.
 fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -186,8 +198,30 @@ fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
 /// A folder only the gate's own user can open, whoever could before.
 pub fn private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if !dir.exists() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        if let Some(up) = dir.parent().filter(|p| p.join("key").exists()) {
+            alike(dir, up)?;
+        }
+    }
     Ok(fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?)
+}
+
+/// Removes a folder an agent could write to, also when it shut parts of it.
+pub fn clear(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_up(dir: &Path) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        for e in fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            open_up(&e.path());
+        }
+    }
+    if fs::remove_dir_all(dir).is_err() && dir.exists() {
+        open_up(dir);
+        if let Err(e) = fs::remove_dir_all(dir) {
+            eprintln!("{} couldn't be removed: {e}", dir.display());
+        }
+    }
 }
 
 impl Auth {
@@ -228,6 +262,9 @@ impl Auth {
                 );
             }
         }
+        if company == self.company {
+            return Ok(());
+        }
         self.company = company;
         write_for_good(&self.dir.join("company"), self.company.as_bytes())
     }
@@ -264,7 +301,8 @@ impl Auth {
     }
     /// For requests. A list that can't be read lets nobody in.
     pub fn people(&self) -> Vec<Person> {
-        self.list().unwrap_or_default()
+        let all = self.list().inspect_err(|e| log::limited("the list of people", &format!("{e:#}")));
+        all.unwrap_or_default().into_iter().filter(Person::invited).collect()
     }
     /// For commands, and for anything that writes the list back. Taking one that can't be read for an empty one
     /// would lose everybody on it, and whose account is whose.
@@ -274,7 +312,8 @@ impl Auth {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs::symlink_metadata(&file).is_err() => return Ok(vec![]),
             t => t.map_err(anyhow::Error::from),
         };
-        let all = text.and_then(|t| Ok(serde_json::from_slice(&t)?));
+        let all = text.and_then(|t| Ok(serde_json::from_slice::<Vec<Person>>(&t)?));
+        let all = all.map(|all| all.into_iter().map(|p| Person { email: address(&p.email), ..p }).collect());
         all.with_context(|| format!("{} can't be read, so nobody can edit. Put it right, or put back a copy", file.display()))
     }
 
@@ -293,7 +332,8 @@ impl Auth {
         ensure!(!name.trim().is_empty() && !name.chars().any(|c| c.is_control() || "<>".contains(c)), "that name can't be used");
         let _held = self.alone()?;
         let mut all = self.list()?;
-        let (since, mut accounts) = all.iter().find(|x| x.email == *email).map_or_else(|| (random(), vec![]), |x| (x.since.clone(), x.accounts.clone()));
+        let (since, mut accounts) =
+            all.iter().find(|x| x.email == *email && x.invited()).map_or_else(|| (random(), vec![]), |x| (x.since.clone(), x.accounts.clone()));
         if let Some(id) = account {
             let issuer = self.company().context("this gate doesn't use company accounts. Start it with --oidc-issuer first")?;
             ensure!(!id.trim().is_empty(), "the account is empty");
@@ -318,7 +358,7 @@ impl Auth {
         let id = if account.id.contains('\'') { format!("{:?}, which has an odd name", account.id) } else { format!("'{}'", account.id) };
         let _held = self.alone()?;
         let mut all = self.list()?;
-        if let Some(p) = all.iter().find(|p| p.accounts.contains(&account)) {
+        if let Some(p) = all.iter().find(|p| p.accounts.contains(&account) && p.invited()) {
             return Ok(p.clone());
         }
         let Some(email) = &who.email else {
@@ -330,7 +370,7 @@ impl Auth {
         // Some letters that aren't ASCII turn into ones that are when they're made small.
         ensure!(email.is_ascii(), "the address of account {id} has unusual letters in it");
         let email = email.to_lowercase();
-        let p = all.iter_mut().find(|p| p.email == email).with_context(|| format!("{:?} isn't on the list", plain(&email, 100)))?;
+        let p = all.iter_mut().find(|p| p.email == email && p.invited()).with_context(|| format!("{:?} isn't on the list", plain(&email, 100)))?;
         if p.at(&account.issuer).is_some() {
             let email = plain(&email, 100);
             bail!("{email:?} signed in with another account before, and now account {id} has that address. If it's them, remove them and invite them again");
@@ -353,15 +393,23 @@ impl Auth {
         if let Err(e) = self.sign_out(email) {
             eprintln!("{email} is off the list, but not everything of theirs could be cleared away: {e:#}");
         }
-        for key in gone.iter().map(Person::key) {
-            let _ = fs::remove_dir_all(self.dir.join("ask/home").join(&key));
-            for e in fs::read_dir(self.dir.join("ask/out")).into_iter().flatten().flatten() {
-                if e.file_name().to_string_lossy().starts_with(&key) {
-                    let _ = fs::remove_dir_all(e.path());
-                }
+        gone.iter().for_each(|p| self.forget(p));
+        Ok(())
+    }
+    /// Clears what an agent kept for someone who is off the list. An agent that is still at work can write more,
+    /// so the gate does this again when it has stopped.
+    pub fn forget(&self, who: &Person) {
+        let key = who.key();
+        clear(&self.dir.join("ask/home").join(&key));
+        for e in fs::read_dir(self.dir.join("ask/out")).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&key) {
+                clear(&e.path());
             }
         }
-        Ok(())
+    }
+    /// Whether someone was taken off the list, as far as the list can be read.
+    pub fn gone(&self, who: &Person) -> bool {
+        self.list().is_ok_and(|all| !all.iter().any(|p| p.email == who.email && p.since == who.since))
     }
 
     pub fn person(&self, email: &str) -> Option<Person> {
@@ -402,9 +450,8 @@ impl Auth {
         if let Some(p) = &parent {
             let p = self.read_session(&self.dir.join("sessions").join(p), Door::Gate).context("the session that opened this one is over")?.0;
             ensure!(p.epoch == epoch && p.email == who.email, "the session that opened this one is over");
-            if company {
-                life = life.min(p.ends.saturating_sub(now()));
-            }
+            // Past that, there would be no page left to sign out on.
+            life = life.min(p.ends.saturating_sub(now()));
         }
         let cookie = self.cookie(&random(), 0);
         let s = Session {
@@ -491,7 +538,16 @@ impl Auth {
 
     fn each_session(&self, gone: impl Fn(&Session) -> bool) -> Result<()> {
         for e in fs::read_dir(self.dir.join("sessions"))? {
-            let path = e?.path();
+            let e = e?;
+            let path = e.path();
+            // Another request may be writing one right now. Only one that was left behind long ago goes.
+            if e.file_name().to_string_lossy().contains('.') {
+                let old = e.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|t| t.as_secs() > 3600);
+                if old {
+                    let _ = fs::remove_file(path);
+                }
+                continue;
+            }
             let s = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Session>(&b).ok());
             if s.is_none_or(|s| gone(&s)) {
                 let _ = fs::remove_file(path);
@@ -507,6 +563,28 @@ impl Auth {
         self.each_session(|s| s.email == *email)?;
         // With a full disk, the sessions that just went have made some room.
         first.or_else(|_| write_for_good(&file, random().as_bytes()))
+    }
+    /// The same for whoever's cookie this is, without asking the list, which may be out of order just now.
+    pub fn sign_out_with(&self, cookie: &str) -> Result<()> {
+        let Some(s) = self.open_cookie(cookie).and_then(|_| serde_json::from_slice::<Session>(&fs::read(self.session_file(cookie)).ok()?).ok()) else {
+            return Ok(());
+        };
+        self.sign_out(&s.email)
+    }
+    /// Makes a session end sooner.
+    pub fn shorten(&self, cookie: &str, secs: u64) -> Result<()> {
+        let file = self.session_file(cookie);
+        let mut s: Session = serde_json::from_slice(&fs::read(&file)?)?;
+        s.ends = s.ends.min(now() + secs);
+        write_private(&file, &serde_json::to_vec(&s)?)
+    }
+    /// When a session ends, however much is done with it.
+    pub fn ends(&self, cookie: &str, door: Door) -> Option<u64> {
+        Some(self.read_session(&self.session_file(cookie), door)?.0.ends)
+    }
+    /// How people sign in here now.
+    pub fn way(&self) -> &str {
+        &self.company
     }
     fn sweep(&self) {
         let _ = self.each_session(|s| s.ends <= now() || s.idle <= now());

@@ -180,7 +180,11 @@ impl Target {
             self.repo.unpush(&self.remote, &name)?;
             bail!("{} was removed while sending", who.email);
         }
-        keep(Left { id: id.clone(), commit })?;
+        if let Err(e) = keep(Left { id: id.clone(), commit }) {
+            // Or each try would leave one more that nobody knows of.
+            self.repo.unpush(&self.remote, &name)?;
+            return Err(e);
+        }
         let picked = self.named(live, views, views.iter().filter(|v| set.changes.iter().any(|c| c.id == v.id)))?;
         let url = match &self.host {
             Host::None => None,

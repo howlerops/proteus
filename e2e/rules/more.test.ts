@@ -90,9 +90,13 @@ test('over https the cookies are locked down, and a browser that hides where a r
   for (const host of ['APP.example.com', 'app.example.com:443']) assert.match((await ask(`${app}/`, { headers: { ...PAGE, host, cookie: e.app } })).text, SIGNS, host)
 })
 
-test('a cookie from one gate opens no other, even on the same data folder', async () => {
+test('a cookie from one gate opens no other, even with the same key and people', async () => {
   const e = await editor('http')
-  const other = spawn(gateBinary, args({ data: w.data, listen: '127.0.0.1:4713', 'app-origin': 'http://staging.localhost:4713', 'gate-origin': 'http://gate2.localhost:4713', proxy: '' }), { stdio: ['ignore', 'ignore', 'pipe'] })
+  const no = w.cli(...args({ data: w.data, listen: '127.0.0.1:4713', 'gate-origin': 'http://gate2.localhost:4713', proxy: '' }))
+  assert.match(no.err, /another gate is running on the data folder/)
+  const data = join(tmp, 'staging')
+  cpSync(w.data, data, { recursive: true })
+  const other = spawn(gateBinary, args({ data, listen: '127.0.0.1:4713', 'app-origin': 'http://staging.localhost:4713', 'gate-origin': 'http://gate2.localhost:4713', proxy: '' }), { stdio: ['ignore', 'ignore', 'pipe'] })
   await new Promise<void>((ok) => other.stderr!.on('data', (d) => String(d).includes('listening') && ok()))
   assert.match((await send(`${w.app}/`, { headers: { ...PAGE, cookie: e.app } })).text, SIGNS)
   assert.doesNotMatch((await send('http://staging.localhost:4713/', { headers: { ...PAGE, cookie: e.app } })).text, SIGNS)
