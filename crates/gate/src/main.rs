@@ -25,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -605,10 +606,11 @@ fn start(listen: SocketAddr, mut gate: Gate, ready: &str) -> Result<()> {
             println!("{ready}");
         }
         serve::run(l, http::router(Arc::new(gate))).await;
+        http::let_sends_finish(Duration::from_secs(60));
         drop(lock);
         Ok(())
     });
     // For what has a thread and nobody waiting, such as a quiet stream.
-    rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    rt.shutdown_timeout(Duration::from_secs(10));
     done
 }

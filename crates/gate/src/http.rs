@@ -6,7 +6,10 @@ use std::{
     io::Read,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -1175,9 +1178,27 @@ async fn review(g: G, who: Person, cookie: String, pick: Option<Vec<u32>>, note:
     Ok(view::page(title, view::send(&open, &asks, pick.as_deref(), list.set.version, &token, &app, note.as_deref())).into_response())
 }
 
+static SENDS: AtomicUsize = AtomicUsize::new(0);
+/// Lets Sends finish before the gate stops. Cut off between pushing and writing that down, one would leave a
+/// branch that nobody knows of. Only people who are signed in can hold this up.
+pub fn let_sends_finish(most: Duration) {
+    let until = std::time::Instant::now() + most;
+    while SENDS.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// One Send, from the list that was on screen. The list itself is only held while it's read and while
 /// the result is written down, because fetching, building the branch and asking GitHub take a while.
 fn deliver(g: &Gate, who: &Person, pick: &[u32], version: u64, cookie: &str) -> Result<Result<(usize, usize, Done), Stop>> {
+    struct One;
+    impl Drop for One {
+        fn drop(&mut self) {
+            SENDS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    SENDS.fetch_add(1, Ordering::SeqCst);
+    let _one = One;
     // A second Send waits here, and then finds that the list has moved on.
     let turn = lock_of(&g.sending, who);
     let _held = turn.lock().unwrap_or_else(|e| e.into_inner());

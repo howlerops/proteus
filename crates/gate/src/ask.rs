@@ -178,7 +178,7 @@ impl Asks {
 
     /// Clears what's left over from a run that was cut off. Only for the one gate that is running.
     pub fn tidy(&self) {
-        let _ = fs::remove_dir_all(self.dir.join("jobs"));
+        clear(&self.dir.join("jobs"));
     }
 
     /// Looking up names takes a port too.
@@ -201,7 +201,7 @@ impl Asks {
         if let Some(s) = self.running.lock().expect("no panics while held").get(&(who.key(), id)) {
             s.store(true, Ordering::Relaxed);
         }
-        let _ = fs::remove_dir_all(self.built(who, id));
+        clear(&self.built(who, id));
     }
 
     /// Clean variables, and the limits. `write` is on top of the job's own folder for scratch files.
@@ -562,7 +562,7 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
                     let was = l.asks.len();
                     l.asks.retain(|a| a.id != x || a.sent.is_some());
                     if l.asks.len() < was {
-                        let _ = fs::remove_dir_all(asks.built(&who, x));
+                        clear(&asks.built(&who, x));
                     }
                 }
                 l.set.version += 1;
@@ -652,7 +652,7 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
                 plain(&out)?;
                 let to = asks.built(who, id);
                 fs::create_dir_all(to.parent().expect("has one"))?;
-                let _ = fs::remove_dir_all(&to);
+                clear(&to);
                 fs::rename(&out, &to)?;
                 return Ok((pieces, said));
             }

@@ -222,3 +222,21 @@ test('when Git fails for a moment, nothing is decided on it, and nothing of it s
   assert.equal(w.pulls.length, from)
   assert.match((await e.sendAll()).text, /<h1>Sent/)
 })
+
+test('a gate that is told to stop lets a Send finish first', async () => {
+  const e = await editor(w)
+  await e.words('Todays jobs', 'Jobs for the restart')
+  const before = w.pulls.length
+  // Longer than the gate waits for anything else.
+  const usual = w.slowFetch(7000)
+  const form = e.form(await e.page())
+  const going = e.press(form).catch(() => undefined)
+  await w.fetching()
+  await w.restart()
+  await going
+  usual()
+  assert.equal(w.pulls.length, before + 1)
+  const { state } = await e.api('state')
+  assert.equal(state.sends.length, 1)
+  assert.ok(state.changes.every((c) => c.sent))
+})
