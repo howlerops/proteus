@@ -54,6 +54,9 @@ jobs:
         run: target/debug/proteus-gate trace examples/workshop/apps/web/dist
       - name: Who can ever see the editor, over plain HTTP
         run: pnpm --filter @howlerops/proteus-e2e rules
+        env:
+          # One test needs sudo and systemd to hand out a control group. Without this it would skip itself.
+          PROTEUS_CONTROL_GROUPS: required
 
   browser:
     strategy:

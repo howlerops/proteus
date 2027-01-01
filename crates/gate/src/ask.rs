@@ -27,7 +27,7 @@ use crate::{
     auth::{Person, digest, now, random},
     confine::{self, Bounds},
     http::Gate,
-    repo::Repo,
+    repo::{Repo, trouble},
     send::Stop,
     store::List,
 };
@@ -64,7 +64,7 @@ pub struct Config {
     #[serde(default = "yes")]
     pub confine: bool,
     #[serde(default = "ten")]
-    pub minutes: u64,
+    pub minutes: f64,
     /// How many requests run together.
     #[serde(default = "two")]
     pub at_once: usize,
@@ -78,8 +78,8 @@ fn yes() -> bool {
 fn four_gigabytes() -> u64 {
     4096
 }
-fn ten() -> u64 {
-    10
+fn ten() -> f64 {
+    10.0
 }
 fn two() -> usize {
     2
@@ -117,11 +117,14 @@ pub struct Ask {
     pub pieces: Vec<Piece>,
     #[serde(default)]
     pub sent: Option<String>,
+    /// The person opened its preview.
+    #[serde(default)]
+    pub seen: bool,
 }
 
 impl Ask {
     pub fn view(&self) -> Value {
-        json!({ "id": self.id, "text": self.text, "route": self.route, "step": self.step, "note": self.note, "files": self.pieces.len(), "sent": self.sent })
+        json!({ "id": self.id, "text": self.text, "route": self.route, "step": self.step, "note": self.note, "files": self.pieces.len(), "sent": self.sent, "seen": self.seen })
     }
 }
 
@@ -133,6 +136,8 @@ pub struct Asks {
     slots: (Mutex<usize>, Condvar),
     /// Held while a release is being got ready.
     ready: Mutex<()>,
+    /// Where the kernel can hold each run to its memory, if this machine lets the gate set that.
+    group: Option<PathBuf>,
 }
 
 /// Folders that are made, not written, so changes there mean nothing.
@@ -147,18 +152,20 @@ impl Asks {
     pub fn open(config: Config, data: &Path) -> Result<Self> {
         ensure!(!config.agent.is_empty() && !config.build.is_empty(), "the ask file needs an agent and a build command");
         ensure!(config.out.is_relative() && !config.out.starts_with(".."), "`out` is a folder in the repo");
+        ensure!(config.minutes > 0.0 && config.minutes <= 24.0 * 60.0, "`minutes` is more than none and less than a day");
         let dir = data.join("ask");
-        fs::create_dir_all(&dir)?;
+        crate::auth::private_dir(&dir)?;
         let dir = dir.canonicalize()?;
         // Left over from a run that was cut off.
         let _ = fs::remove_dir_all(dir.join("jobs"));
+        let group = if config.confine { confine::group() } else { None };
         if config.confine {
-            let b = Bounds { write: vec![], read: vec![], ports: vec![], udp: false, megabytes: config.megabytes };
+            let b = Bounds { write: vec![], read: vec![], ports: vec![], udp: false, megabytes: config.megabytes, group: group.clone() };
             let ok = confine::command(&b, &["true".into()])?.stdin(Stdio::null()).status()?.success();
             ensure!(ok, "agents can't be confined on this machine, so requests stay off");
         }
         let slots = (Mutex::new(config.at_once.max(1)), Condvar::new());
-        Ok(Self { config, dir, running: Mutex::default(), slots, ready: Mutex::default() })
+        Ok(Self { config, dir, running: Mutex::default(), slots, ready: Mutex::default(), group })
     }
 
     /// Looking up names takes a port too.
@@ -185,12 +192,12 @@ impl Asks {
     }
 
     /// Clean variables, and the limits. `write` is on top of the job's own folder for scratch files.
-    fn command(&self, run: &[String], home: &Path, tmp: &Path, write: Vec<PathBuf>, ports: Vec<u16>) -> Result<Command> {
+    fn command(&self, run: &[String], home: &Path, tmp: &Path, write: &Path, read: Option<&Path>, ports: Vec<u16>) -> Result<Command> {
         let mut c = if self.config.confine {
-            let mut write = write;
-            write.extend([home.to_path_buf(), tmp.to_path_buf()]);
+            let write = vec![write.to_path_buf(), home.to_path_buf(), tmp.to_path_buf()];
+            let read = self.config.read.iter().cloned().chain(read.map(Path::to_path_buf)).collect();
             confine::command(
-                &Bounds { write, read: self.config.read.clone(), udp: self.config.udp && !ports.is_empty(), ports, megabytes: self.config.megabytes },
+                &Bounds { write, read, udp: self.config.udp && !ports.is_empty(), ports, megabytes: self.config.megabytes, group: self.group.clone() },
                 run,
             )?
         } else {
@@ -232,6 +239,27 @@ impl Asks {
 fn copy(from: &Path, to: &Path) -> Result<()> {
     let ok = Command::new("cp").args(["-a", "--reflink=auto", "--"]).args([from, to]).status()?.success();
     ensure!(ok, "copying {} failed", from.display());
+    Ok(())
+}
+
+/// The same without the packages, which can be most of it: links to the ones already there take their
+/// place. Only for a program the kernel keeps from writing there, or it could change them for everyone.
+/// Never for a build, because the app's own packages are among them and must come from the copy.
+fn copy_code(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let (kind, here, there) = (e.file_type()?, e.path(), to.join(e.file_name()));
+        if kind.is_dir() && e.file_name() == "node_modules" {
+            std::os::unix::fs::symlink(&here, there)?;
+        } else if kind.is_dir() {
+            copy_code(&here, &there)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&here)?, there)?;
+        } else {
+            fs::copy(&here, there)?;
+        }
+    }
     Ok(())
 }
 
@@ -307,9 +335,8 @@ fn collect(dir: &Path, before: &BTreeMap<String, [u8; 32]>, texts: &dyn Fn(&str)
     let paths: BTreeSet<&String> = before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).collect();
     // Made again by every build, so whatever an agent did to them doesn't matter.
     let paths: Vec<&String> = paths.into_iter().filter(|p| !p.contains(".gen.") && !p.ends_with(".tsbuildinfo")).collect();
-    let refuse =
-        |p: &str| Stop(format!("That needs a change to a part of the project only developers touch ({p}), so nothing was kept. Ask a developer for this one."));
-    ensure!(paths.len() <= FILES, Stop("That would change too many files at once. Try asking for a smaller part of it.".into()));
+    let refuse = |p: &str| Stop("This one needs a developer. Nothing changed.".into()).because(format!("only developers may change {p}"));
+    ensure!(paths.len() <= FILES, Stop(BIG.into()).because(format!("it changed too many files: {}", paths.len())));
     let mut out = vec![];
     for p in paths {
         if off_limits(p, roots) || after.get(p).is_some_and(|h| *h == [0; 32]) || before.get(p).is_some_and(|h| *h == [0; 32]) {
@@ -319,7 +346,7 @@ fn collect(dir: &Path, before: &BTreeMap<String, [u8; 32]>, texts: &dyn Fn(&str)
             None => None,
             Some(_) => {
                 let b = read_plain(&dir.join(p))?;
-                ensure!(b.len() <= BYTES, Stop("That would make a file too big. Try asking for a smaller part of it.".into()));
+                ensure!(b.len() <= BYTES, Stop(BIG.into()).because(format!("it made {p} too big")));
                 Some(String::from_utf8(b).map_err(|_| refuse(p))?)
             }
         };
@@ -424,7 +451,9 @@ impl Drop for Slot<'_> {
 /// Adds the request to the person's list and starts on it.
 pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result<u32, String> {
     let Some(asks) = &g.asks else { return Err("Asking isn't set up here.".into()) };
-    if r.text.trim().is_empty() || r.text.chars().count() > 2000 {
+    // What an agent is told is what everyone can see they asked for.
+    let r = Request { text: r.text.lines().map(|l| proteus_core::plain(l, 2001)).collect::<Vec<_>>().join("\n").trim().into(), ..r };
+    if r.text.is_empty() || r.text.chars().count() > 2000 {
         return Err("Say what you'd like in a few sentences.".into());
     }
     let id = list.set.next;
@@ -439,13 +468,14 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
     list.set.version += 1;
     list.asks.push(Ask {
         id,
-        text: r.text.trim().into(),
+        text: r.text.clone(),
         route: r.route.clone(),
         at: now(),
         step: Step::Working,
         note: String::new(),
         pieces: vec![],
         sent: None,
+        seen: false,
     });
     let start = list.clone();
     let (g, who) = (g.clone(), who.clone());
@@ -454,6 +484,8 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
         let key = (who.email.clone(), id);
         let stop = asks.running.lock().expect("no panics while held")[&key].clone();
         let over = AtomicBool::new(false);
+        let job = asks.dir.join("jobs").join(random());
+        let gone = Gone(job.clone());
         let done = std::thread::scope(|s| {
             // Nothing keeps working for someone who was taken off the list.
             let watch = s.spawn(|| {
@@ -465,7 +497,7 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
                 }
             });
             let _end = End(&over, watch.thread());
-            work(&g, asks, &who, id, &start, &r, &stop)
+            work(&g, asks, &who, id, &start, &r, &stop, &job)
         });
         let saved = g.with_list(&who, |l| {
             if let Some(a) = l.asks.iter_mut().find(|a| a.id == id) {
@@ -473,13 +505,10 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
                     Ok((pieces, said)) => (a.step, a.pieces, a.note) = (Step::Ready, pieces, said),
                     Err(e) => {
                         a.step = Step::Failed;
-                        a.note = match e.downcast::<Stop>() {
-                            Ok(s) => s.0,
-                            Err(e) => {
-                                eprintln!("request {id} failed: {e:#}");
-                                "Something went wrong with this one. Try again, or ask a developer.".into()
-                            }
-                        };
+                        // Much of this may be an agent's own words, so nothing in it may pass for the gate's.
+                        let why: String = format!("{e:#}").chars().filter(|c| *c == '\n' || !c.is_control()).take(8000).collect();
+                        eprintln!("request {id} from {} failed: {}", who.email, why.replace('\n', "\n  | "));
+                        a.note = e.downcast::<Stop>().map_or_else(|_| "Something went wrong with this one. Try again, or ask a developer.".into(), |s| s.0);
                     }
                 }
                 l.set.version += 1;
@@ -490,11 +519,14 @@ pub fn start(g: &Arc<Gate>, who: &Person, list: &mut List, r: Request) -> Result
             eprintln!("error: {e:#}");
         }
         asks.running.lock().expect("no panics while held").remove(&key);
+        // Only now, because it can take a while, and a gate that stops in the middle would lose the work.
+        drop(gone);
     });
     Ok(id)
 }
 
-fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, stop: &Arc<AtomicBool>) -> Result<(Vec<Piece>, String)> {
+#[allow(clippy::too_many_arguments)]
+fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, stop: &Arc<AtomicBool>, job: &Path) -> Result<(Vec<Piece>, String)> {
     let _slot = {
         let mut free = asks.slots.0.lock().unwrap_or_else(|e| e.into_inner());
         while *free == 0 {
@@ -504,11 +536,9 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
         *free -= 1;
         Slot(asks)
     };
-    let until = Instant::now() + Duration::from_secs(asks.config.minutes * 60);
+    let until = Instant::now() + Duration::from_secs_f64(asks.config.minutes * 60.0);
     let base = asks.base(&g.base.repo, &g.build.commit)?;
-    let job = asks.dir.join("jobs").join(random());
-    fs::create_dir_all(&job)?;
-    let _gone = Gone(job.clone());
+    fs::create_dir_all(job)?;
     let home = asks.home(&who.email);
     let tmp = job.join("tmp");
     fs::create_dir_all(&home)?;
@@ -518,7 +548,12 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     // The agent starts from what the person sees: the release, with their own list on top.
     let shown = mine(g, list)?;
     let code = job.join("code");
-    copy(&base, &code)?;
+    let lent = asks.config.confine.then_some(base.as_path());
+    if lent.is_some() {
+        copy_code(&base, &code)?
+    } else {
+        copy(&base, &code)?
+    }
     write_pieces(&code, &shown)?;
     let before = walk(&code)?;
     let texts = |p: &str| -> Option<String> {
@@ -532,7 +567,8 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
     let source = Now { gate: g, shown: &shown };
     let describe = |m: &[String]| describe(m, &source, &g.build.files, &g.policy);
     let mut ask = brief(r, &describe(&r.marks), &describe(&r.seen), &roots);
-    let cmd = asks.command(&asks.config.agent, &home, &tmp, vec![code.clone()], asks.agent_ports())?;
+    trouble()?;
+    let cmd = asks.command(&asks.config.agent, &home, &tmp, &code, lent, asks.agent_ports())?;
     let mut agent = Agent::start(cmd, &code, until, stop.clone())?;
     let mut tries = 0;
     loop {
@@ -562,7 +598,8 @@ fn work(g: &Gate, asks: &Asks, who: &Person, id: u32, list: &List, r: &Request, 
             Err(log) => {
                 ensure!(
                     tries < 2,
-                    Stop("The AI's change didn't work, even after two more tries, so nothing was kept. A developer may need to do this one.".into())
+                    Stop("The AI couldn't get this to work. Nothing changed. Ask a developer for this one.".into())
+                        .because(format!("the app didn't build:\n{log}"))
                 );
                 tries += 1;
                 ask = format!("The app doesn't build with that change. Fix it, with the same rules as before. The end of the build's output:\n\n{log}");
@@ -631,7 +668,10 @@ fn mine(g: &Gate, list: &List) -> Result<Vec<Piece>> {
     for a in list.asks.iter().filter(|a| a.step == Step::Kept) {
         apply(&a.pieces, &mut files, &read)?;
     }
-    Ok(files.into_iter().map(|(path, after)| Piece { before: read(&path), path, after }).filter(|p| p.before != p.after).collect())
+    let all = files.into_iter().map(|(path, after)| Piece { before: read(&path), path, after }).filter(|p| p.before != p.after).collect();
+    // A file that couldn't be read looks like one that isn't there.
+    trouble()?;
+    Ok(all)
 }
 
 /// Puts a kept request on top of other changes to the same files. Stops if they touch the same lines.
@@ -652,8 +692,9 @@ fn clash() -> Stop {
     Stop("Something you asked for no longer fits, because the same part has changed since. Remove it and ask again.".into())
 }
 
-pub fn greedy() -> Stop {
-    Stop("That used more of the machine than one request may, so it was stopped. Try asking for a smaller part of it.".into())
+pub const BIG: &str = "That was too big for one go. Ask for a smaller part.";
+pub fn greedy() -> anyhow::Error {
+    Stop(BIG.into()).because("it used more of the machine than one request may")
 }
 
 /// Plain files and folders only. A link in what a build made could point at anything on the machine.
@@ -675,7 +716,7 @@ fn build(asks: &Asks, dir: &Path, tmp: &Path, until: Instant, stop: &AtomicBool)
     fs::create_dir_all(&home)?;
     let mut log = fs::File::options().create(true).truncate(true).read(true).write(true).open(tmp.with_extension("log"))?;
     let mut child = asks
-        .command(&asks.config.build, &home, tmp, vec![dir.to_path_buf()], vec![])?
+        .command(&asks.config.build, &home, tmp, dir, None, vec![])?
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -690,7 +731,7 @@ fn build(asks: &Asks, dir: &Path, tmp: &Path, until: Instant, stop: &AtomicBool)
         let late = Instant::now() > until;
         if late || stop.load(Ordering::Relaxed) {
             kill(&mut child);
-            bail!(Stop(if late { "That took too long, so it was stopped. Try asking for a smaller part of it." } else { "You stopped this one." }.into()));
+            bail!(Stop(if late { "That took too long, so it was stopped. Ask for a smaller part." } else { "You stopped this one." }.into()));
         }
         std::thread::sleep(Duration::from_millis(50));
     };

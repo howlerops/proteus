@@ -1,7 +1,7 @@
 // What a separate reviewer broke, and what no test had noticed missing.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -149,7 +149,7 @@ test('Send needs the form it was shown with, on the session it was shown to', as
   assert.ok(!existsSync(hook))
   const real = w.slowFetch(1500)
   const going = press(a.gate, mine)
-  await new Promise((ok) => setTimeout(ok, 500))
+  await w.fetching()
   assert.equal(w.cli('remove', '--data', w.data, a.email).code, 0)
   const said = await going
   real()
@@ -262,6 +262,17 @@ test('it won’t start with addresses or builds that undo the rules', () => {
   no({ editor: join(web, 'dist') }, /reading/)
 })
 
+test('nobody else on the machine can open the data folder’s parts, also where they could before', async () => {
+  const old = join(w.data, 'lists')
+  chmodSync(old, 0o755)
+  w.cli('people', '--data', w.data)
+  await w.restart()
+  for (const f of readdirSync(w.data, { withFileTypes: true })) {
+    const { mode } = statSync(join(w.data, f.name))
+    assert.equal(mode & 0o077, 0, `${f.name} is ${(mode & 0o777).toString(8)}`)
+  }
+})
+
 test('local mode signs in too, and can’t send', async () => {
   const data = join(tmp, 'local')
   const p = spawn(gateBinary, ['local', '--repo', root, '--editor', built, '--overlay', join(root, 'packages/overlay/dist/overlay.js'), '--data', data, '--port', '4715'], { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -277,6 +288,13 @@ test('local mode signs in too, and can’t send', async () => {
   const id = JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')).id
   const state = JSON.parse((await send(`${here}/__live/api/state`, { method: 'POST', headers: { cookie: me.app, origin: here, 'content-type': 'application/json' }, body: JSON.stringify({ build: id }) })).text).state
   assert.deepEqual([state.local, state.send], [true, null])
+  const mark = `${(JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')).files as string[]).findIndex((f) => f.endsWith('routes/index.tsx'))}.0`
+  const api = async (op: string, body: object) => JSON.parse((await send(`${here}/__live/api/${op}`, { method: 'POST', headers: { cookie: me.app, origin: here, 'content-type': 'application/json' }, body: JSON.stringify({ build: id, ...body }) })).text)
+  const [{ at }] = (await api('inspect', { marks: [mark], texts: ['Todays jobs'] })).texts
+  await api('change', { edit: { kind: 'words', at, from: 'Todays jobs', to: 'Mine' }, route: '/', version: state.version })
+  const first = (await send(`${own}/`, { headers: { ...PAGE, cookie: me.gate } })).text
+  assert.match(first, /is now “Mine”/)
+  assert.doesNotMatch(first, /href="\/send"/)
   assert.notEqual(w.cli('remove', '--data', join(tmp, 'data'), 'you@localhost').code, 0)
   p.kill()
 })

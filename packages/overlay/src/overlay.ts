@@ -1,79 +1,205 @@
-import { h, icon } from './dom.ts'
-import { Gone } from './http.ts'
+import { Clock } from './clock.ts'
+import { render } from './dom.ts'
+import { Gone, Said } from './http.ts'
+import { layer } from './layer.ts'
+import { dark, kind, looksLike, nameOf, spot, why, words } from './page.ts'
 import { css } from './style.ts'
 import { Tally } from './tally.ts'
-import type { Ask, Change, Edit, Inspect, Runtime, State, Transport } from './types.ts'
+import type { Change, Edit, Runtime, State, Transport } from './types.ts'
+import { type Acts, asked, asks, changed, type Model, type Picked, typedIn, unsaved, views } from './views.ts'
 
-/** What a person would call it. */
-const NAMES: Record<string, string> = {
-  h1: 'Page title', h2: 'Heading', h3: 'Heading', h4: 'Heading', h5: 'Heading', h6: 'Heading', button: 'Button', a: 'Link', label: 'Label',
-  th: 'Column name', td: 'Table cell', input: 'Field', textarea: 'Field', select: 'Field', img: 'Picture', li: 'List item',
-}
-const WORD_ATTRIBUTES = ['placeholder', 'alt', 'aria-label', 'title'] as const
-
-interface Picked {
-  el: HTMLElement
-  marks: string[]
-  info: Inspect
+/** How long something removed can be put back. */
+const REGRET = 8000
+const sleep = (ms: number) => new Promise<undefined>((ok) => setTimeout(ok, ms))
+const kept = {
+  get(k: string): string | null {
+    try {
+      return sessionStorage.getItem(k)
+    } catch {
+      return null
+    }
+  },
+  /** False where the browser keeps nothing. */
+  set(k: string, v: string | undefined): boolean {
+    try {
+      if (v === undefined) sessionStorage.removeItem(k)
+      else sessionStorage.setItem(k, v)
+      return true
+    } catch {
+      return false
+    }
+  },
 }
 
 export function start(runtime: Runtime, gate: Transport): void {
   const host = document.createElement('live-edit')
+  host.lang = 'en'
+  host.dir = 'ltr'
   const shadow = host.attachShadow({ mode: 'open' })
   const sheetCss = new CSSStyleSheet()
   sheetCss.replaceSync(css)
   shadow.adoptedStyleSheets = [sheetCss]
-  const root = h('div', { class: 'root' })
+  const root = document.createElement('div')
+  root.className = 'root'
   shadow.append(root)
-  // Outside the app's own tree, so a redraw can't remove it and a dialog there can't switch it off.
-  document.documentElement.append(host)
 
-  let state: State
-  let on = false
-  let open = false
-  let busy = false
-  let picked: Picked | undefined
-  /** Writing a request: about what was tapped, or about the page. */
-  let asking: { marks: string[]; about: string } | undefined
-  let draft = ''
-  let hover: Element | undefined
-  let last: number | undefined
-  let without: number | undefined
-  let note: string | undefined
-  let applied = -1
-  const skip = new Set<number>()
+  const clock = new Clock()
   const tally = new Tally()
+  const m = {
+    on: false, busy: false, out: false, draft: '', nag: false, soon: false, fixed: true, copied: false,
+    going: new Map<number, ReturnType<typeof setTimeout>>(), skip: new Set<number>(), read: new Set<number>(), texts: [], told: { text: '', key: 0 },
+  } as unknown as Model
+  /** Taken off the page for good. */
+  let left = false
+  let hover: Element | undefined
+  let applied = -1
+  /** What had the focus before something of ours opened. */
+  let opener: HTMLElement | undefined
+  let worked = 0
+  let count = 0
 
-  const hoverBox = h('div', { class: 'box hover', hidden: true })
-  const selBox = h('div', { class: 'box sel', hidden: true })
-  const bar = h('div', { class: 'float bar', role: 'toolbar', ariaLabel: 'Page editor' })
-  const toast = h('div', { class: 'float toast', role: 'status', hidden: true })
-  const pop = h('div', { class: 'float pop', role: 'dialog', ariaLabel: 'Edit', hidden: true })
-  const shade = h('div', { class: 'shade', hidden: true, on: { click: () => shut() } })
-  const sheet = h('section', { class: 'sheet', role: 'dialog', ariaLabel: 'Changes', hidden: true })
-  root.append(hoverBox, selBox, bar, toast, pop, shade, sheet)
-  // The app shouldn't react to taps and keys meant for the toolbar.
-  for (const t of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'focusin', 'input', 'touchstart', 'touchend', 'wheel']) host.addEventListener(t, (e) => e.stopPropagation())
-
+  const editing = () => m.on && !m.out && !left
   const phone = () => innerWidth <= 600
-  const waiting = () => state.changes.filter((c) => !c.sent)
-  const asks = () => (state.asks ?? []).filter((a) => !a.sent)
-  const kept = () => asks().filter((a) => a.step === 'kept')
-  const find = (id?: number) => state.changes.find((c) => c.id === id)
-  const say = (c: Change) => (c.look ? `${c.look}: ${c.from} is now ${c.to}` : `“${c.from}” is now “${c.to}”`)
+  const find = (id?: number | null) => m.state.changes.find((c) => c.id === id)
+  const part = (s: string) => shadow.querySelector<HTMLElement>(s)
+  let hush: ReturnType<typeof setTimeout> | undefined
+  /** For screen readers. Old news doesn't stay around to be come across later. */
+  const tell = (text: string) => {
+    m.told = { text, key: ++count }
+    clearTimeout(hush)
+    if (text) hush = setTimeout(() => (tell(''), draw()), 5000)
+  }
+  const fail = (text: string, at?: number) => void (m.note = { text, key: ++count, ...(at === undefined ? {} : { at }) })
+
+  // ---- the sign-in ----
+
+  let end: ReturnType<typeof setTimeout> | undefined
+  let poll: ReturnType<typeof setTimeout> | undefined
+  const quiet = () => {
+    for (const t of [end, poll, hush]) clearTimeout(t)
+    for (const t of m.going.values()) clearTimeout(t)
+    m.going.clear()
+  }
   /** Back to the page everyone gets. Once only: a cache that ignores the rules could send this one again. */
   const leave = () => {
+    left = true
+    m.on = false
+    quiet()
+    above.stop()
     host.remove()
-    on = false
-    try {
-      if (sessionStorage.getItem('live-edit-left')) return
-      sessionStorage.setItem('live-edit-left', '1')
-    } catch {
-      return
-    }
-    location.reload()
+    if (!kept.get('live-edit-left') && kept.set('live-edit-left', '1')) location.reload()
   }
-  const failed = (e: unknown) => (e instanceof Gone && leave(), e instanceof Error && e.name === 'Error' && e.message ? e.message : 'Something went wrong, and nothing changed.')
+  /** The sign-in ran out, which is nobody's decision. Every way to edit goes, and a card says what happened. */
+  const ranOut = () => {
+    if (m.out || left) return
+    const mine = m.on || !!shadow.activeElement
+    m.out = true
+    hover = undefined
+    quiet()
+    draw()
+    if (mine) part('#card-h')?.focus({ preventScroll: true })
+  }
+  /** The gate no longer knows this page. Ended before its time means someone ended it. */
+  const ended = () => void (left || m.out || (clock.ranOut() ? ranOut() : leave()))
+  const failed = (e: unknown, at?: number) => {
+    if (e instanceof Gone) ended()
+    else fail(e instanceof Error && e.name === 'Error' && e.message ? e.message : 'Something went wrong, and nothing changed.', at)
+  }
+  const arm = () => {
+    clearTimeout(end)
+    const next = clock.next()
+    if (next === undefined || left || m.out) return
+    const last = clock.soon()
+    end = setTimeout(async () => {
+      if (!last) return void refresh(true).then(() => (clock.soon() && tell('You’ll be signed out soon.'), draw(), arm()))
+      // Work in another window may have put it off. If the gate can't say so at once, it's over.
+      const sent = Date.now()
+      const s = await Promise.race([gate.state(true).catch(() => undefined), sleep(3000)])
+      if (s?.left) took(s, sent, false), draw()
+      else ranOut()
+    }, next)
+  }
+  const timing = (s: State, sent: number, work: boolean) => {
+    clock.took(s, sent, work)
+    if (work) worked = Date.now()
+    m.fixed = clock.fixed
+    m.soon = clock.soon()
+    arm()
+  }
+  const watchGone = () => void gate.gone?.().then(ended)
+  /** Signed in again in another window: carries on with what was open and typed. */
+  const revive = async () => {
+    const sent = Date.now()
+    const s = await gate.state(true).catch(() => undefined)
+    if (!s || !m.out || left) return
+    if (s.name !== m.state.name) return location.reload()
+    m.out = false
+    took(s, sent, false)
+    await patch().catch(() => {})
+    watchGone()
+    draw()
+  }
+
+  // ---- what the gate knows ----
+
+  const took = (next: State, sent: number, work = true) => {
+    const before = asks(m.state ?? next)
+    m.state = next
+    for (const a of asks(next)) {
+      if (a.step !== 'ready' && a.step !== 'failed') continue
+      if (before.find((b) => b.id === a.id)?.step !== 'working' || m.going.has(a.id)) continue
+      m.latest = { ask: a.id }
+      tell(asked(a))
+    }
+    timing(next, sent, work)
+    look()
+  }
+  const gets = async (f: () => Promise<State>) => {
+    const sent = Date.now()
+    took(await f(), sent)
+  }
+  const patch = async () => {
+    await gate.patch(m.without)
+    applied = m.state.version
+  }
+  /** One thing at a time. `silent` is for what nobody just asked for. */
+  const work = async (f: () => Promise<void>, silent = false): Promise<boolean> => {
+    if (m.busy || m.out || left) return false
+    m.busy = true
+    if (!silent) m.note = undefined, m.nag = false
+    draw()
+    let ok = true
+    try {
+      await f()
+    } catch (e) {
+      ok = false
+      failed(e)
+    }
+    m.busy = false
+    draw()
+    return ok
+  }
+  // Sent, undone or answered in another window.
+  const refresh = async (watching = false) => {
+    if (m.busy || left || m.out) return
+    const sent = Date.now()
+    let next: State
+    try {
+      next = await gate.state(watching)
+    } catch (e) {
+      return void (e instanceof Gone && ended())
+    }
+    // Something newer is on its way.
+    if (m.busy || left || m.out) return
+    took(next, sent, !watching)
+    if (applied !== next.version && m.without === undefined) await patch().catch(() => {})
+    draw()
+  }
+  /** Looks again every so often while a request is being worked on. */
+  const look = () => {
+    clearTimeout(poll)
+    if (asks(m.state).some((a) => a.step === 'working')) poll = setTimeout(() => void refresh(true).then(look), document.hidden ? 15_000 : 1500)
+  }
 
   // ---- taps on the page ----
 
@@ -86,141 +212,217 @@ export function start(runtime: Runtime, gate: Transport): void {
     }
   }
   const mine = (e: Event) => e.composedPath().includes(host)
-  const words = (el: HTMLElement): string[] => {
-    const out = [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent!.replace(/\s+/g, ' ').trim())
-    for (const a of WORD_ATTRIBUTES) out.push(el.getAttribute(a)?.trim() ?? '')
-    return [...new Set(out.filter(Boolean))]
+  const marked = (mark?: string) => (mark ? [...document.querySelectorAll<HTMLElement>(`[data-le="${CSS.escape(mark)}"]`)] : [])
+  /** Every text on the page that can be tapped, for whoever can't tap. */
+  const texts = () =>
+    [...document.querySelectorAll<HTMLElement>('body *')].filter((el) => el !== host && el instanceof HTMLElement && words(el).length > 0 && el.getBoundingClientRect().width > 0 && !el.matches('script, style, noscript') && runtime.trace(el).length > 0)
+
+  /** Leaves a box, unless there are words in it that would be lost. Then it stays, and says so. */
+  const leaveBox = (): boolean => {
+    if (!unsaved(m.picked).length && !(m.asking && m.draft.trim())) return true
+    m.nag = true
+    m.note = undefined
+    draw()
+    focusField()
+    return false
+  }
+  const focusField = (at?: number) => {
+    const i = at ?? m.picked?.info.texts.findIndex((t, i) => typedIn(m.picked!, i) !== undefined && typedIn(m.picked!, i) !== t.text)
+    ;(part(`#f${m.asking ? '' : i}`) ?? part('.pop textarea'))?.focus({ preventScroll: true })
+  }
+  /** A box starts at its heading where a field would bring up a keyboard over half the screen. */
+  const focusBox = () => {
+    const field = phone() || matchMedia('(pointer: coarse)').matches ? undefined : part('.pop textarea')
+    ;(field ?? part('#box-h'))?.focus({ preventScroll: true })
+  }
+  /** Scrolls the page so that the thing shows above whatever covers the bottom of the screen. */
+  const bring = (el: Element) => {
+    el.scrollIntoView({ block: 'center', behavior: 'instant' })
+    const cover = phone() ? part('.pop, .toast')?.getBoundingClientRect().top : undefined
+    if (cover === undefined) return
+    const r = el.getBoundingClientRect()
+    let over = Math.min(r.bottom + 12 - cover, r.top - 12)
+    for (let a = el.parentElement; a && over > 1; a = a.parentElement) {
+      const from = el.getBoundingClientRect().top
+      a.scrollBy({ top: over, behavior: 'instant' })
+      over -= from - el.getBoundingClientRect().top
+    }
   }
 
+  let picking = 0
   const pick = async (el: HTMLElement) => {
-    if (busy) return
-    const marks = runtime.trace(el)
+    if (m.busy || !leaveBox()) return
+    const turn = ++picking
+    // Where to go back to: what was pressed if it can hold the focus, or the toolbar.
+    opener = shadow.activeElement?.closest('.sheet') ? part('.bar [aria-label^=Words]') ?? undefined : el.tabIndex >= 0 ? el : undefined
     hover = undefined
+    m.open = m.showing = undefined
     try {
+      if (m.without !== undefined) {
+        m.without = undefined
+        await patch()
+      }
+      const [marks, sent] = [runtime.trace(el), Date.now()]
       const info = await gate.inspect(marks, words(el))
-      picked = { el, marks, info }
-      asking = undefined
-      note = undefined
+      if (info.state) timing(info.state, sent, true)
+      // Another tap came first, or they went on typing in the box that was open.
+      if (turn !== picking || !editing() || !leaveBox()) return
+      m.picked = { el, marks, info, route: location.pathname, drafts: new Map(), kinds: info.texts.map((t) => kind(el, t.text)), whys: info.texts.map((t) => (t.state === 'words' ? '' : why(el, t))) }
+      m.asking = m.note = undefined
+      m.nag = false
+      if (part('.pop')) part('.pop')!.scrollTop = 0
       tally.tapped(info.texts)
-      if (phone()) el.scrollIntoView({ block: 'center' })
     } catch (e) {
-      picked = undefined
-      note = failed(e)
+      m.picked = undefined
+      failed(e)
     }
     draw()
-    if (!phone()) (pop.querySelector('textarea') ?? pop.querySelector('button'))?.focus({ preventScroll: true })
+    if (!m.picked || !editing()) return
+    if (phone()) bring(el)
+    place()
+    focusBox()
   }
   const block = (e: Event) => {
-    if (!on || mine(e)) return
+    if (!editing() || mine(e)) return
     e.preventDefault()
     e.stopImmediatePropagation()
   }
   for (const t of ['mousedown', 'mouseup', 'dblclick', 'auxclick', 'submit', 'dragstart']) addEventListener(t, block, true)
   // Left to scroll and pinch as usual: only the app is kept from seeing them.
-  for (const t of ['pointerdown', 'touchstart', 'touchend']) addEventListener(t, (e) => on && !mine(e) && e.stopImmediatePropagation(), { capture: true, passive: true })
+  for (const t of ['pointerdown', 'touchstart', 'touchend']) addEventListener(t, (e) => editing() && !mine(e) && e.stopImmediatePropagation(), { capture: true, passive: true })
   addEventListener('click', (e) => {
-    if (!on || mine(e)) return
+    if (!editing() || mine(e)) return
     block(e)
     const el = target(e)
     if (el) void pick(el)
-    else close()
+    else acts.close()
   }, true)
   // A switched-off button gets no click, but its label can still need fixing.
   addEventListener('pointerup', (e) => {
-    if (!on || mine(e)) return
+    if (!editing() || mine(e)) return
     const el = target(e)
     if (el?.matches(':disabled')) void pick(el)
     e.stopImmediatePropagation()
   }, true)
-  addEventListener('pointermove', (e) => {
-    const el = on && !picked && !asking && e.pointerType !== 'touch' && !mine(e) ? target(e) : undefined
-    if (el !== hover) {
-      hover = el
-      place()
-    }
-  }, { capture: true, passive: true })
+  const over = (el: Element | undefined) => {
+    if (el === hover) return
+    hover = el
+    place()
+  }
+  const boxed = () => m.picked || m.asking || m.open || m.showing
+  addEventListener('pointermove', (e) => editing() && e.pointerType !== 'touch' && !m.open && !m.showing && over(!boxed() && !mine(e) ? target(e) : undefined), { capture: true, passive: true })
+  // The same outline for whoever gets there with the keyboard.
+  addEventListener('focusin', (e) => editing() && !boxed() && !mine(e) && over(target(e)), true)
   addEventListener('keydown', (e) => {
-    if (!on && !open) return
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      e.stopImmediatePropagation()
-      if (open) shut()
-      else if (picked || asking) close()
-      else stop()
-    }
+    // In the middle of writing Japanese or Chinese, Escape is for that.
+    if (e.key !== 'Escape' || e.isComposing || m.out || left) return
+    if (m.open) acts.shut()
+    else if (m.picked || m.asking) acts.close()
+    else if (m.showing) acts.again()
+    // Nothing of ours is open, so it's the app's.
+    else return
+    e.preventDefault()
+    e.stopImmediatePropagation()
   }, true)
 
   // ---- doing things ----
 
-  const work = async (f: () => Promise<void>) => {
-    if (busy) return
-    busy = true
-    note = undefined
-    draw()
-    try {
-      await f()
-    } catch (e) {
-      note = failed(e)
-    }
-    busy = false
-    draw()
-  }
-  const patch = async () => {
-    await gate.patch(without)
-    applied = state.version
-  }
   /** Did the page really change the way it was asked to? */
-  const shows = async (p: Picked, test: (el: Element) => boolean): Promise<boolean> => {
+  const shows = async (p: Picked, test: (el: HTMLElement) => boolean): Promise<boolean> => {
     for (const wait of [0, 30, 100, 400]) {
-      await new Promise((ok) => setTimeout(ok, wait))
-      const all = p.marks[0] ? document.querySelectorAll(`[data-le="${CSS.escape(p.marks[0])}"]`) : []
-      if ((p.el.isConnected && test(p.el)) || [...all].some(test)) return true
+      await sleep(wait)
+      if ((p.el.isConnected && test(p.el)) || marked(p.marks[0]).some(test)) return true
     }
     return false
   }
-
-  const save = (edits: { edit: Edit; test: (el: Element) => boolean }[], keepOpen: boolean) =>
-    work(async () => {
-      const p = picked!
-      without = undefined
-      for (const { edit, test } of edits) {
-        const began = performance.now()
-        const done = await gate.change(edit, location.pathname, state.version)
-        state = done.state
-        await patch()
-        const c = find(done.id ?? undefined)
-        last = c?.id
-        if (c?.cold) continue
-        if (await shows(p, test)) tally.changed(performance.now() - began)
-        else {
-          if (c) {
-            state = await gate.undo(c.id)
-            await patch()
-          }
-          last = undefined
-          throw new Error("That isn't what sets this text, so I put it back. A developer can change it.")
+  // Marks of changed things, to find them again. They only mean something in this build.
+  const places = () => {
+    try {
+      const all = JSON.parse(kept.get('live-edit-places') ?? '{}') as { build?: string; at?: Record<number, string> }
+      if (all.build === runtime.build()) return { build: all.build, at: all.at ?? {} }
+    } catch {}
+    return { build: runtime.build(), at: {} as Record<number, string> }
+  }
+  /** Makes a change and shows it. One that does nothing on the page is taken back. */
+  const change = async (p: Picked, edit: Edit, accepted: () => void, test: (el: HTMLElement) => boolean, sorry: () => string) => {
+    const [began, sent] = [performance.now(), Date.now()]
+    // Only words from the code. What a record says must not end up in a request to a developer.
+    const label = edit.kind === 'look' ? (p.info.texts.find((t) => t.state === 'words')?.text ?? nameOf(p.el)).slice(0, 80) : undefined
+    const done = await gate.change(edit, p.route, m.state.version, label)
+    took(done.state, sent)
+    accepted()
+    await patch()
+    const c = find(done.id)
+    m.latest = c && { change: c.id }
+    if (!c) return
+    if (p.marks[0]) {
+      const all = places()
+      all.at[c.id] = p.marks[0]
+      kept.set('live-edit-places', JSON.stringify(all))
+    }
+    tell(changed(c))
+    if (c.cold) return
+    if (await shows(p, test)) return tally.changed(performance.now() - began)
+    await gets(() => gate.undo(c.id))
+    await patch()
+    m.latest = undefined
+    throw new Said(sorry())
+  }
+  const complain = (at: number, text: string) => {
+    m.nag = false
+    fail(text, at)
+    draw()
+    focusField(at)
+  }
+  const save = async () => {
+    const p = m.picked!
+    const edits: { i: number; to: string }[] = []
+    for (const [i, t] of p.info.texts.entries()) {
+      if (t.state !== 'words') continue
+      const to = typedIn(p, i) ?? t.text
+      if (!to) return complain(i, 'There are no words here yet. Type what it should say.')
+      if (to !== t.text) edits.push({ i, to })
+    }
+    if (!edits.length) return complain(p.info.texts.findIndex((t) => t.state === 'words'), 'These are the words it has now. Type new ones, then press Change.')
+    let at = 0
+    const ok = await work(async () => {
+      m.without = undefined
+      for (const { i, to } of edits) {
+        at = i
+        const t = p.info.texts[i]!
+        if (t.state !== 'words') continue
+        const from = t.text
+        const accepted = () => {
+          t.text = to
+          p.drafts.delete(i)
         }
+        await change(p, { kind: 'words', at: t.at, from, to }, accepted, (x) => words(x).includes(to), () => {
+          t.text = from
+          p.drafts.set(i, to)
+          return 'That didn’t work here, so nothing changed. A developer can do it.'
+        })
       }
-      if (keepOpen) picked = { ...p, info: await gate.inspect(p.marks, words(p.el)) }
-      else picked = undefined
+      m.picked = undefined
     })
-  const undo = (id: number) =>
-    work(async () => {
-      if (without === id) without = undefined
-      state = await gate.undo(id)
-      if (last === id) last = undefined
-      await patch()
+    if (ok || !m.note || m.picked !== p) return
+    m.note.at = at
+    draw()
+    focusField(at)
+  }
+  const style = (look: string, to: string | null, now: string) => {
+    const p = m.picked!
+    if (!p.info.lookAt) return
+    void work(async () => {
+      m.without = undefined
+      const before = new Map([p.el, ...marked(p.marks[0])].map((x) => [x, looksLike(x)]))
+      let there = false
+      const test = (x: HTMLElement) => x.classList.contains(now) === (to !== null) && (there = true) && looksLike(x) !== (before.get(x) ?? before.get(p.el))
+      await change(p, { kind: 'look', at: p.info.lookAt!, look, from: null, to }, () => {}, test, () =>
+        there ? 'That style makes no difference here, so nothing changed.' : 'That didn’t work here, so nothing changed. A developer can do it.')
+      // The words, and whatever is typed over them, stay as they are.
+      p.info = { ...(await gate.inspect(p.marks, words(p.el))), texts: p.info.texts }
     })
-  const keep = (id: number) =>
-    work(async () => {
-      state = await gate.keep(id)
-      await patch()
-    })
-  const peek = (id: number) =>
-    work(async () => {
-      without = without === id ? undefined : id
-      await gate.patch(without)
-    })
+  }
   /** Marks of what is on screen now, in order. The gate looks up what the source says there. */
   const seen = () =>
     [...document.querySelectorAll<HTMLElement>('[data-le]')]
@@ -230,289 +432,294 @@ export function start(runtime: Runtime, gate: Transport): void {
       })
       .slice(0, 400)
       .map((el) => el.dataset.le!)
-  const request = (text: string) =>
-    work(async () => {
-      state = await gate.ask!(text, location.pathname, asking!.marks, seen())
-      asking = undefined
-      picked = undefined
-      draft = ''
-      last = undefined
-      watch()
-    })
-  const settle = (id: number, how: 'accept' | 'drop') =>
-    work(async () => {
-      state = await gate[how]!(id)
-    })
-  let timer: ReturnType<typeof setTimeout> | undefined
-  /** Looks again every so often while a request is being worked on. */
-  const watch = () => {
-    clearTimeout(timer)
-    if (asks().some((a) => a.step === 'working')) timer = setTimeout(() => void refresh().then(watch), document.hidden ? 15_000 : 1500)
+
+  /** Where a change is on the page as it is now. */
+  const whereIs = (c: Change): HTMLElement | undefined => {
+    const said = c.look ? c.label : m.without === c.id ? c.from : c.to
+    const has = (el: HTMLElement) => !!said && words(el).includes(said.replace(/\s+/g, ' ').trim())
+    const all = marked(places().at[c.id])
+    return all.find(has) ?? all[0] ?? [...document.querySelectorAll<HTMLElement>('[data-le]')].find(has)
   }
-  const close = () => {
-    picked = undefined
-    asking = undefined
-    note = undefined
-    draw()
-  }
-  const shut = () => {
-    open = false
-    const back = without !== undefined
-    without = undefined
-    if (back) void work(patch)
-    else draw()
-  }
-  const stop = () => {
-    on = false
-    picked = undefined
-    asking = undefined
+  const show = async (c: Change) => {
+    m.open = undefined
+    m.showing = { id: c.id, found: undefined }
     hover = undefined
-    if (without !== undefined) {
-      without = undefined
-      void work(patch)
-    } else draw()
+    let el = whereIs(c)
+    draw()
+    part('.toast .primary')?.focus({ preventScroll: true })
+    if (!el && c.route !== location.pathname && /^\/(?!\/)/.test(c.route)) {
+      const marks = () => [...document.querySelectorAll<HTMLElement>('[data-le]')].map((x) => x.dataset.le).join()
+      const was = marks()
+      // Most apps move to another page by themselves when the address changes.
+      history.pushState(null, '', c.route)
+      dispatchEvent(new PopStateEvent('popstate', { state: null }))
+      for (let t = 0; t < 1500 && !el; t += 50) {
+        await sleep(50)
+        el = whereIs(c)
+      }
+      if (!el && marks() === was && m.showing?.id === c.id && kept.set('live-edit-show', String(c.id))) return location.reload()
+    }
+    if (m.showing?.id !== c.id || !editing()) return
+    m.showing = { id: c.id, found: !!el }
+    hover = el
+    draw()
+    if (el) bring(el)
+    place()
   }
+
+  const acts: Acts = {
+    start() {
+      m.on = true
+      draw()
+    },
+    stop() {
+      if (!leaveBox()) return
+      m.on = false
+      m.picked = m.asking = m.showing = m.note = undefined
+      hover = undefined
+      if (m.without === undefined) return draw()
+      m.without = undefined
+      void work(patch)
+    },
+    list(which) {
+      if (!leaveBox()) return
+      const from = shadow.activeElement as HTMLElement | null
+      m.picked = m.asking = m.showing = m.note = hover = undefined
+      if (which === 'words') m.texts = texts()
+      else for (const a of asks(m.state)) if (a.step === 'failed') m.read.add(a.id)
+      tell('')
+      m.open = which
+      draw()
+      opener = from ?? undefined
+      part('#sheet-h')?.focus({ preventScroll: true })
+    },
+    shut() {
+      m.open = m.note = undefined
+      hover = undefined
+      if (m.without === undefined) return draw()
+      m.without = undefined
+      void work(patch)
+    },
+    close() {
+      if (!leaveBox()) return
+      m.picked = m.asking = m.note = undefined
+      draw()
+    },
+    ask(about) {
+      if (!leaveBox()) return
+      const from = shadow.activeElement?.closest<HTMLElement>('.bar button')
+      if (from) opener = from
+      m.asking = about ? { marks: about.marks, about: `this ${nameOf(about.el).toLowerCase()}` } : { marks: [], about: 'this page' }
+      m.picked = m.note = m.showing = undefined
+      draw()
+      focusBox()
+    },
+    nothing() {
+      fail('Tick at least one change first.')
+      draw()
+    },
+    typed(i, text) {
+      if (i === undefined) m.draft = text
+      else m.picked?.drafts.set(i, text)
+      m.nag = false
+      m.note = undefined
+      draw()
+      // Someone writing is someone at work. An open page isn't.
+      if (Date.now() - worked > 60_000) {
+        worked = Date.now()
+        void refresh()
+      }
+    },
+    save: () => void save(),
+    style,
+    request() {
+      const text = m.draft.trim()
+      if (!text) return complain(0, 'There are no words here yet. Say what you would like.')
+      void work(async () => {
+        await gets(() => gate.ask!(text, location.pathname, m.asking!.marks, seen()))
+        m.asking = m.latest = undefined
+        m.draft = ''
+        tell('Working on it. You can carry on.')
+      }).then((ok) => ok || !m.asking || focusField())
+    },
+    discard() {
+      if (m.asking) m.draft = ''
+      m.picked?.drafts.clear()
+      m.nag = false
+      acts.close()
+    },
+    dismiss() {
+      m.note = undefined
+      draw()
+    },
+    label() {
+      tally.missed()
+      acts.close()
+    },
+    peek: (id) =>
+      void work(async () => {
+        m.without = m.without === id ? undefined : id
+        await gate.patch(m.without)
+        tell(m.without === id ? 'This is how it was before.' : 'This is how it is now.')
+      }),
+    undo: (id) =>
+      void work(async () => {
+        if (m.without === id) m.without = undefined
+        await gets(() => gate.undo(id))
+        if (m.latest && 'change' in m.latest && m.latest.change === id) m.latest = undefined
+        tell('It’s back to what it was.')
+        await patch()
+      }),
+    keep: (id) =>
+      void work(async () => {
+        await gets(() => gate.keep(id))
+        await patch()
+      }),
+    show: (c) => void show(c),
+    again() {
+      const id = m.showing?.id
+      const back = m.without !== undefined
+      m.showing = m.without = hover = undefined
+      const from = opener
+      acts.list('changes')
+      opener = from
+      shadow.querySelectorAll<HTMLElement>('.item .go').forEach((b, i) => m.state.changes.filter((c) => !c.sent)[i]?.id === id && b.focus())
+      if (back) void work(patch)
+    },
+    tick(id) {
+      if (!m.skip.delete(id)) m.skip.add(id)
+      m.note = undefined
+      draw()
+    },
+    accept: (id) => void work(() => gets(() => gate.accept!(id))),
+    remove(id) {
+      const go = () => {
+        // Something else is being done. This can wait.
+        if (m.busy) return void m.going.set(id, setTimeout(go, 500))
+        void work(() => gets(() => gate.drop!(id)), true).then(() => (m.going.delete(id), draw()))
+      }
+      m.going.set(id, setTimeout(go, REGRET))
+      tell('Removed. You can put it back for a few seconds.')
+      draw()
+    },
+    putBack(id) {
+      clearTimeout(m.going.get(id))
+      m.going.delete(id)
+      draw()
+    },
+    pick: (el) => void pick(el),
+    point(el) {
+      if (!phone()) el.scrollIntoView({ block: 'center', behavior: 'instant' })
+      over(el)
+    },
+    stay: () => void refresh(),
+    normal: () => location.reload(),
+    copy: () => void navigator.clipboard.writeText(tally.text()).then(() => ((m.copied = true), draw())),
+    sized() {
+      place()
+      if (phone() && m.picked) bring(m.picked.el)
+    },
+    look: (id) => gate.look!(id),
+    results: () => tally.text(),
+  }
+  if (gate.send)
+    acts.send = (ids) => {
+      acts.shut()
+      gate.send!(ids)
+    }
+  if (gate.back)
+    acts.back = (id) =>
+      void work(async () => {
+        await gets(() => gate.back!(id))
+        await patch()
+        m.note = { text: 'Taken off your list. The developer can still see it, so tell them too.', key: ++count, calm: true }
+      })
 
   // ---- drawing ----
 
-  const button = (label: string | Node, act: () => void, cls = '', name?: string) => h('button', { type: 'button', class: cls, disabled: busy, ...(name ? { ariaLabel: name, title: name } : {}), on: { click: act } }, label)
-
-  function drawBar() {
-    const n = waiting().length + kept().length
-    const count = h('span', { class: 'count' }, String(n))
-    if (!on) {
-      const b = button(icon('pen'), () => ((on = true), draw()))
-      b.append('Edit page')
-      if (n) b.append(count)
-      return bar.replaceChildren(b)
-    }
-    const changes = button('Changes ', () => ((open = true), (picked = asking = undefined), draw()))
-    changes.append(count)
-    const ask = state.ask && button('Ask', () => ((asking = { marks: [], about: 'this page' }), (picked = undefined), (note = undefined), draw(), focusPop()))
-    bar.replaceChildren(changes, ...(ask ? [h('i'), ask] : []), h('i'), button(icon('x'), stop, 'icon', 'Stop editing'))
+  const CONTROLS = 'a, button, input, textarea, summary'
+  const focus = (el: HTMLElement | null | undefined) => {
+    if (!el?.isConnected) return false
+    el.focus({ preventScroll: true })
+    return shadow.activeElement === el || document.activeElement === el
   }
-
-  /** The last ten minutes. A press on the gate's page starts it again, with this page left as it is. */
-  const ending = () => state.left !== undefined && !!state.home && state.left < 600
-  let soon: ReturnType<typeof setTimeout> | undefined
-  function drawToast() {
-    const c = find(last)
-    const news = asks().find((a) => a.step === 'ready') ?? asks().find((a) => a.step === 'working')
-    toast.hidden = open || !!picked || !!asking || !(note || ending() || (on && (c || news || !waiting().length)))
-    if (toast.hidden) return
-    if (note) toast.replaceChildren(h('span', { class: 'err' }, note), button(icon('x'), () => ((note = undefined), draw()), 'sm icon quiet', 'Dismiss'))
-    else if (ending()) toast.replaceChildren(h('span', {}, 'Editing stops in a few minutes.'), h('a', { class: 'button sm quiet', href: state.home!, target: '_blank', rel: 'noopener' }, 'Keep going'))
-    else if (c) toast.replaceChildren(h('span', {}, c.cold ? `${say(c)}. You'll see it once it's live.` : say(c)), ...(c.cold ? [] : [button(without === c.id ? 'After' : 'Before', () => peek(c.id), 'sm quiet')]), button('Undo', () => undo(c.id), 'sm quiet'))
-    else if (news) toast.replaceChildren(h('span', {}, news.step === 'ready' ? `Ready to look at: ${news.text}` : `Working on it: ${news.text}`), ...(news.step === 'ready' ? [button('See it', () => ((open = true), draw()), 'sm quiet')] : []))
-    else toast.replaceChildren(h('span', {}, 'Tap anything to change it'))
-  }
-
-  function drawPop() {
-    pop.hidden = (!picked && !asking) || open
-    root.classList.toggle('popped', !pop.hidden)
-    if (pop.hidden) return
-    if (asking) return drawAsk(asking)
-    const { el, marks, info } = picked!
-    const name = NAMES[el.localName] ?? 'Text'
-    const top = h('div', { class: 'top' }, h('h3', {}, name), button(icon('x'), close, 'icon sm quiet', 'Close'))
-    const fields: { area: HTMLTextAreaElement; text: Extract<Inspect['texts'][number], { state: 'words' }> }[] = []
-    const body: Node[] = []
-    for (const t of info.texts) {
-      if (t.state === 'words') {
-        const area = h('textarea', { value: t.text, rows: 1, ariaLabel: 'Words', disabled: busy, on: { input: () => fit(area), keydown: (e) => e.key === 'Enter' && !e.isComposing && (e.preventDefault(), submit()) } })
-        fields.push({ area, text: t })
-        body.push(h('label', {}, area))
-      } else if (info.texts.length > 1) body.push(h('div', { class: 'data' }, t.text))
+  function draw() {
+    if (left || !m.state) return
+    m.soon = clock.soon()
+    host.toggleAttribute('data-dark', dark())
+    const had = shadow.activeElement as HTMLElement | null
+    const around = had?.closest<HTMLElement>('.sheet, .pop, .toast, .bar, .card')
+    const row = had?.closest('li')
+    const order = [...(around?.querySelectorAll<HTMLElement>(CONTROLS) ?? [])]
+    const sheet = part('.sheet') as HTMLDialogElement | null
+    const listing = m.open && !m.out
+    if (!listing && sheet?.open) sheet.close()
+    render(root, views(m, acts))
+    root.classList.toggle('popped', !!part('.pop'))
+    const next = part('.sheet') as HTMLDialogElement
+    if (listing && !next.open) next.showModal()
+    const scrolled = part('.pop')
+    const at = scrolled?.scrollTop ?? 0
+    for (const a of shadow.querySelectorAll('textarea')) {
+      a.style.height = 'auto'
+      a.style.height = `${a.scrollHeight + 2}px`
     }
-    const submit = () => {
-      const edits = fields
-        .filter((f) => f.area.value.trim() && f.area.value.trim() !== f.text.text)
-        .map(({ area, text }) => {
-          const to = area.value.replace(/\s+/g, ' ').trim()
-          return { edit: { kind: 'words', at: text.at, from: text.text, to } as Edit, test: (x: Element) => words(x as HTMLElement).includes(to) }
-        })
-      if (edits.length) void save(edits, false)
-      else fields[0]?.area.focus()
-    }
-    if (!fields.length) {
-      const unsure = info.texts.some((t) => t.state === 'unsure')
-      const line = !info.texts.length ? 'There are no words of its own here.' : unsure ? 'More than one place could set these words, so a developer needs to change them.' : 'This comes from your records. Change it in the app itself.'
-      body.push(h('p', {}, line))
-      if (state.local && info.texts.length) body.push(button('No, it’s a label', () => (tally.missed(), close()), 'sm outline'))
-    }
-    const shared = info.texts.some((t) => t.state === 'words' && t.shared)
-    const here = marks[0] ? document.querySelectorAll(`[data-le="${CSS.escape(marks[0])}"]`).length : 0
-    if (shared) body.push(h('p', { class: 'hint' }, 'Other places use this too, so it changes there as well.'))
-    if (note) body.push(h('p', { class: 'err' }, note))
-    if (fields.length) body.push(h('div', { class: 'row end' }, button(busy ? 'Changing…' : 'Change', submit, 'primary sm')))
-    if (info.lookAt && info.looks.length) body.push(looks(info, here))
-    if (state.ask) body.push(h('div', { class: 'row more' }, button('Ask for something else', () => ((asking = { marks, about: `this ${name.toLowerCase()}` }), (note = undefined), draw(), focusPop()), 'outline sm')))
-    const wasOpen = pop.querySelector('details')?.open
-    pop.replaceChildren(top, ...body)
-    const d = pop.querySelector('details')
-    if (d && (wasOpen || !fields.length)) d.open = true
-    for (const f of fields) fit(f.area)
-  }
-  const focusPop = () => pop.querySelector('textarea')?.focus({ preventScroll: true })
-  function drawAsk({ about }: { about: string }) {
-    const area = h('textarea', { value: draft, rows: 3, ariaLabel: 'What would you like?', placeholder: 'Show how long each bike has been waiting', disabled: busy, on: { input: () => ((draft = area.value), fit(area)) } })
-    const go = () => (draft.trim() ? void request(draft) : area.focus())
-    pop.replaceChildren(
-      h('div', { class: 'top' }, h('h3', {}, `Change ${about}`), button(icon('x'), close, 'icon sm quiet', 'Close')),
-      h('label', {}, area),
-      h('p', { class: 'hint' }, 'An AI makes the change in a copy, and you see it before anything is kept. It gets your words and the code, not what the page shows.'),
-      ...(note ? [h('p', { class: 'err' }, note)] : []),
-      h('div', { class: 'row end' }, button(busy ? 'Asking…' : 'Ask', go, 'primary sm')),
-    )
-    fit(area)
-  }
-  const fit = (a: HTMLTextAreaElement) => {
-    a.style.height = 'auto'
-    a.style.height = `${a.scrollHeight + 2}px`
-  }
-
-  function looks(info: Inspect, here: number) {
-    const sets = info.looks.map((l) => {
-      const all = state.looks.find((x) => x.name === l.name)?.options ?? []
-      return h('fieldset', {}, h('legend', {}, l.name), h('div', { class: 'opts' }, ...all.map((o) => {
-        const now = l.now === o.class
-        const b = button(o.name, () => void save([{ edit: { kind: 'look', at: info.lookAt!, look: l.name, from: null, to: now ? null : o.class }, test: (x) => x.classList.contains(o.class) !== now }], true))
-        b.ariaPressed = String(now)
-        return b
-      })))
-    })
-    const where = info.shared ? 'This look is shared with other places, so it changes there as well.' : here > 1 ? `Changes all ${here} of these on this page.` : undefined
-    return h('details', {}, h('summary', {}, 'Style'), where && h('p', { class: 'hint' }, where), ...sets)
-  }
-
-  function drawSheet() {
-    sheet.hidden = shade.hidden = !open
-    if (!open) return
-    const all = waiting()
-    const ids = [...all.filter((c) => c.clash === null), ...kept()].filter((c) => !skip.has(c.id)).map((c) => c.id)
-    const row = (c: Change) => {
-      const box = h('input', { type: 'checkbox', id: `c${c.id}`, checked: ids.includes(c.id), disabled: c.clash !== null, on: { change: () => (skip.has(c.id) ? skip.delete(c.id) : skip.add(c.id), draw()) } })
-      const meta = c.clash !== null
-        ? [h('span', { class: 'hint err' }, c.clash ? `Someone else changed this to “${c.clash}”` : 'This part of the page has changed'), ...(c.clash ? [button('Keep mine', () => keep(c.id), 'outline sm')] : [])]
-        : [h('span', { class: 'hint' }, without === c.id ? 'Showing the page before this change' : c.cold ? 'You’ll see it once it’s live' : c.shared ? 'Other places use this too' : c.route)]
-      return h('div', { class: 'item' }, box, h('label', { htmlFor: `c${c.id}` }, say(c)),
-        h('div', { class: 'acts' }, c.clash === null && !c.cold && button(icon('eye'), () => peek(c.id), 'icon sm quiet', without === c.id ? 'Show after' : 'Show before'), button(icon('undo'), () => undo(c.id), 'icon sm quiet', 'Undo')),
-        h('div', { class: 'meta' }, ...meta))
-    }
-    const asked = (a: Ask) => {
-      const try_ = h('a', { class: 'button outline sm', href: gate.look!(a.id), target: '_blank', rel: 'noopener' }, 'Try it')
-      const box = a.step === 'kept' ? h('input', { type: 'checkbox', id: `c${a.id}`, checked: ids.includes(a.id), on: { change: () => (skip.has(a.id) ? skip.delete(a.id) : skip.add(a.id), draw()) } }) : icon('spark')
-      const meta = {
-        working: () => [h('span', { class: 'hint' }, 'Working on it. You can carry on.')],
-        ready: () => [a.note && h('p', { class: 'hint' }, a.note), try_, button('Keep it', () => settle(a.id, 'accept'), 'primary sm')],
-        kept: () => [h('span', { class: 'hint' }, 'You’ll see it here once it’s live'), try_],
-        failed: () => [h('p', { class: 'hint err' }, a.note)],
-      }[a.step]()
-      return h('div', { class: 'item' }, box, h('label', { htmlFor: `c${a.id}` }, a.text), h('div', { class: 'acts' }, button(icon(a.step === 'working' ? 'x' : 'undo'), () => settle(a.id, 'drop'), 'icon sm quiet', a.step === 'working' ? 'Stop' : 'Remove')), h('div', { class: 'meta' }, ...meta))
-    }
-    const sent = state.sends.filter((s) => !s.live)
-    const body = h('div', { class: 'body' },
-      ...asks().map(asked),
-      ...(all.length || asks().length ? all.map(row) : [h('p', { class: 'empty' }, 'Nothing yet. Changes you make are kept here until you send them.')]),
-      ...(sent.length ? [h('p', { class: 'group' }, 'With a developer'), ...sent.map((s) => h('div', { class: 'item' }, icon('ok'), s.url ? h('a', { class: 'quiet', href: s.url, target: '_blank', rel: 'noopener' }, `${s.count} sent`) : h('span', {}, `${s.count} sent`)))] : []),
-      state.local && tally.view(button))
-    if (note) body.prepend(h('p', { class: 'err' }, note))
-    const label = `Send ${ids.length || ''}`.trim()
-    const send = gate.send
-      ? button(label, () => gate.send!(ids), 'primary')
-      : state.send
-        ? h('a', { class: 'button primary', href: `${state.send}?pick=${ids.join(',')}`, target: '_blank', rel: 'noopener', ariaDisabled: String(!ids.length || busy) }, label)
-        : undefined
-    sheet.replaceChildren(
-      h('header', {}, h('h3', {}, 'Changes'), button(icon('x'), shut, 'icon quiet', 'Close')),
-      body,
-      ...((all.length || kept().length) && send ? [h('footer', {}, h('p', { class: 'hint' }, ids.length ? 'A developer checks these before they go live.' : 'Pick at least one.'), send)] : []),
-    )
+    if (scrolled) scrolled.scrollTop = at
+    place()
+    if (!had || shadow.activeElement === had || focus(had)) return
+    // What had the focus is gone: on to what came after it, or else back to where they came from.
+    const i = order.indexOf(had)
+    const near = around?.isConnected && !(around === next && !next.open) ? [...(row?.isConnected ? row.querySelectorAll<HTMLElement>(CONTROLS) : []), ...order.slice(i + 1), ...order.slice(0, Math.max(0, i)).reverse(), around.querySelector('h2')] : []
+    const to = opener
+    if (near.some(focus) || focus(to)) return
+    void (focus(part('.pop h2')) || focus(part('.toast button')) || focus(part('.bar button')))
   }
 
   function place() {
-    for (const [box, el] of [[hoverBox, hover], [selBox, picked?.el]] as const) {
-      const r = el?.isConnected && !open ? el.getBoundingClientRect() : undefined
+    const el = m.picked && (m.picked.el.isConnected ? m.picked.el : marked(m.picked.marks[0])[0])
+    for (const [box, at] of [[part('.hover'), hover], [part('.sel'), m.open || m.out ? undefined : el]] as const) {
+      if (!box) continue
+      const r = at?.isConnected ? at.getBoundingClientRect() : undefined
       box.hidden = !r
       if (r) Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` })
     }
-    if (pop.hidden) return
+    const pop = part('.pop')
+    if (!pop) return
     if (phone()) {
-      // Sit on top of the on-screen keyboard.
-      const v = visualViewport
-      pop.style.setProperty('--kb', `${v ? Math.max(0, innerHeight - v.height - v.offsetTop) : 0}px`)
+      // Sits on top of the on-screen keyboard, in what it leaves of the screen. Someone who zoomed in with two fingers has none.
+      const v = visualViewport && visualViewport.scale < 1.01 ? visualViewport : undefined
+      const keys = v ? Math.max(0, innerHeight - v.height - v.offsetTop) : 0
+      const room = v?.height ?? innerHeight
+      Object.assign(pop.style, { left: '', top: '', bottom: `${keys}px`, maxHeight: `${room < 500 ? room - 12 : room * 0.62}px` })
       return
     }
-    const tall = pop.offsetHeight
-    if (!picked) {
-      pop.style.left = `${Math.max(12, innerWidth / 2 - 160)}px`
-      pop.style.top = `${innerHeight - tall - 80}px`
-      return
-    }
-    const r = picked.el.getBoundingClientRect()
-    let y = r.bottom + 12
-    if (y + tall > innerHeight - 80) y = Math.max(12, r.top - tall - 12)
-    pop.style.left = `${Math.max(12, Math.min(r.left, innerWidth - 332))}px`
-    pop.style.top = `${y}px`
-  }
-
-  function draw() {
-    host.toggleAttribute('data-dark', dark())
-    drawBar()
-    drawSheet()
-    drawPop()
-    drawToast()
-    place()
+    const tall = Math.min(480, pop.scrollHeight + 2)
+    const at = el ? spot(el.getBoundingClientRect(), pop.offsetWidth, tall, { width: innerWidth, height: innerHeight }) : { left: Math.max(12, innerWidth / 2 - 160), top: Math.max(12, innerHeight - tall - 80), height: Math.min(tall, innerHeight - 24) }
+    Object.assign(pop.style, { left: `${at.left}px`, top: `${at.top}px`, bottom: '', maxHeight: `${at.height}px` })
   }
 
   addEventListener('scroll', place, { capture: true, passive: true })
   addEventListener('resize', place)
-  visualViewport?.addEventListener('resize', place)
-  const remind = () => {
-    clearTimeout(soon)
-    if (state.left && state.left >= 600) soon = setTimeout(() => void refresh(), (state.left - 595) * 1000)
-  }
-  // Sent, undone or answered in another window.
-  const refresh = async () => {
-    if (busy) return
-    const next = await gate.state().catch((e) => void (e instanceof Gone && leave()))
-    if (!next) return
-    state = next
-    remind()
-    if (applied !== state.version && without === undefined) await patch().catch(() => {})
-    // Redrawing a box someone is typing in would take the words and the keyboard away.
-    if (picked || asking) drawBar(), drawToast(), place()
-    else draw()
-  }
-  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refresh())
-  addEventListener('pageshow', (e) => e.persisted && void refresh())
+  for (const t of ['resize', 'scroll']) visualViewport?.addEventListener(t, place)
+  const again = () => void (m.out ? revive() : refresh())
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && m.state && again())
+  addEventListener('pageshow', (e) => e.persisted && m.state && again())
+  const above = layer(host, shadow)
 
+  const sent = Date.now()
   void gate.state().then(
     (s) => {
-      state = s
+      took(s, sent)
       applied = runtime.version()
-      try {
-        sessionStorage.removeItem('live-edit-left')
-      } catch {}
-      draw()
-      void gate.gone?.().then(leave)
-      watch()
-      remind()
+      kept.set('live-edit-left', undefined)
+      watchGone()
+      const id = Number(kept.get('live-edit-show') ?? NaN)
+      kept.set('live-edit-show', undefined)
+      const c = find(id)
+      if (!c) return draw()
+      m.on = true
+      void show(c)
     },
-    (e) => (e instanceof Gone ? leave() : host.remove()),
+    (e) => (e instanceof Gone ? leave() : (above.stop(), host.remove())),
   )
-}
-
-/** Matches the page behind it, however the app switches themes. */
-function dark(): boolean {
-  for (const el of [document.body, document.documentElement]) {
-    const c = getComputedStyle(el).backgroundColor
-    const px = document.createElement('canvas').getContext?.('2d', { willReadFrequently: true })
-    if (!px || !c) break
-    px.fillStyle = c
-    px.fillRect(0, 0, 1, 1)
-    const [r = 0, g = 0, b = 0, a = 0] = px.getImageData(0, 0, 1, 1).data
-    if (a > 128) return r * 0.3 + g * 0.6 + b * 0.1 < 110
-  }
-  return getComputedStyle(document.documentElement).colorScheme.includes('dark') && matchMedia('(prefers-color-scheme: dark)').matches
 }

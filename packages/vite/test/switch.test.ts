@@ -56,6 +56,8 @@ test('anything short of both switches gives the normal build', async () => {
     {},
     { env: { [SWITCH]: 'yes' } },
     { env: { [SWITCH]: 'yes', MODE: 'live-edit', VITE_MODE: 'live-edit' } },
+    // What hosts and pipelines set by themselves.
+    { env: { VERCEL: '1', VERCEL_ENV: 'preview', CONTEXT: 'deploy-preview', CF_PAGES: '1', CI: 'true', NODE_ENV: 'production' } },
     { env: { [SWITCH]: 'yes' }, first: [live(), live()] },
     { first: [live({ mode: 'production' } as object)] },
     { first: [live({ enabled: true, sources: {} } as object)], env: { [SWITCH]: 'yes' } },
@@ -114,6 +116,13 @@ test('the editor build is never inside the folder that goes online', async () =>
   assert.equal(at('dist/client'), 'examples/workshop/apps/web/dist-live-edit/client')
   assert.equal(at('../../../../dist/apps/web'), 'dist-live-edit/apps/web')
   assert.equal(at(join(root, 'dist/client')), 'examples/workshop/apps/web/dist-live-edit/client')
+})
+
+test('nothing but the two switches is read', () => {
+  const source = readFileSync(join(import.meta.dirname, '../src/index.ts'), 'utf8')
+  // `react()` rewrites that name inside React's own files.
+  const read = source.replace("replaceAll('process.env.NODE_ENV'", '').match(/process\.env\b(\[\w+\]|\.\w+)?|getenv|loadEnv/g)
+  assert.deepEqual([...new Set(read)], ['process.env[SWITCH]'], 'a new variable that turns it on has to be a person’s decision')
 })
 
 test('the dev server never has it', () => {

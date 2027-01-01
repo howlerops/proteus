@@ -9,14 +9,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use proteus_core::{Change, Edit, Files, Level, Policy, Status, View, classify};
+use proteus_core::{Change, ChangeSet, Edit, Files, Level, Policy, Rendered, Status, View, classify, plain};
 use serde_json::{Value, json};
 
 use crate::{
     ask::{Ask, Step, apply},
     auth::{Person, random},
-    repo::{Repo, Snapshot},
-    store::List,
+    repo::{Repo, Snapshot, Step as Commit, trouble},
+    store::{Left, List, branch},
 };
 
 /// Where pull requests are opened.
@@ -47,10 +47,19 @@ impl std::fmt::Display for Stop {
     }
 }
 impl std::error::Error for Stop {}
+impl Stop {
+    /// With what a developer needs to know, which only goes to the log.
+    pub fn because(self, why: impl std::fmt::Display + Send + Sync + 'static) -> anyhow::Error {
+        anyhow::Error::new(self).context(why)
+    }
+}
+
+const ALREADY: &str = "Someone has already made these changes. You'll see them once they're live.";
 
 pub struct Done {
     pub id: String,
     pub branch: String,
+    /// The pull request. Without a code host there is only the branch.
     pub url: Option<String>,
 }
 
@@ -63,72 +72,115 @@ pub struct Deployed<'a> {
 
 impl Target {
     /// The branch starts from the newest code, so the changes are moved there first, and stop if
-    /// someone has changed the same words.
-    pub fn send(&self, live: &Deployed, list: &List, pick: &[u32], views: &[View], who: &Person, still: &dyn Fn() -> bool) -> Result<Done> {
+    /// someone has changed the same words. `keep` notes the branch once it's there, before anyone is
+    /// asked to look at it, so that trying again doesn't leave another one behind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send(
+        &self,
+        live: &Deployed,
+        list: &List,
+        pick: &[u32],
+        views: &[View],
+        who: &Person,
+        still: &dyn Fn() -> bool,
+        keep: &dyn Fn(Left) -> Result<()>,
+    ) -> Result<Done> {
         let mut set = list.set.clone();
         set.changes.retain(|c| pick.contains(&c.id) && c.sent.is_none());
         let asks: Vec<&Ask> = list.asks.iter().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()).collect();
         ensure!(!set.changes.is_empty() || !asks.is_empty(), Stop("Pick at least one change to send.".into()));
-        ensure!(set.changes.iter().all(|c| c.status == Status::Ready), Stop("Settle the flagged change first.".into()));
+        ensure!(
+            set.changes.iter().all(|c| c.status == Status::Ready),
+            Stop("Someone else changed one of these too. Choose which to use on the site first.".into())
+        );
 
+        let picked = set.changes.len() + asks.len();
         let tip = self.repo.fetch(&self.remote, &self.branch).context("the newest code couldn't be fetched")?;
         let newest = Snapshot::new(self.repo.clone(), tip.clone(), live.allowed.clone());
+        let paths = set.changes.iter().map(|c| c.edit.at().path.as_str()).collect();
+        newest.warm(&paths)?;
+        live.base.warm(&paths)?;
+        trouble()?;
         set.rebase(&tip, live.base, &newest, live.policy);
-        ensure!(!set.changes.is_empty() || !asks.is_empty(), Stop("Someone has already made these changes. They'll show with the next release.".into()));
+        ensure!(!set.changes.is_empty() || !asks.is_empty(), Stop(ALREADY.into()));
         if let Some(c) = set.changes.iter().find(|c| c.status != Status::Ready) {
-            bail!(Stop(format!(
-                "A developer has changed the same part since this version went live, so {} can't be sent yet. It will be flagged for you when the next version is out.",
-                title(c)
-            )));
+            let mine = match &c.edit {
+                Edit::Words { to, .. } => format!("“{}”", short(to)),
+                Edit::Look { look, .. } => format!("your {}", look.to_lowercase()),
+            };
+            // Without anything there now, it was something around it that changed.
+            let same = match (&c.status, &c.edit) {
+                (Status::Clash { now: Some(_) }, Edit::Words { .. }) => "the same words",
+                (Status::Clash { now: Some(_) }, _) => "the same style",
+                _ => "that part of the page",
+            };
+            let next = if picked > 1 { "Untick it to send the rest." } else { "You'll be asked about it once theirs is live." };
+            bail!(Stop(format!("A developer just changed {same}, so {mine} can't go yet. {next}")));
         }
 
-        let mut parent = tip.clone();
-        let mut done = vec![];
+        // Each step starts from the one before, so a long list costs no more for each change than a short one.
+        let mut shown = Rendered::default();
+        let mut steps = vec![];
         for c in &set.changes {
-            let before = set.render(&newest, live.policy, Some(&done));
-            done.push(c.id);
-            let after = set.render(&newest, live.policy, Some(&done));
-            ensure!(after.skipped.is_empty(), Stop(format!("{} doesn't fit the newest code.", title(c))));
-            let files = after
-                .files
-                .into_iter()
-                .filter(|(p, t)| before.files.get(p).cloned().or_else(|| newest.read(p)).as_ref() != Some(t))
-                .map(|(p, t)| (p, Some(t)))
-                .collect();
-            let message = format!("{}\n\nMade on {} with Proteus.\n", title(c), line(&c.route));
-            parent = self.repo.commit(&parent, &files, &message, (&who.name, &who.email))?;
+            let one = ChangeSet { changes: vec![c.clone()], ..ChangeSet::new(&*tip) }.render(&shown.over(&newest), live.policy, None);
+            ensure!(one.skipped.is_empty(), Stop(format!("A developer just changed that part too, so this can't go yet: {}.", title(c))));
+            let files = one.files.iter().filter(|(p, t)| shown.over(&newest).read(p).as_ref() != Some(t)).map(|(p, t)| (p.clone(), Some(t.clone()))).collect();
+            steps.push(Commit { files, message: inert(&format!("{}\n\nMade on {} with Proteus.\n", title(c), line(&c.route))) });
+            shown.files.extend(one.files);
         }
-        // Check the finished branch from Git itself, not from what we meant to write.
-        let level = check(&self.repo, &tip, &parent, live.policy)?;
-        ensure!(level.level <= Level::Looks, "the branch holds more than words and styles: {}", level.why.unwrap_or_default());
-
         // Requests go on last, one commit each, so a reviewer can tell an AI's work from the rest.
+        let words = steps.len();
+        let mut now: BTreeMap<String, Option<String>> = shown.files.into_iter().map(|(p, t)| (p, Some(t))).collect();
         for a in &asks {
-            let words = parent.clone();
-            let read = |p: &str| self.repo.read(&words, p);
+            let read = |p: &str| now.get(p).cloned().unwrap_or_else(|| self.repo.read(&tip, p));
             let mut files = BTreeMap::new();
             apply(&a.pieces, &mut files, &read)?;
             files.retain(|p, t| read(p) != *t);
             if files.is_empty() {
                 continue;
             }
-            let message = format!("{}\n\nAsked for on {} with Proteus. An AI agent wrote this change.\n", short(&a.text), line(&a.route));
-            parent = self.repo.commit(&words, &files, &message, (&who.name, &who.email))?;
-            let made: BTreeSet<String> = self.repo.changed(&words, &parent)?.into_iter().map(|x| x.0).collect();
-            ensure!(made.iter().eq(files.keys()), "the branch holds more than the request changed");
+            now.extend(files.clone());
+            let message = inert(&format!("{}\n\nAsked for on {} with Proteus. An AI agent wrote this change.\n", short(&a.text), line(&a.route)));
+            steps.push(Commit { files, message });
         }
-        ensure!(parent != tip, Stop("Someone has already made these changes. They'll show with the next release.".into()));
+        ensure!(!steps.is_empty(), Stop(ALREADY.into()));
+        // Nothing worked out from a file that couldn't be read goes any further.
+        trouble()?;
+        let made = self.repo.commits(&tip, &steps, (&who.name, &who.email))?;
 
-        let id = random().chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>().to_lowercase();
-        let branch = format!("proteus/{id}");
+        // Check the finished branch from Git itself, not from what we meant to write.
+        let end = if words == 0 { &tip } else { &made[words - 1] };
+        let level = check(&self.repo, &tip, end, live.policy)?;
+        ensure!(level.level <= Level::Looks, "the branch holds more than words and styles: {}", level.why.unwrap_or_default());
+        for i in words..steps.len() {
+            let before = if i == 0 { &tip } else { &made[i - 1] };
+            let real: BTreeSet<String> = self.repo.changed(before, &made[i])?.into_iter().map(|x| x.0).collect();
+            ensure!(real.iter().eq(steps[i].files.keys()), "the branch holds more than the request changed");
+        }
+        trouble()?;
+
         // Fetching can take a while. Someone removed in the meantime sends nothing.
         ensure!(still(), "{} may no longer send", who.email);
-        self.repo.push(&self.remote, &parent, &branch).context("the branch couldn't be pushed")?;
+        let commit = made.last().context("checked above")?.clone();
+        let id = match &list.left {
+            Some(l) if self.repo.push(&self.remote, &commit, &branch(&l.id), Some(&l.commit)).context("the branch couldn't be pushed")? => l.id.clone(),
+            _ => {
+                let id = random().chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>().to_lowercase();
+                ensure!(
+                    self.repo.push(&self.remote, &commit, &branch(&id), None).context("the branch couldn't be pushed")?,
+                    "there already is a branch {}",
+                    branch(&id)
+                );
+                id
+            }
+        };
+        let name = branch(&id);
         if !still() {
-            self.repo.unpush(&self.remote, &branch)?;
+            self.repo.unpush(&self.remote, &name)?;
             bail!("{} was removed while sending", who.email);
         }
-        let picked: Vec<&View> = views.iter().filter(|v| done.contains(&v.id)).collect();
+        keep(Left { id: id.clone(), commit })?;
+        let picked = self.named(live, views, views.iter().filter(|v| set.changes.iter().any(|c| c.id == v.id)))?;
         let url = match &self.host {
             Host::None => None,
             Host::Github { api, repo, token } => {
@@ -138,10 +190,28 @@ impl Target {
                     (_, []) => format!("{} changes to words and looks", picked.len()),
                     _ => format!("{} changes, some written by an AI", picked.len() + asks.len()),
                 };
-                Some(open_pull_request(api, repo, token, &title, &branch, &self.branch, &body(&picked, &asks, who))?)
+                Some(open_pull_request(api, repo, token, &inert(&title), &name, &self.branch, &body(&picked, &asks, who))?)
             }
         };
-        Ok(Done { id, branch, url })
+        Ok(Done { id, branch: name, url })
+    }
+
+    /// What goes in the pull request. The page says what an element says, and that may be a customer's
+    /// name, so only words that are in the code, or that this person wrote, go any further.
+    fn named<'a>(&self, live: &Deployed, all: &[View], picked: impl Iterator<Item = &'a View>) -> Result<Vec<View>> {
+        let mut picked: Vec<View> = picked.cloned().collect();
+        if picked.iter().any(|v| v.label.is_some()) {
+            let paths: Vec<&str> = live.allowed.iter().map(String::as_str).collect();
+            let code = self.repo.read_all(&live.base.commit, &paths)?;
+            let code: Vec<String> = code.into_iter().flatten().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+            for v in &mut picked {
+                v.label = v.label.take().filter(|l| {
+                    let l = l.trim_end_matches('…');
+                    code.iter().any(|t| t.contains(l)) || all.iter().any(|x| plain(&x.to, 2000).contains(l))
+                });
+            }
+        }
+        Ok(picked)
     }
 }
 
@@ -150,18 +220,26 @@ pub struct Checked {
     pub why: Option<String>,
 }
 
-/// The same check a pipeline runs with `proteus-gate check`, on two commits.
+/// The same check a pipeline runs with `proteus-gate check`: what merging `b` into `a` would change.
+/// Whatever was merged into `a` in the meantime isn't part of it.
 pub fn check(repo: &Repo, a: &str, b: &str, policy: &Policy) -> Result<Checked> {
     let mut level = Level::None;
-    for (path, mode) in repo.changed(a, b)? {
+    let Some(a) = repo.fork(a, b)? else {
+        return Ok(Checked { level: Level::Code, why: Some("there's no single commit these two branched from. Bring the branch up to date first".into()) });
+    };
+    for (path, mode) in repo.changed(&a, b)? {
         let code = |why: &str| Ok(Checked { level: Level::Code, why: Some(format!("{path}: {why}")) });
         if mode.contains('>') {
             return code("a file was added, removed or changed type");
         }
+        // A link and a submodule keep their mode when they're pointed somewhere else.
+        if mode != "100644" && mode != "100755" {
+            return code("not a plain file");
+        }
         if !["ts", "tsx", "js", "jsx", "mjs", "mts"].iter().any(|x| path.ends_with(&format!(".{x}"))) {
             return code("not a source file");
         }
-        let (Some(x), Some(y)) = (repo.read(a, &path), repo.read(b, &path)) else { return code("not text") };
+        let (Some(x), Some(y)) = (repo.read(&a, &path), repo.read(b, &path)) else { return code("not text") };
         match classify(&x, &y, &path, policy) {
             Ok(d) if d.level == Level::Code => return code(d.why.unwrap_or("code changed")),
             Ok(d) => level = level.max(d.level),
@@ -172,9 +250,9 @@ pub fn check(repo: &Repo, a: &str, b: &str, policy: &Policy) -> Result<Checked> 
 }
 
 fn line(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(200).collect()
+    plain(s, 200)
 }
-fn short(s: &str) -> String {
+pub fn short(s: &str) -> String {
     let s = line(s);
     if s.chars().count() > 40 { format!("{}…", s.chars().take(39).collect::<String>()) } else { s }
 }
@@ -189,6 +267,26 @@ fn title(c: &Change) -> String {
     }
 }
 
+/// Titles and commits have no code spans. GitHub reads "fixes #12" there as an order to close it, and "@name" as
+/// a call to that person, so a space goes after whatever starts one.
+fn inert(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.chars().peekable();
+    while let Some(c) = rest.next() {
+        out.push(c);
+        let cut = match c {
+            '@' | '#' => true,
+            '-' => out.len() >= 3 && out.is_char_boundary(out.len() - 3) && out[out.len() - 3..].eq_ignore_ascii_case("gh-"),
+            ':' => rest.peek() == Some(&'/'),
+            _ => false,
+        };
+        if cut && rest.peek().is_some_and(|n| !n.is_whitespace()) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// Other people's words go in code spans, so they can't tag anyone or draw links.
 fn code_span(s: &str) -> String {
     let s = line(s).replace('|', "\\|");
@@ -198,13 +296,14 @@ fn code_span(s: &str) -> String {
     format!("{fence}{pad}{s}{pad}{fence}")
 }
 
-fn body(views: &[&View], asks: &[&Ask], who: &Person) -> String {
+fn body(views: &[View], asks: &[&Ask], who: &Person) -> String {
     let who = code_span(&who.name);
     let mut out = String::new();
     if !asks.is_empty() {
-        out.push_str(&format!("{who} asked for this on the live page, and **an AI agent wrote the code**. They looked at the result in a locked preview, but nobody has read the code yet.\n\n"));
+        out.push_str(&format!("{who} asked for this on the live page, and **an AI agent wrote the code**. Nobody has read the code yet.\n\n"));
         for a in asks {
-            out.push_str(&format!("- On {}: {}\n", code_span(&a.route), code_span(&a.text)));
+            let seen = if a.seen { "They looked at the result in a locked preview" } else { "**Nobody has looked at the result yet**" };
+            out.push_str(&format!("- On {}: {}. {seen}.\n", code_span(&a.route), code_span(&a.text)));
             for p in &a.pieces {
                 let what = match (&p.before, &p.after) {
                     (None, _) => "New file",
@@ -221,7 +320,8 @@ fn body(views: &[&View], asks: &[&Ask], who: &Person) -> String {
             "{who} made these on the live page. They change words and approved styles only, checked by comparing the code before and after.\n\n| Page | Before | After |\n| --- | --- | --- |\n"
         ));
         for v in views {
-            let look = v.look.as_ref().map(|l| format!("{l}: ")).unwrap_or_default();
+            let on = v.label.as_ref().map(|l| format!(" of {}", code_span(l))).unwrap_or_default();
+            let look = v.look.as_ref().map(|l| format!("{l}{on}: ")).unwrap_or_default();
             let shared = if v.shared { " (shared with other apps)" } else { "" };
             out.push_str(&format!("| {} | {look}{} | {look}{}{shared} |\n", code_span(&v.route), code_span(&v.from), code_span(&v.to)));
         }
@@ -232,19 +332,71 @@ fn body(views: &[&View], asks: &[&Ask], who: &Person) -> String {
 }
 
 fn open_pull_request(api: &str, repo: &str, token: &PathBuf, title: &str, head: &str, base: &str, body: &str) -> Result<String> {
-    let token = fs::read_to_string(token).context("the GitHub token couldn't be read")?;
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).max_redirects(0).build().into();
-    let mut res = agent
-        .post(format!("{}/repos/{repo}/pulls", api.trim_end_matches('/')))
-        .header("authorization", format!("Bearer {}", token.trim()))
-        .header("accept", "application/vnd.github+json")
-        .header("user-agent", "proteus-gate")
-        .send_json(json!({ "title": title, "head": head, "base": base, "body": body }))
-        .context("the branch was pushed, but GitHub didn't open a pull request")?;
-    let v: Value = res.body_mut().read_json()?;
-    let url = v["html_url"].as_str().context("GitHub's answer had no link")?;
-    ensure!(url.starts_with("https://") || url.starts_with("http://127.0.0.1"), "GitHub's answer had an odd link");
+    // The log gets GitHub's own words. The person gets a true sentence, and what to do.
+    let stop = |log: String, why: &str| {
+        eprintln!("{head} was pushed, but there is no pull request for it: {log}");
+        anyhow::Error::new(Stop(format!(
+            "Nobody has been asked to check this yet, because {why}. Your changes are still in your list. Tell a developer, and press Send again once it's fixed."
+        )))
+    };
+    let token = fs::read_to_string(token).map_err(|e| stop(format!("reading the GitHub token: {e}"), "this site's sign-in at GitHub is missing"))?;
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(20))).max_redirects(0).build().into();
+    let pulls = format!("{}/repos/{repo}/pulls", api.trim_end_matches('/'));
+    let bearer = format!("Bearer {}", token.trim());
+    let away = |e: ureq::Error| stop(e.to_string(), "GitHub didn't answer");
+    let read = |mut res: axum::http::Response<ureq::Body>| -> (u16, Value) {
+        let v = res.body_mut().with_config().limit(1024 * 1024).read_json().unwrap_or_default();
+        (res.status().as_u16(), v)
+    };
+    let (status, mut v) = read(
+        agent
+            .post(&pulls)
+            .header("authorization", &bearer)
+            .header("accept", "application/vnd.github+json")
+            .header("user-agent", "proteus-gate")
+            .send_json(json!({ "title": title, "head": head, "base": base, "body": body }))
+            .map_err(away)?,
+    );
+    if !(200..300).contains(&status) {
+        let said = format!("GitHub answered {status}: {}", told(&v));
+        // It may have opened one before, and its answer got lost.
+        if status == 422 {
+            let owner = repo.split('/').next().unwrap_or("");
+            let open = agent
+                .get(format!("{pulls}?state=open&head={owner}:{head}"))
+                .header("authorization", &bearer)
+                .header("accept", "application/vnd.github+json")
+                .header("user-agent", "proteus-gate");
+            v = open.call().map(read).ok().filter(|(s, _)| *s == 200).map(|(_, v)| v[0].clone()).unwrap_or_default();
+        }
+        if status != 422 || v["head"]["ref"] != head {
+            return Err(stop(
+                said,
+                match status {
+                    401 => "GitHub no longer accepts this site's sign-in",
+                    403 => "GitHub doesn't let this site open requests there",
+                    404 => "GitHub can't find the project, or doesn't let this site see it",
+                    422 => "GitHub turned the request down",
+                    _ => "GitHub had a problem",
+                },
+            ));
+        }
+    }
+    let url = v["html_url"].as_str().unwrap_or("");
+    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
+        return Err(stop("GitHub's answer had no link, or an odd one".into(), "GitHub's answer made no sense"));
+    }
     Ok(url.into())
+}
+
+/// What GitHub said went wrong, on one short line.
+fn told(v: &Value) -> String {
+    let mut out = v["message"].as_str().unwrap_or("no reason given").to_string();
+    if !v["errors"].is_null() {
+        out += &format!(" {}", v["errors"]);
+    }
+    line(&out)
 }
 
 #[cfg(test)]
@@ -256,6 +408,6 @@ mod tests {
         assert_eq!(code_span("hi"), "`hi`");
         assert_eq!(code_span("a ` b"), "``a ` b``");
         assert_eq!(code_span("`@someone`"), "`` `@someone` ``");
-        assert_eq!(code_span("a|b\nc"), "`a\\|bc`");
+        assert_eq!(code_span("a|b\nc"), "`a\\|b c`");
     }
 }

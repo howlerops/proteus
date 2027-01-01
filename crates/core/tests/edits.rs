@@ -149,6 +149,38 @@ fn looks_change_add_and_clear() {
 }
 
 #[test]
+fn a_style_change_keeps_what_its_element_says() {
+    let (f, p, mut s) = (files(), Policy::default(), ChangeSet::new("a"));
+    let at = look(&f, &["0.1"], &[]).look_at.unwrap();
+    let id = s.add(Edit::Look { at, look: "Text size".into(), from: None, to: Some("text-lg".into()) }, "/", &f, &p).unwrap().unwrap();
+    let word = words(&mut s, &f, &["0.1"], "Todays jobs", "Today's jobs").unwrap();
+    let of = |s: &ChangeSet, id| s.get(id).unwrap().label.clone();
+    s.label(id, " Todays\n\u{202e}jobs\u{0} ");
+    assert_eq!(of(&s, id).as_deref(), Some("Todays jobs"));
+    s.label(id, "\u{200b} ");
+    assert_eq!(of(&s, id).as_deref(), Some("Todays jobs"), "nothing to see is no label");
+    s.label(id, &"é".repeat(200));
+    assert_eq!(of(&s, id).unwrap().chars().count(), 80);
+    // Words say what they are about by themselves.
+    s.label(word, "x");
+    s.label(99, "x");
+    assert_eq!(of(&s, word), None);
+    // Lists from before this was kept, and back again.
+    let old = serde_json::to_string(&s).unwrap().replace(&format!(",\"label\":\"{}\"", "é".repeat(80)), "");
+    assert!(!old.contains("label\":\"é"));
+    assert_eq!(of(&serde_json::from_str(&old).unwrap(), id), None);
+    assert_eq!(serde_json::from_str::<ChangeSet>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+}
+
+#[test]
+fn plain_text_is_one_line_of_what_shows() {
+    for (text, want) in [("  a \t b\r\nc ", "a b c"), ("a\u{200b}b \u{feff} c", "ab c"), ("\u{e0041}\u{2066}", ""), ("👩‍👧 naïve", "👩‍👧 naïve"), ("a b", "a")]
+    {
+        assert_eq!(plain(text, if text == "a b" { 2 } else { 99 }), want);
+    }
+}
+
+#[test]
 fn sends_some_and_moves_to_a_new_release() {
     let f = files();
     let p = Policy::default();
@@ -187,6 +219,42 @@ fn refuses_a_stale_or_forged_edit() {
         Err(EditError::Gone)
     );
     assert!(matches!(s.add(Edit::Words { at: l, from: "Todays jobs".into(), to: "a\u{202e}b".into() }, "/", &f, &p), Err(EditError::BadWords(_))));
+}
+
+#[test]
+fn an_edit_for_one_element_never_reaches_another() {
+    let f = files();
+    let p = Policy::default();
+    let mut s = ChangeSet::new("a");
+    // Number 1 is the heading. An edit that says it is for something else there is out of date.
+    let heading = at(&look(&f, &["0.1"], &["Todays jobs"]));
+    let other = Loc { tag: Some("p".into()), ..heading.clone() };
+    assert_eq!(s.add(Edit::Words { at: other.clone(), from: "Todays jobs".into(), to: "x".into() }, "/", &f, &p), Err(EditError::Gone));
+    let size = |at: Loc| Edit::Look { at: Loc { place: Place::Class, ..at }, look: "Text size".into(), from: None, to: Some("text-lg".into()) };
+    assert_eq!(s.add(size(other), "/", &f, &p), Err(EditError::Gone));
+    assert!(s.add(size(heading), "/", &f, &p).is_ok());
+    // A component decides for itself what to do with a style, so none is offered.
+    assert!(look(&f, &["0.3"], &[]).look_at.is_none());
+    // What's spread onto an element may bring a style of its own.
+    let spread = BTreeMap::from([("src/jobs.tsx".to_string(), "const A = (p) => <b {...p}>x</b>".to_string())]);
+    assert!(look(&spread, &["0.0"], &[]).look_at.is_none());
+}
+
+#[test]
+fn says_when_other_places_use_it_too() {
+    let f = files();
+    let policy = Policy::default();
+    let build = Build { app: "src".into(), files: paths(), near: vec![vec![1, 2], vec![], vec![]], ..Build::default() };
+    let desk = Desk { build: &build, base: &f, policy: &policy };
+    let tap = |marks: &[&str], text: &str| {
+        desk.inspect(&ChangeSet::new("a"), &Tapped { marks: marks.iter().map(|m| m.to_string()).collect(), texts: vec![text.into()] }).unwrap()
+    };
+    let own = tap(&["2.0", "0.3", "0.0"], "Submit");
+    assert_eq!((own["texts"][0]["shared"].as_bool(), own["shared"].as_bool()), (Some(false), Some(true)));
+    let build = Build { app: "ui".into(), ..build.clone() };
+    let desk = Desk { build: &build, base: &f, policy: &policy };
+    let other = desk.inspect(&ChangeSet::new("a"), &Tapped { marks: vec!["0.1".into()], texts: vec!["Todays jobs".into()] }).unwrap();
+    assert_eq!(other["texts"][0]["shared"], true);
 }
 
 #[test]

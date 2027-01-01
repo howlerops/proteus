@@ -75,7 +75,7 @@ impl Door {
 /// page starts it again.
 const APP_HOURS: u64 = 2;
 const GATE_HOURS: u64 = 8;
-const IDLE_MINUTES: u64 = 30;
+pub const IDLE_MINUTES: u64 = 30;
 /// How old a cookie gets before the next one is handed out.
 const TURN_MINUTES: u64 = 5;
 /// Requests that left just before the browser got its new cookie still count this long, in seconds.
@@ -130,12 +130,18 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A folder only the gate's own user can open, whoever could before.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    Ok(fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?)
+}
+
 impl Auth {
     /// `app` is the address sessions are good for. Commands that make none leave it empty.
     pub fn open(dir: &Path, app: &str) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        for sub in ["invites", "sessions", "epochs"] {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(sub))?;
+        for sub in ["invites", "sessions", "epochs", "lists", "previews", "ask"] {
+            private_dir(&dir.join(sub))?;
         }
         let file = dir.join("key");
         if !file.exists() {
@@ -175,7 +181,8 @@ impl Auth {
 
     /// Two commands at once must not undo each other: a removed person could come back.
     fn alone(&self) -> Result<fs::File> {
-        let f = fs::File::options().create(true).append(true).open(self.dir.join("people.lock"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = fs::File::options().create(true).append(true).mode(0o600).open(self.dir.join("people.lock"))?;
         f.lock()?;
         Ok(f)
     }
@@ -264,9 +271,9 @@ impl Auth {
         self.open_cookie(cookie).is_some() && self.read_session(&self.session_file(cookie), door).is_some()
     }
 
-    /// Seconds until a session ends whatever happens.
+    /// Seconds until a session ends if nothing more is done with it.
     pub fn left(&self, cookie: &str, door: Door) -> u64 {
-        self.read_session(&self.session_file(cookie), door).map_or(0, |(s, _)| s.ends.saturating_sub(now()))
+        self.read_session(&self.session_file(cookie), door).map_or(0, |(s, _)| s.ends.min(s.idle).saturating_sub(now()))
     }
 
     /// `used` is false for a page that is only keeping watch, so an open tab doesn't stay signed in all day.
@@ -584,6 +591,18 @@ mod tests {
         assert!(ends.parse::<u64>().unwrap() <= now() + 15 * 60);
         fs::write(&file, format!("{}\n{rest}", now())).unwrap();
         assert!(a.accept(&t).is_none(), "a link is good for 15 minutes");
+    }
+
+    #[test]
+    fn a_previews_ticket_works_once_and_for_half_a_minute() {
+        let (_d, a, _) = auth();
+        let t = a.ticket("one");
+        assert_eq!(a.use_ticket(&t).as_deref(), Some("one"));
+        assert!(a.use_ticket(&t).is_none() && a.use_ticket("").is_none());
+        let t = a.ticket("two");
+        assert!(a.tickets.lock().unwrap().values().all(|(_, ends)| *ends <= now() + 30));
+        a.tickets.lock().unwrap().values_mut().for_each(|t| t.1 = now());
+        assert!(a.use_ticket(&t).is_none());
     }
 
     #[test]

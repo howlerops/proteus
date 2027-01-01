@@ -73,13 +73,14 @@ async function main() {
   }
   const script = (without?: number) => run(call<{ code: string }>({ op: 'script', have: runtime()?.have() ?? {}, without: without ?? null }).code)
   const runtime = () => (globalThis as { __LE__?: Runtime }).__LE__
+  run(call<string>({ op: 'start' }))
   script()
   await import(/* @vite-ignore */ file(document.querySelector<HTMLScriptElement>('script[data-app]')!.dataset.app!))
 
   const gate: Transport = {
     state: async () => state(),
     inspect: async (marks, texts) => call<Inspect>({ op: 'inspect', tap: { marks, texts } }),
-    change: async (edit: Edit, route) => ({ id: call<number | null>({ op: 'add', edit, route }), state: state() }),
+    change: async (edit: Edit, route: string, _version: number, label?: string) => ({ id: call<number | null>({ op: 'add', edit, route, label }), state: state() }),
     undo: async (id) => (call({ op: 'undo', id }), state()),
     keep: async () => state(),
     patch: async (without) => script(without),
@@ -101,7 +102,9 @@ function pullRequest(before: Record<string, string>, after: Record<string, strin
   document.querySelector('#request')?.remove()
   const box = document.createElement('dialog')
   box.id = 'request'
+  box.setAttribute('aria-labelledby', 'request-title')
   const title = document.createElement('h2')
+  title.id = 'request-title'
   title.textContent = 'What a developer would check'
   const intro = document.createElement('p')
   intro.textContent = 'With a repo connected, this opens as a pull request. Here nothing is sent.'

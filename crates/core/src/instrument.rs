@@ -18,6 +18,12 @@ pub fn instrument(js: &str, path: &str, file: u32, runtime: &str) -> Result<Stri
     let alloc = Allocator::default();
     let mut program = parse(&alloc, js, SourceType::mjs())?;
     let names = top_level(&program);
+    // An app can have its JSX made by something else than React. What's swapped in later has to be made the same way.
+    let jsx = program.body.iter().find_map(|s| match s {
+        Statement::ImportDeclaration(i) => i.source.value.as_str().filter(|v| v.ends_with("/jsx-runtime") && *v != "react/jsx-runtime"),
+        _ => None,
+    });
+    let (import, jsx) = jsx.map_or_else(Default::default, |j| (format!("import * as $LE_JSX$ from {};\n", json(j)), ",$LE_JSX$"));
     for s in &mut program.body {
         let d = match s {
             Statement::VariableDeclaration(d) => d,
@@ -40,8 +46,14 @@ pub fn instrument(js: &str, path: &str, file: u32, runtime: &str) -> Result<Stri
             scope.push_str(&format!("set {n}(v){{{n}=v}},"));
         }
     }
-    let runtime = serde_json::to_string(runtime).expect("a string");
-    Ok(format!("import {runtime};\nconst $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\n__LE__.m({file},{{{scope}}});\n"))
+    Ok(format!(
+        "import {};\n{import}const $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\n__LE__.m({file},{{{scope}}}{jsx});\n",
+        json(runtime)
+    ))
+}
+
+fn json(s: &str) -> String {
+    serde_json::to_string(s).expect("a string")
 }
 
 /// Names declared or imported at the top of a module, and whether each is an import.

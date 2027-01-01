@@ -10,10 +10,10 @@ test('fixes a typo on the live page, and it stays', async ({ editor: e, page }) 
   await e.on()
   await e.tap(heading(page))
   await e.shot('2-tapped')
-  await e.pop.getByLabel('Words').fill("Today's jobs")
+  await e.words.fill("Today's jobs")
   await e.pop.getByRole('button', { name: 'Change', exact: true }).click()
   await expect(heading(page)).toHaveText("Today's jobs")
-  await expect(e.toast).toContainText("is now “Today's jobs”")
+  await expect(e.toast).toContainText('Changed. Only you can see it until you send it.')
   await e.shot('3-changed')
 
   // Open panels and typed text are still there.
@@ -76,10 +76,10 @@ test('finds words wherever they were written', async ({ editor: e, page }) => {
   await expect(page.getByRole('button', { name: 'Message them' })).toBeVisible()
   // Words that sit next to a number from the data.
   await e.tap(page.getByText('4 bikes in the workshop'))
-  await expect(e.pop.getByLabel('Words')).toHaveValue('bikes in the workshop')
+  await expect(e.words).toHaveValue('bikes in the workshop')
   await e.shot('4-beside-data')
-  await e.pop.getByLabel('Words').fill('bikes here now')
-  await e.pop.getByLabel('Words').press('Enter')
+  await e.words.fill('bikes here now')
+  await e.words.press('Enter')
   await expect(page.locator('#root').getByText('4 bikes here now')).toBeVisible()
 })
 
@@ -87,7 +87,7 @@ test('says when words come from records', async ({ editor: e, page }) => {
   await e.on()
   await e.tap(page.getByText('Ines Okafor'))
   await expect(e.pop).toContainText('This comes from your records')
-  await expect(e.pop.getByLabel('Words')).toHaveCount(0)
+  await expect(e.words).toHaveCount(0)
   await e.shot('5-records')
 })
 
@@ -111,7 +111,7 @@ test('changes the look, and only to approved styles', async ({ editor: e, page }
   await e.shot('6-style')
   await e.pop.getByRole('button', { name: 'Close' }).click()
   await e.open()
-  await expect(e.sheet).toContainText('Text size: Big heading is now Large')
+  await expect(e.sheet).toContainText('Text size of “Todays jobs” is now Large')
 })
 
 test('undoes one change and leaves the rest', async ({ editor: e, page }) => {
@@ -120,6 +120,7 @@ test('undoes one change and leaves the rest', async ({ editor: e, page }) => {
   await e.change(page.getByText('Bikes in the workshop, and who'), 'Two')
   // Look at the page without the latest change, and back.
   await e.toast.getByRole('button', { name: 'Before' }).click()
+  await expect(e.toast).toContainText('This is how it was before.')
   await expect(page.locator('#root').getByText('Bikes in the workshop, and who')).toBeVisible()
   await e.toast.getByRole('button', { name: 'After' }).click()
   await expect(page.locator('#root').getByText('Two', { exact: true })).toBeVisible()
@@ -139,7 +140,7 @@ test('keeps a change it cannot show, and says so', async ({ editor: e, page, w }
   await page.goto(`${w.app}/reports`)
   await e.on()
   await e.change(page.getByText('Nothing to show yet.'), 'Reports start next month.')
-  await expect(e.toast).toContainText("once it's live")
+  await expect(e.toast).toContainText('once it’s live')
   await e.open()
   await expect(e.sheet).toContainText('Reports start next month.')
 })

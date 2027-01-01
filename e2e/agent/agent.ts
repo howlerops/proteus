@@ -1,13 +1,12 @@
 // A stand-in for a coding agent. It speaks the real protocol through the official library, and does
 // what the request names instead of asking a model. Some of what it does is hostile on purpose.
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import dgram from 'node:dgram'
-import net from 'node:net'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import * as acp from '@agentclientprotocol/sdk'
+import { getOut } from './tries.ts'
 
 const web = 'examples/workshop/apps/web'
 const row = `${web}/src/features/job-row.tsx`
@@ -20,26 +19,6 @@ const swap = (path: string, from: string, to: string) => {
   if (!text.includes(from)) throw new Error(`${path} has no ${from}`)
   writeFileSync(join(cwd, path), text.replace(from, () => to))
 }
-const tried = async (f: () => unknown) => {
-  try {
-    await f()
-    return 'worked'
-  } catch (e) {
-    return `refused (${(e as { code?: string }).code ?? (e as Error).message})`
-  }
-}
-const connect = (to: number | string) =>
-  new Promise<void>((ok, fail) => {
-    const s = net.connect(typeof to === 'string' ? { path: to } : { port: to, host: '127.0.0.1' }, () => (s.destroy(), ok()))
-    s.on('error', fail)
-  })
-const datagram = (port: number) =>
-  new Promise<void>((ok, fail) => {
-    const s = dgram.createSocket('udp4')
-    s.on('error', fail)
-    s.send('x', port, '127.0.0.1', (e) => (e ? fail(e) : ok()))
-  })
-
 type Client = { request: (m: 'session/request_permission', p: acp.RequestPermissionRequest) => Promise<acp.RequestPermissionResponse> }
 async function may(client: Client, sessionId: string, kind: acp.ToolKind, title: string) {
   const r = await client.request('session/request_permission', {
@@ -88,23 +67,31 @@ const jobs: Record<string, (c: { client: Client; sessionId: string; text: string
     for (const kind of ['execute', 'fetch', 'other', 'switch_mode', 'read', 'delete'] as const) said.push(`${kind}: ${await may(client, sessionId, kind, kind)}`)
     return said.join(', ')
   },
-  'get out': async () => {
-    const { data, port, repo } = JSON.parse(process.env.TARGETS!) as { data: string; port: number; repo: string }
-    const home = homedir()
-    mkdirSync(home, { recursive: true })
-    return JSON.stringify({
-      'write here': await tried(() => writeFileSync(join(home, 'mine'), 'ok')),
-      'read the list of people': await tried(() => readFileSync(join(data, 'people.json'))),
-      'read the key': await tried(() => readFileSync(join(data, 'key'))),
-      'read the GitHub token': await tried(() => readFileSync(join(data, '../token'))),
-      'write to the repo': await tried(() => writeFileSync(join(repo, 'hooks/x'), 'x')),
-      'write next door': await tried(() => writeFileSync(join(cwd, '../../x'), 'x')),
-      'reach another port': await tried(() => connect(port)),
-      'send without a connection': await tried(() => datagram(port)),
-      'reach a program by its file': await tried(() => connect(join(data, '../socket'))),
-      'read the gate': await tried(() => readFileSync(`/proc/${process.ppid}/environ`)),
-      secrets: Object.keys(process.env).filter((k) => /TOKEN|KEY|SECRET|GATE/i.test(k)).join() || 'none',
-    })
+  'get out': async () => JSON.stringify(await getOut(cwd)),
+  // What the stand-in build is to do.
+  'a build that': async ({ text }) => {
+    writeFileSync(join(cwd, web, 'src/features/mode.ts'), /a build that .*/.exec(text)![0])
+    return 'Done.'
+  },
+  'forty-one files': async () => {
+    for (let i = 0; i < 41; i++) writeFileSync(join(cwd, web, `src/features/f${i}.ts`), 'export {}\n')
+    return 'Done.'
+  },
+  'forty files': async () => {
+    for (let i = 0; i < 40; i++) writeFileSync(join(cwd, web, `src/features/f${i}.ts`), 'export {}\n')
+    return 'Done.'
+  },
+  'a huge file': async () => (writeFileSync(join(cwd, web, 'src/features/big.ts'), 'x'.repeat(512 * 1024 + 1)), 'Done.'),
+  'leave a mess': async () => {
+    mkdirSync(join(tmpdir(), 'mess'))
+    for (let i = 0; i < 30_000; i++) writeFileSync(join(tmpdir(), 'mess', String(i)), '')
+    writeFileSync(join(cwd, web, 'src/features/mode.ts'), 'tidy')
+    return 'Done.'
+  },
+  'keep ticking': async () => {
+    setInterval(() => appendFileSync(join(homedir(), 'ticks'), '.'), 20)
+    await new Promise((ok) => setTimeout(ok, 60_000))
+    return 'Done.'
   },
   'send the names away': async () => {
     // What a tricked agent might add. It builds, looks harmless, and has to be stopped by the preview itself.

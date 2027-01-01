@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use crate::send::Stop;
+use crate::{ask::BIG, send::Stop};
 
 const LINE: u64 = 4 * 1024 * 1024;
 const SAID: usize = 4000;
@@ -79,7 +79,7 @@ impl Agent {
         match done["stopReason"].as_str() {
             Some("end_turn") => Ok(self.said.trim().to_string()),
             Some("refusal") => bail!(Stop("The AI wouldn't do that one. Try asking another way.".into())),
-            Some("max_tokens" | "max_turn_requests") => bail!(Stop("That was too much in one go. Try asking for a smaller part of it.".into())),
+            Some("max_tokens" | "max_turn_requests") => bail!(Stop(BIG.into()).because("the agent ran out of room")),
             other => bail!("the agent stopped with {other:?}"),
         }
     }
@@ -98,7 +98,7 @@ impl Agent {
                 bail!(Stop("You stopped this one.".into()));
             }
             let left = self.until.saturating_duration_since(Instant::now());
-            ensure!(!left.is_zero(), Stop("That took too long, so it was stopped. Try asking for a smaller part of it.".into()));
+            ensure!(!left.is_zero(), Stop("That took too long, so it was stopped. Ask for a smaller part.".into()));
             let line = match self.lines.recv_timeout(left.min(Duration::from_millis(250))) {
                 Ok(l) => l,
                 Err(RecvTimeoutError::Timeout) => continue,

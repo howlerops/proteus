@@ -20,7 +20,7 @@ const inMemory: Plugin = {
   },
 }
 process.env.PROTEUS_EDITOR_BUILD = 'yes'
-await build({ root: web, mode: 'live-edit', base: './', logLevel: 'warn', plugins: [inMemory], build: { outDir: join(web, 'dist-demo'), emptyOutDir: true, modulePreload: false, chunkSizeWarningLimit: 2000 } })
+await build({ root: web, mode: 'live-edit', logLevel: 'warn', plugins: [inMemory], build: { outDir: join(web, 'dist-demo'), emptyOutDir: true, modulePreload: false, chunkSizeWarningLimit: 2000 } })
 const built = join(web, 'dist-demo-live-edit')
 const { commit: _, dirty: __, version: ___, ...manifest } = JSON.parse(readFileSync(`${built}.manifest.json`, 'utf8')) as { commit: string; dirty: boolean; version: number; app: string; files: string[]; near: number[][] }
 const files = Object.fromEntries(manifest.files.map((f) => [f, readFileSync(join(root, f), 'utf8')]))

@@ -4,6 +4,7 @@ mod acp;
 mod ask;
 mod auth;
 mod confine;
+mod files;
 mod http;
 mod origin;
 mod preview;
@@ -15,7 +16,7 @@ mod trace;
 mod view;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -23,17 +24,19 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
 use clap::{Args, Parser, Subcommand};
-use proteus_core::{Build, Level, Policy};
+use proteus_core::{Build, Level, Policy, SCAN};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     ask::Asks,
     auth::Auth,
     http::Gate,
     preview::Previews,
-    repo::{Repo, Snapshot},
+    repo::{Repo, Snapshot, on_disk, trouble},
     send::{Host, Target},
     store::Store,
 };
@@ -49,26 +52,31 @@ struct Cli {
 enum Cmd {
     /// Serve the editor to signed-in people.
     Serve(Box<Serve>),
-    /// Try the editor on this machine only. No sign-in, and nothing can be sent.
+    /// Try the editor on this machine only, with one sign-in link and no list of people. Nothing can be sent.
     Local(Box<Local>),
     /// Let someone edit, and print their sign-in link. It works once, for 15 minutes.
     Invite {
+        /// The gate's data folder.
         #[arg(long)]
         data: PathBuf,
+        /// The gate's own address, with https://.
         #[arg(long)]
         gate_origin: String,
         email: String,
+        /// How they're named in pull requests.
         #[arg(long)]
         name: String,
     },
     /// Stop someone editing, straight away.
     Remove {
+        /// The gate's data folder.
         #[arg(long)]
         data: PathBuf,
         email: String,
     },
     /// Say who can edit.
     People {
+        /// The gate's data folder.
         #[arg(long)]
         data: PathBuf,
     },
@@ -77,19 +85,23 @@ enum Cmd {
     /// Ask the live address for pages as an editor and then as a visitor, and fail if the visitor gets
     /// anything meant for the editor. Run it after every change to a CDN or front server.
     Probe {
+        /// The gate's data folder, to sign in with.
         #[arg(long)]
         data: PathBuf,
+        /// The app's address, with https://.
         #[arg(long)]
         app_origin: String,
         /// Also try under this page, for a front server with rules of its own there.
         #[arg(long)]
         route: Vec<String>,
-        /// Ask this server instead of looking the address up, such as one CDN location.
+        /// Ask this server instead of looking the address up, such as one CDN location or the gate itself.
+        /// Write it with http:// or https://.
         #[arg(long)]
         through: Option<String>,
     },
     /// Make a build openable in the locked preview, and print its id. It lasts two hours.
     Preview {
+        /// The gate's data folder.
         #[arg(long)]
         data: PathBuf,
         /// Who may open it.
@@ -97,8 +109,10 @@ enum Cmd {
         owner: String,
         dir: PathBuf,
     },
-    /// Run a command as someone's agent would, in their own home folder. Use it once to sign their agent in.
+    /// Run a command with the home folder that someone's agent uses, to sign that agent in. The limits on agents
+    /// don't hold here, so run nothing else this way.
     As {
+        /// The gate's data folder.
         #[arg(long)]
         data: PathBuf,
         email: String,
@@ -118,6 +132,8 @@ enum Cmd {
         udp: bool,
         #[arg(long, default_value_t = 4096)]
         megabytes: u64,
+        #[arg(long)]
+        group: Option<PathBuf>,
         /// The second of the two programs this starts: the one that is held.
         #[arg(long)]
         held: bool,
@@ -126,9 +142,12 @@ enum Cmd {
     },
     /// Say what kind of change lies between two commits. Fails if it is more than words and styles.
     Check {
+        /// A clone with its whole history.
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// The branch it would be merged into. Only what happened since the two parted counts.
         base: String,
+        /// The change.
         head: String,
     },
 }
@@ -150,6 +169,9 @@ struct Common {
     /// Pass requests under a path to another server, as `/graphql=http://127.0.0.1:4401`.
     #[arg(long)]
     proxy: Vec<String>,
+    /// The most a request to one of those may bring, in megabytes.
+    #[arg(long, default_value_t = 1)]
+    proxy_body: usize,
     /// Send this Content-Security-Policy with the app's pages.
     #[arg(long)]
     app_csp: Option<String>,
@@ -159,25 +181,31 @@ struct Common {
 struct Serve {
     #[command(flatten)]
     common: Common,
+    /// Where the gate listens. Your own web server comes in front, with https.
     #[arg(long, default_value = "127.0.0.1:4400")]
     listen: SocketAddr,
-    /// Folder of the normal build, for everyone who isn't editing.
+    /// Folder of the normal build, for everyone who isn't editing. Without it they get nothing.
     #[arg(long)]
     site: Option<PathBuf>,
+    /// The app's address, with https://.
     #[arg(long)]
     app_origin: String,
     /// The gate's own address. It must not share a site with the app.
     #[arg(long)]
     gate_origin: String,
+    /// Where changes are sent, as Git in that clone knows it.
     #[arg(long, default_value = "origin")]
     remote: String,
+    /// The branch that changes start from.
     #[arg(long, default_value = "main")]
     branch: String,
     /// `owner/name`, to open pull requests there.
     #[arg(long, requires = "github_token_file")]
     github: Option<String>,
+    /// A file with a token for that repo, for contents and pull requests. Git's own sign-in is used to push.
     #[arg(long)]
     github_token_file: Option<PathBuf>,
+    /// Another address for GitHub's API.
     #[arg(long, default_value = "https://api.github.com")]
     github_api: String,
     /// Let people ask an AI agent for bigger changes, as this file sets out. Needs previews.
@@ -201,6 +229,7 @@ struct Serve {
 struct Local {
     #[command(flatten)]
     common: Common,
+    /// The port on localhost. Your dev server's usual one keeps the app's own sign-in working.
     #[arg(long, default_value_t = 4400)]
     port: u16,
 }
@@ -209,6 +238,11 @@ struct Local {
 struct Manifest {
     version: u32,
     dirty: bool,
+    /// How the plugin counted elements and texts. Builds from before this was written down count differently.
+    #[serde(default)]
+    scan: u32,
+    /// The approved styles its CSS has rules for.
+    classes: Option<HashSet<String>>,
     #[serde(flatten)]
     build: Build,
 }
@@ -257,22 +291,26 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             let who = auth.person(&email).with_context(|| format!("{email} isn't an editor. Invite them first"))?;
             let home = data.canonicalize()?.join("ask/home").join(auth::digest(&who.email));
             fs::create_dir_all(&home)?;
-            let s = std::process::Command::new(&command[0]).args(&command[1..]).env("HOME", home).status()?;
+            let s = std::process::Command::new(&command[0]).args(&command[1..]).env("HOME", home).status();
+            let s = s.with_context(|| format!("starting {}", command[0]))?;
             return Ok(if s.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
-        Cmd::Confined { write, read, port, udp, megabytes, held, command } => {
-            let b = confine::Bounds { write, read, ports: port, udp, megabytes };
+        Cmd::Confined { write, read, port, udp, megabytes, group, held, command } => {
+            let b = confine::Bounds { write, read, ports: port, udp, megabytes, group };
             if held {
                 confine::enter(&b, &command)?;
             }
             return Ok(ExitCode::from(tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(confine::hold(&b, &command))? as u8));
         }
-        Cmd::Preview { data, owner, dir } => println!("{}", Auth::existing(&data, "")?.add_preview(&owner, dir)?),
+        Cmd::Preview { data, owner, dir } => println!("{}", Auth::existing(&data, "")?.add_preview(&owner, dir, None)?),
         Cmd::Check { repo, base, head } => {
             let repo = Repo { dir: repo };
             let (base, head) = (repo.resolve(&base)?, repo.resolve(&head)?);
             // The rules come from before the change, so a change can't loosen them.
-            let c = send::check(&repo, &base, &head, &policy(repo.read(&base, "proteus.json"))?)?;
+            let rules = repo.read(&base, "proteus.json");
+            trouble()?;
+            let c = send::check(&repo, &base, &head, &policy(rules)?)?;
+            trouble()?;
             println!("{}", serde_json::json!({ "level": c.level, "why": c.why }));
             return Ok(if c.level <= Level::Looks { ExitCode::SUCCESS } else { ExitCode::from(2) });
         }
@@ -291,38 +329,106 @@ fn policy(text: Option<String>) -> Result<Policy> {
 
 struct Loaded {
     build: Build,
+    classes: Option<HashSet<String>>,
     policy: Policy,
     base: Snapshot,
     allowed: Arc<HashSet<String>>,
+    overlay: String,
+    proxy: Vec<(String, String)>,
+    /// The working folder isn't what the build was made from.
+    stale: bool,
 }
 
-fn load(c: &Common, working: bool) -> Result<Loaded> {
+const BUILD: &str = "PROTEUS_EDITOR_BUILD=yes vite build --mode live-edit";
+
+/// Everything that can be found wrong before anyone opens a page.
+///
+/// `from` is the remote and branch to get the commit from, if the clone doesn't have it yet.
+fn load(c: &Common, from: Option<(&str, &str)>) -> Result<Loaded> {
+    let working = from.is_none();
     let mut path = c.editor.clone().into_os_string();
     path.push(".manifest.json");
-    let m: Manifest = serde_json::from_slice(&fs::read(&path).with_context(|| format!("reading {}", Path::new(&path).display()))?)?;
-    ensure!(m.version == 1 && !m.build.id.is_empty(), "this editor build needs a different version of the gate");
-    ensure!(c.editor.join(format!("index.html{}", http::PAGE)).is_file(), "{} isn't an editor build", c.editor.display());
-    let repo = Repo { dir: c.repo.clone() };
-    let commit = if working {
-        String::new()
-    } else {
-        ensure!(!m.dirty, "the editor build was made from uncommitted code, so its source can't be looked up");
-        repo.resolve(&m.build.commit).context("the editor build's commit isn't in this clone")?
+    let path = Path::new(&path);
+    let text = match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("reading {}: it isn't there. Make the editor build first, with {BUILD}, and point --editor at the folder it writes", path.display())
+        }
+        t => t.with_context(|| format!("reading {}", path.display()))?,
     };
-    let text = if working { fs::read_to_string(c.repo.join("proteus.json")).ok() } else { repo.read(&commit, "proteus.json") };
+    let m: Manifest = serde_json::from_slice(&text).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(m.version == 1 && !m.build.id.is_empty(), "this editor build needs a different version of the gate");
+    ensure!(
+        m.scan == SCAN,
+        "this editor build and this gate count the parts of a page differently ({} and {SCAN}). Update the plugin and the gate to the same version, and build again",
+        m.scan
+    );
+    ensure!(c.editor.join(format!("index.html{}", files::PAGE)).is_file(), "{} isn't an editor build", c.editor.display());
+    let overlay = fs::read_to_string(&c.overlay).with_context(|| {
+        format!("reading the overlay, {}. It's packages/overlay/dist/overlay.js in Proteus, once pnpm build has run there", c.overlay.display())
+    })?;
+    let proxy = proxies(c)?;
+
+    let repo = Repo { dir: c.repo.clone() };
+    ensure!(c.repo.is_dir(), "there is no folder {}", c.repo.display());
+    let commit = if let Some((remote, branch)) = from {
+        ensure!(!m.dirty, "the editor build was made from uncommitted code, so its source can't be looked up");
+        let here = repo.resolve(&m.build.commit).or_else(|_| repo.fetch(remote, branch).and_then(|_| repo.resolve(&m.build.commit)));
+        here.with_context(|| format!("the editor build's commit isn't in this clone, or on {branch} at {remote}"))?
+    } else {
+        String::new()
+    };
+    // A few can be missing, such as code that a tool writes and Git ignores.
+    let missing =
+        if working { m.build.files.iter().map(String::as_str).filter(|f| !c.repo.join(f).is_file()).collect() } else { repo.missing(&commit, &m.build.files)? };
+    if let Some(one) = missing.first().filter(|_| missing.len() * 2 > m.build.files.len()) {
+        let top = repo.top().filter(|t| t.canonicalize().ok() != c.repo.canonicalize().ok());
+        let hint = top.map_or("It has to be the repo that the editor build was made from".into(), |t| {
+            format!("It has to be the folder that holds .git, which is {}", t.display())
+        });
+        bail!("the source of this editor build isn't in --repo {}: there is no {one}. {hint}", c.repo.display());
+    }
+    let stale = working && fingerprint(&c.repo, &m.build.files)? != m.build.id;
+    if stale {
+        eprintln!("The code has changed since this editor build was made, so some words will count as records, or can't be changed. Build again: {BUILD}");
+    }
+    let text = if working { on_disk(&c.repo.join("proteus.json"))? } else { repo.read(&commit, "proteus.json") };
+    // The defaults would let through what this team ruled out.
+    trouble()?;
     let allowed = Arc::new(m.build.files.iter().cloned().collect::<HashSet<_>>());
-    Ok(Loaded { policy: policy(text)?, base: Snapshot::new(repo, commit, allowed.clone()), allowed, build: m.build })
+    Ok(Loaded { policy: policy(text)?, base: Snapshot::new(repo, commit, allowed.clone()), allowed, build: m.build, classes: m.classes, overlay, proxy, stale })
+}
+
+/// The id the plugin gives a build made from what these files hold now.
+fn fingerprint(root: &Path, files: &[String]) -> Result<String> {
+    let mut all = vec![];
+    for f in files {
+        let text = on_disk(&root.join(f))?;
+        all.push((f, text.map(|t| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(t)))));
+    }
+    Ok(Sha256::digest(serde_json::to_vec(&all)?)[..8].iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn proxies(c: &Common) -> Result<Vec<(String, String)>> {
     c.proxy
         .iter()
-        .map(|p| p.split_once('=').map(|(a, b)| (a.to_string(), b.trim_end_matches('/').to_string())).context("write --proxy as /path=http://host:port"))
+        .map(|p| {
+            let fine = |(path, to): (&str, &str)| {
+                let u: axum::http::Uri = to.parse().ok()?;
+                let ok = path.len() > 1
+                    && path.starts_with('/')
+                    && !path.starts_with("/__live")
+                    && matches!(u.scheme_str(), Some("http" | "https"))
+                    && u.host().is_some_and(|h| !h.is_empty())
+                    && u.query().is_none();
+                ok.then(|| (path.trim_end_matches('/').to_string(), to.trim_end_matches('/').to_string()))
+            };
+            p.split_once('=').and_then(fine).ok_or_else(|| anyhow!("--proxy {p} isn't an address. Write it as /path=http://host:port"))
+        })
         .collect()
 }
 
 fn serve(s: Serve) -> Result<()> {
-    let l = load(&s.common, false)?;
+    let l = load(&s.common, Some((&s.remote, &s.branch)))?;
     for f in trace::files(&s.common.editor)? {
         let name = f.to_string_lossy();
         ensure!(!name.ends_with(".html") && !name.ends_with(".map"), "{} is in the editor build, where a web server would show it", f.display());
@@ -366,8 +472,9 @@ fn serve(s: Serve) -> Result<()> {
         Gate {
             auth: Auth::open(&s.common.data, &app_origin)?,
             store: Store(s.common.data.clone()),
-            overlay: fs::read_to_string(&s.common.overlay).context("reading the overlay")?,
-            proxy: proxies(&s.common)?,
+            overlay: l.overlay,
+            proxy: l.proxy,
+            proxy_body: s.common.proxy_body << 20,
             app_csp: s.common.app_csp,
             editor: s.common.editor,
             site: s.site,
@@ -376,32 +483,38 @@ fn serve(s: Serve) -> Result<()> {
             base: l.base,
             allowed: l.allowed,
             target: Some(target),
-            locks: Mutex::new(HashMap::new()),
+            locks: Mutex::default(),
+            sending: Mutex::default(),
             app_origin,
             gate_origin,
             local: false,
             previews,
             asks,
+            classes: l.classes,
+            stale: false,
+            behind: Default::default(),
         },
+        "",
     )
 }
 
 fn local(l: Local) -> Result<()> {
-    let loaded = load(&l.common, true)?;
+    let loaded = load(&l.common, None)?;
     let origin = format!("http://localhost:{}", l.port);
     let own = format!("http://127.0.0.1:{}", l.port);
     // Apart from any real list, so this person can never sign in there.
     let data = l.common.data.join("local");
     let auth = Auth::open(&data, &origin)?;
     auth.add_person("you@localhost", "You")?;
-    println!("Open {own}/signin?token={}\nOnly this machine can. The link works once, for 15 minutes.", auth.invite("you@localhost")?);
+    let open = format!("Open {own}/signin?token={}\nOnly this machine can. The link works once, for 15 minutes.", auth.invite("you@localhost")?);
     start(
         SocketAddr::from(([127, 0, 0, 1], l.port)),
         Gate {
             auth,
             store: Store(data),
-            overlay: fs::read_to_string(&l.common.overlay).context("reading the overlay")?,
-            proxy: proxies(&l.common)?,
+            overlay: loaded.overlay,
+            proxy: loaded.proxy,
+            proxy_body: l.common.proxy_body << 20,
             app_csp: l.common.app_csp,
             editor: l.common.editor,
             site: None,
@@ -410,24 +523,37 @@ fn local(l: Local) -> Result<()> {
             base: loaded.base,
             allowed: loaded.allowed,
             target: None,
-            locks: Mutex::new(HashMap::new()),
+            locks: Mutex::default(),
+            sending: Mutex::default(),
             app_origin: origin,
             gate_origin: own,
             local: true,
             previews: None,
             asks: None,
+            classes: loaded.classes,
+            stale: loaded.stale,
+            behind: Default::default(),
         },
+        &open,
     )
 }
 
-fn start(listen: SocketAddr, gate: Gate) -> Result<()> {
+/// `ready` is said last, once it's true.
+fn start(listen: SocketAddr, gate: Gate, ready: &str) -> Result<()> {
     if gate.local && !listen.ip().is_loopback() {
         bail!("local mode only listens on this machine");
     }
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
-        let l = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("listening on {listen}"))?;
+        let l = tokio::net::TcpListener::bind(listen).await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => anyhow!("something else is using port {}. Stop that, or pick another port", listen.port()),
+            _ => anyhow!("listening on {listen}: {e}"),
+        })?;
         eprintln!("listening on {}", l.local_addr()?);
-        axum::serve(l, http::router(Arc::new(gate))).with_graceful_shutdown(async { _ = tokio::signal::ctrl_c().await }).await?;
+        if !ready.is_empty() {
+            println!("{ready}");
+        }
+        let app = http::router(Arc::new(gate)).into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(l, app).with_graceful_shutdown(async { _ = tokio::signal::ctrl_c().await }).await?;
         Ok(())
     })
 }

@@ -1,4 +1,3 @@
-import { h } from './dom.ts'
 import type { Inspect } from './types.ts'
 
 const KEY = 'live-edit-tally'
@@ -37,10 +36,5 @@ export class Tally {
     const t = [...this.#n.times].sort((a, b) => a - b)
     const labels = this.#n.found + this.#n.missed
     return `labels found: ${this.#n.found} of ${labels}\nfrom records: ${this.#n.data}\nchanges: ${t.length}\nmiddle time: ${t[Math.floor(t.length / 2)] ?? 0} ms\nslowest time: ${t.at(-1) ?? 0} ms`
-  }
-  view(button: (label: string, act: () => void, cls?: string) => HTMLElement): HTMLElement {
-    const text = h('p', { class: 'hint' }, this.text().replaceAll('\n', ' · '))
-    const copy = button('Copy results', () => void navigator.clipboard.writeText(this.text()).then(() => (copy.textContent = 'Copied')), 'sm outline')
-    return h('div', {}, h('p', { class: 'group' }, 'Your test so far'), text, h('div', { class: 'row' }, copy))
   }
 }

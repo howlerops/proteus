@@ -1,19 +1,19 @@
 # Safety
 
-What Proteus protects, how, and what it doesn't cover. It hasn't had an outside security review.
+What Proteus protects, how, and what it doesn't cover. Several separate AI reviewers have attacked it. No outside security firm has.
 
 ## When the editor can appear
 
 Four rules. Each fails closed: a mistake gives no editor, never one too many.
 
-1. **Off unless asked for twice.** A normal build holds nothing of the editor. An editor build needs both `--mode live-edit` and `PROTEUS_EDITOR_BUILD=yes`. One alone, a misspelling, a second copy of the plugin, a source map or an output folder that could mix with the normal build stops it. Its pages are named so that no web server shows them, its scripts won't start without the gate, and `proteus-gate trace` fails a pipeline on any sign of it.
+1. **Off unless asked for twice.** A normal build holds nothing of the editor. An editor build needs both `--mode live-edit` and `PROTEUS_EDITOR_BUILD=yes`. With one missing or misspelled you get no editor build. A second copy of the plugin, source maps that something turns back on, or an output folder that could mix with the normal build stops it. Its pages are named so that a web server doesn't take them for pages, its scripts won't start without the gate, and `proteus-gate trace` fails a pipeline on any sign of it.
 2. **The gate decides, on every request.** Nothing in the page counts: no address, storage, script or plugin option. The build's own files, the person's changes and every edit need a session the gate issued, asked for by the page itself.
-3. **Named people only.** The list starts empty. Signing in lasts 2 hours on the site and 8 on the gate's own page, and both end after 30 minutes without work. While someone works, their cookie is swapped for a new one every 5 minutes. `proteus-gate remove` works on the next request, stops a Send that is under way, and takes the toolbar off an open page within about a second.
-4. **Everyone else gets what a missing file gives:** the same status, headers and body. The gate's own address says "Nothing here" without a good link.
+3. **Named people only.** The list starts empty. Signing in lasts 2 hours on the site and 8 on the gate's own page, and both end after 30 minutes without work. While someone works, their cookie is swapped for a new one every 5 minutes. `proteus-gate remove` works on the next request, stops a Send that hasn't left yet, and takes the toolbar off an open page within a few seconds.
+4. **Everyone else gets what a missing file gives:** the same status, headers and body. The gate's own address does answer, and says "Nothing here" to anyone without a good link.
 
 ### Attacks run
 
-By the author, and then by a separate reviewer who was given the code and the four rules. Everything here is a test that runs on each pull request, over plain HTTP (`e2e/rules`), in Chrome, Firefox and Safari's engine (`e2e/tests/rules.spec.ts`), or on the build itself (`packages/vite/test/switch.test.ts`).
+By the author, and then by a separate reviewer who was given the code and the four rules. The results are tests that run on each pull request, over plain HTTP (`e2e/rules`), in Chrome, Firefox and Safari's engine (`e2e/tests/rules.spec.ts`), on the build itself (`packages/vite/test`), or next to the code in `crates/gate`.
 
 | Attack | Result |
 | --- | --- |
@@ -22,16 +22,18 @@ By the author, and then by a separate reviewer who was given the code and the fo
 | Someone removed mid-session: open page, back button, held-open request, a Send under way | Ends at once. *Got through at first:* the held request, the Send, and a mistyped `remove` that said nothing |
 | A cookie copied off an editor's device | Whichever of the two moves on first, the other's copy is then an old one. When it comes back, that person is signed out everywhere and the log says so. The site's cookie can't press Send: that takes another one, on another site |
 | A shared cache, a cache that ignores its rules, and a site's own service worker | Editor answers are never to be kept, workers are cleared out, and a visitor who is sent an editor's page gets no toolbar. `probe` catches a cache that breaks the rules. *Got through at first:* the probe itself filled such a cache |
-| The editor build put online, over the normal one, renamed, in part, or compressed | Not served, and found by `trace`. *Got through at first:* files written over the site while the gate ran, and compressed ones |
+| The editor build put online, over the normal one, renamed, in part, or compressed | Not served, and found by `trace`, which also refuses any script, style or page it can't read. *Got through at first:* files written over the site while the gate ran, and compressed ones, Zstandard last of all |
+| An editor build next to the normal one | The normal build stays the same. *Got through at first:* Tailwind read the editor build's folder and added its styles to the normal CSS |
 | The plugin added twice, misconfigured, or with the bundler's own output settings | Stops. *Got through at first:* the bundler's folder and source map settings, and pages added by other plugins |
 | Guessed names, path tricks, odd methods and hosts, and timing | The same answer as for a missing file |
 | Another site, or another name under the same domain, using an editor's cookie in a script, frame or form | Refused |
 | A hostile script on the app's page switching the editor on, or pressing Send | Neither works. Send can't be framed, scripted, or pressed by a double click it was opened under |
-| Bad or stalled answers from the API behind the gate | A bare error. *Got through at first:* the wording gave the gate away, and a stalled API could take the site down |
+| Bad or stalled answers from the API behind the gate, and a visitor who sends slowly or a lot | A bare error, and one visitor gets at most half the places. *Got through at first:* the wording gave the gate away, and a stalled API could take the site down |
 
 ### What stays your job
 
 - **Your CDN or front server.** Proteus marks every editor answer `private, no-store`, and a CDN can be told to ignore that. Leave this site out of any "cache everything" rule, pass cookies and the `Host` and `Sec-Fetch-*` headers through, and run `proteus-gate probe` after each change there. If it fails, turn editing off and empty the cache.
+- **Your front server** has to add each visitor's address to `X-Forwarded-For`. Without it, or behind a CDN that hides visitors, many people share one visitor's limit.
 - **Your pipeline.** Run `proteus-gate trace dist` on every build before it goes online, and set `PROTEUS_EDITOR_BUILD` only in the job that makes the editor build.
 - **Two unrelated domains** for the app and the gate. The gate refuses to start with two names under one.
 - **The devices editors use.** Someone who copies a cookie off an editor's device can use it until the editor's own browser next asks for something, which an open page does every half minute, once the cookie has been swapped. If the editor has stopped for the day, that can be up to 2 hours on the site, or 8 with the gate's cookie. Signing out ends it at once.
@@ -54,14 +56,17 @@ By the author, and then by a separate reviewer who was given the code and the fo
 | Threat | What stops it |
 | --- | --- |
 | A visitor finds the editor | The normal build has no trace of it. The editor build, its scripts and its API answer only to a session kept on the gate, checked against the list of people on every request. See above |
-| Code hidden in a "typo fix" | The gate blanks every plain string and compares what's left, byte for byte, before and after. Links, handlers, conditions, imports and comments all count as code and are refused. It checks the finished branch again, from Git, before pushing |
+| Code hidden in a "typo fix" | The gate blanks the words people see and the class names, and compares what's left, byte for byte, before and after. Links, handlers, conditions, imports and comments all count as code and are refused. So do file modes, links and submodules. It checks the finished branch again, from Git, before pushing. *Got through at first:* a second `className`, one moved past a spread, comments that swallowed a property, and text inside `<style>` and `<script>` |
+| A change lands on the wrong element after a release | A change moves to newer code only where exactly one place fits, by its words and what's around it. Otherwise it's flagged. *Got through at first:* with three "Remove" buttons, Send could change the wrong one |
+| A change that can't run takes the page down | Each part is swapped in on its own, and the page comes up without one that fails. *Got through at first:* one bad part left that editor with a blank page |
 | Words that turn into code | New words are written as a string where the markup would read them otherwise |
-| Words that mislead a reviewer | Hidden and direction-changing characters are refused. In the pull request, people's words sit in code spans, so they can't tag anyone or draw links |
+| Words that mislead a reviewer | Hidden and direction-changing characters are refused. In the pull request, people's words sit in code spans, so they can't tag anyone or draw links. In its title and its commits, which have no code spans, `@`, `#` and links are broken up with a space. *Got through at first:* words like "fixes #12" reached the commit as typed, and GitHub could have closed that issue on merging |
 | A style that hides or covers things | Only classes on the approved list can be added or removed |
-| A hostile script on the app's page adds changes | It can: it has the person's session on that page. The changes only reach that person's private list |
+| A hostile script on the app's page adds or removes changes | It can: it has the person's session on that page. That only reaches the person's private list and, if they're on, requests to the AI agent, whose code runs nowhere but in the lock |
 | A hostile script on the app's page presses Send | Send is on another site. It refuses to be framed, runs no scripts, and checks where the form came from, a token tied to the cookie, and that the list is exactly what was on screen |
-| Two people change the same words | Each has their own list. Before sending, changes are moved onto the newest code, and stop if the same text has changed |
-| A repo with hostile hooks or filters | The gate never checks files out, and turns hooks off |
+| Two people change the same words | Each has their own list. Before sending, changes are moved onto the newest code, and stop if the same text has changed. Someone can take back a change they've sent, which frees the words for them. The pull request stays open until a developer closes it |
+| A customer's name ends up in a pull request | The words around a style change are only included if they're in the code, or the person typed them |
+| A repo with hostile hooks or filters | The gate turns hooks off, and works on Git's own data without writing files out. Requests to an AI agent are the exception: they get a copy of the files, which runs any filter set in that clone's own Git settings |
 | A stolen sign-in link | It works once, for 15 minutes, and opening it isn't enough to use it up |
 
 ## Requests to an AI agent
@@ -70,20 +75,22 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 
 | Threat | What stops it |
 | --- | --- |
-| The agent reads secrets on the gate's machine | It runs with a cleared environment, held by the Linux kernel (Landlock and seccomp) to a copy of the code, its own home folder and system files. The gate's data, tokens and repo are out of reach, and so are other programs on the machine: only the ports you list, over plain TCP. *Got through at first:* UDP, multipath TCP, and programs reached through a file, as Docker is. A separate reviewer never got past this The gate won't take requests on a machine that can't do this |
+| The agent reads secrets on the gate's machine | It runs with a cleared environment, held by the Linux kernel (Landlock and seccomp) to a copy of the code, its own home folder and system files. The gate's data, tokens and repo are out of reach, and so are other programs on the machine: only the ports you list, over plain TCP. *Got through at first:* UDP, multipath TCP, and programs reached through a file, as Docker is. The gate doesn't start with `--ask` on a machine that can't do this |
 | The agent sees customers' data | It is told the request, the page's address, and the source lines of what was tapped and what's on screen. Never the text of records |
-| It keeps running, or uses up the machine | Everything it starts ends with the request, whatever group or session it moves to. Memory, programs, file sizes and disk have limits, and going over ends the request. *Got through at first:* the reviewer left a program running, and nothing limited memory |
+| It keeps running, or uses up the machine | Everything it starts ends with the request, whatever group or session it moves to. Memory, programs, time and disk have limits, and going over ends the request. No program can write a file over 1 GB. Without a control group, memory is checked ten times a second, and a request can go over by about 2 GB in between. With `Delegate=yes` under systemd, the kernel holds the limit. *Got through at first:* the reviewers left a program running, and used shared memory that nothing counted |
 | It runs commands, fetches pages or changes settings | It's offered no terminal, and of what it asks permission for, only reading, searching and changing files is allowed, once each time. A hostile agent needn't ask, and can run programs inside its limits. The limits are what holds it |
-| It changes packages, build settings, pipelines or tests of the rules | Only source files under the app's own `src` folders are kept. Anything else fails the whole request |
+| It changes packages, build settings, pipelines or tests of the rules | Only source files are kept, and only in the folders that the app's own code is in, such as `apps/web/src`. Files that builds make, such as those in `dist` or `node_modules`, are ignored. Anything else fails the whole request |
 | Its code attacks the machine while being built | The build runs in a clean copy, held the same way, with no network |
-| Its code sends out what the page shows | It opens only in the locked preview: a third site, a sandboxed frame, no sign-in, and a browser rule that allows no connection except to the gate. Links, forms, new windows, images, sockets, WebRTC and speculative loading were each tried, with a control run that shows the same attempt working outside the lock |
+| Its code sends out what the page shows | It opens only in the locked preview: a third site, a sandboxed frame, no sign-in, and a browser rule that allows no connection except to the gate. Links, forms, new windows, images, sockets, WebRTC, `preconnect` and `prefetch` were each tried, with control runs that show such attempts working outside the lock |
 | Its code changes data | The gate reads the API for it with a read-only token it never sees, and refuses anything but a single GraphQL query |
-| A reviewer mistakes it for a typo fix | The pull request says an AI agent wrote it, and `proteus-gate check` fails it |
+| A reviewer mistakes it for a typo fix | The pull request and the commit say that an AI agent wrote it. `proteus-gate check` fails it if it changes more than words and approved styles. If it doesn't, `check` passes it, so don't merge on `check` alone |
 
 - The lock needs Chrome or Edge 152 or later. Other browsers are told so and shown nothing.
+- The pull request says whether the person opened the preview. A hostile script on your app's page could open it in a window and make that untrue.
+- The preview opens at the page the person asked from.
 - **The preview's token decides what an agent's code can show to the person looking.** Give it test data, or no more than every editor may see.
 - **The agent can reach the internet** on the ports you allow, and on the one for looking up names, since it has to reach its model. The code it was given could be sent there. It holds nothing else.
-- **Its home folder stays** between one person's requests, since it holds their sign-in. An agent that was talked into something could leave notes there for that person's next request.
+- **Its home folder stays** between one person's requests, since it holds their sign-in. Over 2 GB it's emptied. An agent that was talked into something could leave notes there for that person's next request.
 - Two requests run at once unless you say otherwise, so two slow ones hold up everyone else for up to 10 minutes.
 - **The setup command isn't held.** It runs your own main branch.
 - Each person's agent is signed in from their own home folder on the gate. Whoever controls the gate's machine can read those sign-ins.
@@ -94,7 +101,7 @@ Off unless you start the gate with `--ask`. What someone asks for may be fine an
 - **What the app itself exposes.** The editor build includes the app's file structure and React's development version. Serve it only to people who may see that.
 - **A wrong but harmless-looking change.** Someone can type something untrue. That's what review is for.
 - **Strings your code also compares against.** If a listed key such as `label` is used in logic, changing it changes behaviour. Keep such keys off the `words` list.
-- **The gate's own host.** Whoever controls it can push branches with its token. Give the token access to one repo, for contents and pull requests only.
+- **The gate's own host.** Whoever controls it can push branches with its token. Give its Git sign-in and its token access to one repo only.
 - **Signing in.** One-time links are only as private as the channel you send them through. The page shows whose link it is before it's used. Single sign-on isn't built yet.
 
 ## Reporting a problem

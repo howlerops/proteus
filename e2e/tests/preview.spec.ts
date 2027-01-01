@@ -156,7 +156,7 @@ test('it opens only for its owner, only in the frame, and only where it can be l
     expect((await frame).status()).toBeLessThan(400)
   } else {
     await page.goto(at)
-    await expect(page.getByText('Open this in Chrome or Edge')).toBeVisible()
+    await expect(page.getByText('You can only see this in Chrome or Edge')).toBeVisible()
     await expect(page.locator('iframe')).toHaveCount(0)
   }
 
@@ -170,7 +170,7 @@ test('it opens only for its owner, only in the frame, and only where it can be l
   // A visitor gets the site's own answer to an address it doesn't know.
   await p.goto(at)
   await expect(p.locator('iframe')).toHaveCount(0)
-  await expect(p.getByText('Open this in')).toHaveCount(0)
+  await expect(p.getByText('You can only see this')).toHaveCount(0)
   await p.goto(w.invite('someone-else@example.com', 'Bo'))
   await p.getByRole('button', { name: 'Sign in' }).click()
   await p.getByRole('button', { name: 'Edit the site' }).click()

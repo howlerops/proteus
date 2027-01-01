@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::*;
+use crate::{cold::kept_elsewhere, *};
 
 /// Written by the Vite plugin next to the editor build.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,6 +47,9 @@ pub struct View {
     pub sent: Option<String>,
     /// Can't show in place. It appears once a new build has it.
     pub cold: bool,
+    /// What the element of a style change says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,12 +64,11 @@ impl<F: Files> Desk<'_, F> {
     }
 
     pub fn inspect(&self, set: &ChangeSet, tap: &Tapped) -> Result<Value, String> {
-        let shown = set.render(self.base, self.policy, None);
         let near = |p: &str| -> Vec<String> {
             let Some(i) = self.build.files.iter().position(|f| f == p) else { return vec![] };
             self.build.near.get(i).into_iter().flatten().filter_map(|j| self.build.files.get(*j as usize).cloned()).collect()
         };
-        let i = inspect(tap, &shown.over(self.base), &self.build.files, &near, self.policy).map_err(|e| e.to_string())?;
+        let i = inspect(tap, &set.shown(self.base, self.policy), &self.build.files, &near, self.policy).map_err(|e| e.to_string())?;
         let shared = self.shared(&i.path);
         let mut v = serde_json::to_value(&i).map_err(|e| e.to_string())?;
         v["shared"] = shared.into();
@@ -78,9 +80,29 @@ impl<F: Files> Desk<'_, F> {
         Ok(v)
     }
 
-    fn cold(&self, set: &ChangeSet, id: u32) -> bool {
-        let alone = set.render(self.base, self.policy, Some(&[id]));
-        alone.files.iter().any(|(path, after)| self.base.read(path).is_some_and(|b| patch(&b, after, path, 0, &[]).is_ok_and(|p| !p.cold.is_empty())))
+    /// Whether these changes, or one of them, can't show on the page as it is open now.
+    fn cold(&self, set: &ChangeSet, ids: &[u32]) -> bool {
+        let alone = set.render(self.base, self.policy, Some(ids));
+        alone.files.iter().any(|(path, after)| {
+            let p = self.base.read(path).and_then(|b| patch(&b, after, path, 0, &[]).ok());
+            p.is_none_or(|p| !p.cold.is_empty() || kept_elsewhere(self.build, self.base, path, &p.values))
+        })
+    }
+
+    /// Works out once for each change whether it can show, and keeps that in the list.
+    pub fn settle(&self, set: &mut ChangeSet) {
+        let mut open: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, c) in set.changes.iter().enumerate().filter(|(_, c)| c.cold.is_none()) {
+            open.entry(c.edit.at().path.clone()).or_default().push(i);
+        }
+        for all in open.into_values() {
+            // Most often all of a file's changes can, and then one look is enough.
+            let ids: Vec<u32> = all.iter().map(|i| set.changes[*i].id).collect();
+            let some = self.cold(set, &ids);
+            for i in all {
+                set.changes[i].cold = Some(some && (ids.len() == 1 || self.cold(set, &[set.changes[i].id])));
+            }
+        }
     }
 
     pub fn views(&self, set: &ChangeSet) -> Vec<View> {
@@ -114,10 +136,17 @@ impl<F: Files> Desk<'_, F> {
                     clash,
                     path,
                     sent: c.sent.clone(),
-                    cold: self.cold(set, c.id),
+                    cold: c.cold.unwrap_or_else(|| self.cold(set, &[c.id])),
+                    label: c.label.clone(),
                 }
             })
             .collect()
+    }
+
+    /// The script that lets the page start, as whichever build this is. It says nothing about anyone's
+    /// changes, so nothing in those can stop it.
+    pub fn start(&self) -> String {
+        format!("(globalThis.__LEQ__??=[]).push([0,[],{}]);\n", json!(self.build.id))
     }
 
     /// A script that brings a page showing the deployed version up to the person's own.
@@ -133,7 +162,9 @@ impl<F: Files> Desk<'_, F> {
             let Some(path) = self.build.files.get(i as usize) else { continue };
             let Some(before) = self.base.read(path) else { continue };
             let after = shown.files.get(path).unwrap_or(&before);
-            let p = patch(&before, after, path, i, have.get(&i).map_or(&[], Vec::as_slice)).map_err(|e| e.to_string())?;
+            let also = have.get(&i).map_or(&[][..], Vec::as_slice);
+            // One file that can't be done must not hold up the others.
+            let p = patch(&before, after, path, i, also).unwrap_or_else(|_| Patch { cold: vec!["this file".into()], ..Patch::default() });
             if !p.cold.is_empty() {
                 cold.push(Unshown { path: path.clone(), parts: p.cold });
             }
@@ -141,6 +172,6 @@ impl<F: Files> Desk<'_, F> {
                 list.push_str(&format!("[{i},{},{},(S)=>{{{}\n}}],\n", json!(p.names), p.data, p.code));
             }
         }
-        Ok((format!("(globalThis.__LEQ__??=[]).push([{},[{list}],{}]);globalThis.__LE__?.drain();\n", set.version, json!(self.build.id)), cold))
+        Ok((format!("globalThis.__LEQ__?.push([{},[{list}],{}]);globalThis.__LE__?.drain();\n", set.version, json!(self.build.id)), cold))
     }
 }

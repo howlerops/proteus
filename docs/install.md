@@ -1,137 +1,116 @@
 # Add Proteus to an app
 
-For an existing Vite 8 and React 19 app that runs only in the browser, with or without TanStack Router. Nothing is published yet, so you build it from this repo.
+For a Vite 8 and React 19 app that runs only in the browser, with any router or none, in a Git repo. Steps 1 to 4 take about ten minutes, most of it the first build, and nothing can be sent or put online.
+
+You need [Rust through rustup](https://rustup.rs), Node 22.18 or later, and pnpm 10 for Proteus itself. Your app can use any package manager.
 
 ## 1. Build Proteus
 
+Nothing is published yet, so build it from the repo, in a folder next to your app rather than inside it.
+
 ```sh
 git clone https://github.com/howlerops/proteus && cd proteus
+export PROTEUS=$PWD
 pnpm install && pnpm build
-cargo build --release -p proteus-gate
+cargo build -p proteus-gate
 (cd packages/vite && pnpm pack)       # makes howlerops-proteus-vite-0.0.0.tgz
 ```
 
+The commands below use `$PROTEUS`, so stay in this terminal or set it again.
+
 ## 2. Add the plugin
 
-In your app:
+In the folder with your app's `vite.config`:
 
 ```sh
-pnpm add -D /path/to/proteus/packages/vite/howlerops-proteus-vite-0.0.0.tgz
+npm install -D $PROTEUS/packages/vite/howlerops-proteus-vite-0.0.0.tgz
+# or: pnpm add -D … / yarn add -D …
 ```
+
+This writes a path on your machine into `package.json`. That's fine for a trial. Before anyone else installs it, copy the `.tgz` into your repo and point to it there.
 
 ```ts
 // vite.config.ts
 import { live } from '@howlerops/proteus-vite'
 
 export default defineConfig({
-  plugins: [live(), tanstackRouter({ target: 'react', autoCodeSplitting: true }), react(), tailwindcss()],
+  plugins: [live(), /* the plugins you already have */],
 })
 ```
 
-Put `live()` first. It does nothing except in the editor build below.
+Add one line to the `.gitignore` at the root of the repo:
 
-If a workspace package ships built files, name its source so its text can be edited too. Paths are from the repo root:
-
-```ts
-live({ sources: { '@acme/notices': 'packages/notices/src/index.ts' } })
+```
+*-live-edit*
 ```
 
-If your app sends analytics or error reports, switch them off when `import.meta.env.MODE === 'live-edit'`.
+Two more things, if they apply:
 
-## 3. Build it
+- **A workspace package that ships built files.** Name its source, so its text can be edited too: `live({ sources: { '@acme/notices': 'packages/notices/src/index.ts' } })`. Paths are from the root of the repo.
+- **Analytics or error reports.** Switch them off when `import.meta.env.MODE === 'live-edit'`.
+- **Variables in `.env.production`.** They aren't read in this mode. Put what the app needs in `.env.live-edit`, with test values. The build names any that are missing.
+
+## 3. Make the editor build
 
 ```sh
-PROTEUS_EDITOR_BUILD=yes vite build --mode live-edit
+PROTEUS_EDITOR_BUILD=yes npx vite build --mode live-edit
 ```
 
-Both parts are needed, so no single typo or setting can make one. This writes `dist-live-edit`, and `dist-live-edit.manifest.json` beside it, never inside the folder your normal build goes to. Don't put either online yourself.
+It takes both parts on purpose, so that no single setting or typo can make one. It writes `dist-live-edit` and `dist-live-edit.manifest.json` next to your normal `dist`. Don't put either online yourself.
 
-Then add a check to the pipeline that builds your normal site, before anything is uploaded:
+Check that your normal build is untouched:
 
 ```sh
-proteus-gate trace dist        # fails if there is any sign of the editor
+npx vite build
+$PROTEUS/target/debug/proteus-gate trace dist     # fails if there is any sign of the editor
 ```
 
 ## 4. Try it on your own machine
 
+From the root of the repo, the folder that holds `.git`:
+
 ```sh
-proteus-gate local --repo . --editor apps/web/dist-live-edit \
-  --overlay /path/to/proteus/packages/overlay/dist/overlay.js \
-  --data /tmp/proteus --port 5173 \
-  --proxy /graphql=http://localhost:4000
+$PROTEUS/target/debug/proteus-gate local --repo . \
+  --editor dist-live-edit \
+  --overlay $PROTEUS/packages/overlay/dist/overlay.js \
+  --data /tmp/proteus-data --port 5173
 ```
 
-- It prints a link that signs you in once. Only this machine can open it, and **nothing can be sent**.
-- Use the port your app normally runs on, so your sign-in provider accepts the address.
-- Add a `--proxy` for each path your dev server passes on. Point it at test data, never production.
-- It reads your working folder, so build again after you change code.
+- If your app is in a subfolder, `--editor` is that folder's, such as `apps/web/dist-live-edit`. `--repo` stays the root.
+- `--port`: use the one your dev server normally has, with that server stopped, so your sign-in provider accepts the address.
+- `--proxy /api=http://localhost:4000`: add one for each path your dev server passes on. Point it at test data, never production.
 
-Open the link, press **Sign in**, **Edit the site** and then **Edit page**, and tap around. **Changes** shows your numbers so far: labels found, and the middle and slowest time from pressing Change to seeing the new words. If a label is shown as a record by mistake, press **No, it's a label** so it counts as missed. **Copy results** copies numbers only, never words or names.
+It prints a link that signs you in once. Only this machine can open it, and **nothing can be sent**. Open it, press **Sign in**, **Edit the site** and then **Edit page**, and tap around. Stop it with Ctrl+C, and start it again for a new link.
+
+It reads your working folder. After you change code, make the editor build again **and restart the gate**. When it starts, it warns if the code has changed since the build. It doesn't notice changes to `.env.live-edit`, the Vite config, CSS or `proteus.json`.
+
+**Changes** shows your numbers: labels found, and the middle and slowest time from pressing Change to seeing the new words. If a label is counted as a record by mistake, press **No, it's a label**. **Copy results** copies numbers only, never words or names.
 
 ## 5. Choose the approved styles
 
-The defaults are common Tailwind classes. To use your own, add `proteus.json` at the root of the repo:
+People can only pick styles your app's CSS really has. The built-in list is a few Tailwind and shadcn classes. In a Tailwind 4 app the editor build adds the ones that Tailwind knows; otherwise, and for your own design system, list your classes in a `proteus.json` at the root of the repo:
 
 ```json
 {
   "looks": [
-    { "name": "Text size", "options": [{ "name": "Small", "class": "text-sm" }, { "name": "Large", "class": "text-lg" }] }
-  ],
-  "words": ["title", "label", "placeholder", "description", "emptyText"],
-  "classFunctions": ["cn", "clsx"]
+    {
+      "name": "Text size",
+      "options": [
+        { "name": "Small", "class": "text-sm" },
+        { "name": "Large", "class": "text-lg" }
+      ]
+    }
+  ]
 }
 ```
 
-`words` are the props and object keys whose strings people see. Leave out any your code also compares against, such as `value` or `type`. The gate reads this file from the deployed commit, so an edit can't change its own rules.
+`looks` replaces the built-in list. For which strings count as words, see [`proteus.json`](reference.md#proteusjson). Make the editor build again after changing it.
 
-## 6. Serve it to a team
+## Take it out
 
-This part is new and hasn't been through a security review. Read [Safety](safety.md) first.
+Stop the gate, uninstall `@howlerops/proteus-vite`, and remove `live()` from the config and the line from `.gitignore`. Then delete `dist-live-edit`, `dist-live-edit.manifest.json`, `.env.live-edit` if you made one, and `/tmp/proteus-data`.
 
-```sh
-proteus-gate serve --repo /srv/app.git --editor dist-live-edit --site dist \
-  --overlay overlay.js --data /var/lib/proteus \
-  --app-origin https://app.example.com --gate-origin https://proteus.example.net \
-  --github owner/repo --github-token-file /run/secrets/github
-```
+## Next
 
-- `--repo` is a clone the gate can fetch from and push branches to. It never runs anything in it.
-- The two addresses must be under two different domains, so the app's page can't act as the gate. It won't start otherwise.
-- Whatever sits in front must pass on cookies, `Host` and the `Sec-Fetch-*` headers, and must not keep answers marked `no-store`. Check with `proteus-gate probe --data … --app-origin https://app.example.com`, after every change there. Name pages that have rules of their own with `--route /customers`.
-- `proteus-gate invite --data … --gate-origin … --name "Ana" ana@example.com` prints a sign-in link. `proteus-gate remove --data … ana@example.com` ends their access at once, on every device, and `proteus-gate people --data …` says who is left.
-- In a pipeline, `proteus-gate check <base> <head>` passes only if the change is words and approved styles. Run it from trusted code, not from the branch being checked.
-
-## 7. Let people ask for bigger changes
-
-Optional, and newer still. It needs Linux 6.12 or later on the gate's machine, a third domain, and any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com). Read [Requests to an AI agent](safety.md#requests-to-an-ai-agent) first.
-
-```sh
-proteus-gate serve … \
-  --preview-origin https://preview.example.org \
-  --preview-api https://api.example.com/graphql --preview-token-file /run/secrets/preview \
-  --ask ask.json
-```
-
-The preview token should only be able to read, and only data every editor may see.
-
-```json
-{
-  "agent": ["my-agent", "--acp"],
-  "setup": ["pnpm", "install", "--frozen-lockfile"],
-  "build": ["pnpm", "--filter", "web", "build"],
-  "out": "apps/web/dist",
-  "read": ["/usr/local/lib/node_modules"]
-}
-```
-
-- `agent` starts the agent. It works in a copy of the code and sees none of the gate's variables.
-- `setup` runs once per release in a clean copy of the main branch, and isn't held to anything.
-- `build` makes your **normal** build with the change in it, with no network. `out` is where that lands, from the repo's root.
-- `read` lists more folders the agent and the build may read. `env` sets variables for both. `ports` is where the agent may connect (`[443]` unless you say). `minutes`, `megabytes` and `atOnce` limit time, memory and how many run together (10, 4096 and 2).
-- Names are looked up over TCP. An agent that can't do that, as some built without the system's own library can't, needs `"udp": true`, which lets it send UDP anywhere.
-
-Each person uses their own agent sign-in. Run its sign-in command once for each of them, in the home folder the gate keeps for them:
-
-```sh
-proteus-gate as --data /var/lib/proteus ana@example.com -- my-agent login
-```
+- [Run it for a team](serve.md), once you've read [Safety](safety.md).
+- Something off? See [Troubleshooting](troubleshooting.md).

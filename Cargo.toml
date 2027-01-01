@@ -29,6 +29,7 @@ clap = { version = "4.6", features = ["derive"] }
 flate2 = "1"
 getrandom = "0.4"
 hmac = "0.13"
+http-body = "1"
 landlock = "0.4"
 seccompiler = "0.5"
 rustix = { version = "1", features = ["fs", "param", "process"] }

@@ -43,13 +43,20 @@ export class Editor {
     return this.page.locator('live-edit')
   }
   get pop() {
-    return this.ui.getByRole('dialog', { name: 'Edit' })
+    return this.ui.locator('.pop')
   }
   get sheet() {
-    return this.ui.getByRole('dialog', { name: 'Changes' })
+    return this.ui.locator('.sheet')
+  }
+  /** What a screen reader is told without the focus moving. */
+  get said() {
+    return this.ui.getByRole('status')
+  }
+  get words() {
+    return this.pop.getByLabel('Words on the page')
   }
   get toast() {
-    return this.ui.getByRole('status')
+    return this.ui.locator('.toast')
   }
   async signIn(person: string) {
     await this.page.goto(this.w.invite(person, 'Ana Ruiz'))
@@ -62,7 +69,7 @@ export class Editor {
     await this.ui.getByRole('button', { name: 'Edit page' }).click()
   }
   async off() {
-    await this.ui.getByRole('button', { name: 'Stop editing' }).click()
+    await this.ui.getByRole('button', { name: 'Done' }).click()
   }
   async tap(what: Locator) {
     await what.click()
@@ -71,7 +78,7 @@ export class Editor {
   /** Taps some text and types over it. */
   async change(what: Locator, to: string) {
     await this.tap(what)
-    await this.pop.getByLabel('Words').first().fill(to)
+    await this.pop.getByRole('textbox').first().fill(to)
     await this.pop.getByRole('button', { name: 'Change', exact: true }).click()
     await expect(this.pop).toBeHidden()
   }

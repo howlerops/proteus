@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { serve } from '@workshop/server'
 
 const root = join(import.meta.dirname, '..')
@@ -25,6 +25,16 @@ export interface World {
   api: Awaited<ReturnType<typeof serve>>
   /** What was asked of the stand-in for GitHub. */
   pulls: { title: string; body: string; head: string; base: string }[]
+  /** How the stand-in for GitHub answers the next request for a pull request, if not well. */
+  github: { next?: { status: number; body: object } | 'opens it, and the answer gets lost' }
+  /** The gate's own clone, and the folder of the normal site. */
+  clone: string
+  site: string
+  /** Everything the gate has said since it was last started. */
+  log(): string
+  /** Stops the gate at once, or starts it again as it was. */
+  kill(): Promise<void>
+  restart(): Promise<void>
   /** Everything that got out from an agent, its build or its code. */
   outside: string[]
   /** Makes a build openable in the locked preview, and gives its address on the app. */
@@ -36,6 +46,8 @@ export interface World {
   git(...args: string[]): string
   /** Makes the gate's next fetches take this long, until the answer is called. */
   slowFetch(ms: number): () => void
+  /** Settles once such a slow fetch is under way. */
+  fetching(): Promise<void>
   /** Edits a file on main, as a developer would. */
   develop(path: string, change: (text: string) => string): string
   /** Serves a new release made from a commit. */
@@ -46,17 +58,37 @@ export interface World {
 /** Whether this kernel can hold a program to its folders and ports. Every machine that runs these for real can. */
 export const confines = spawnSync(gateBinary, ['confined', '--', 'true']).status === 0
 
-export async function world(options: { port: number }): Promise<World> {
+export interface Options {
+  port: number
+  /** False for a team whose code host the gate can't open pull requests on. */
+  host?: boolean
+  /** On top of the usual settings for asking an agent. */
+  ask?: Record<string, unknown>
+  /** In place of the sample app's own API, for previews. */
+  previewApi?: string
+  /** More files in the repo, by path. */
+  files?: Record<string, string>
+  /** Written over the editor build's manifest. */
+  manifest?: object
+  env?: Record<string, string>
+  args?: string[]
+}
+
+/** Nothing on this machine changes how Git behaves here. */
+const quiet = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' }
+
+export async function world(options: Options): Promise<World> {
   for (const need of [gateBinary, join(root, web, 'dist-live-edit'), join(root, web, 'dist'), join(root, 'packages/overlay/dist/overlay.js')]) {
     if (!existsSync(need)) throw new Error(`${need} is missing. Run pnpm build, pnpm example and cargo build first.`)
   }
   const dir = mkdtempSync(join(tmpdir(), 'proteus-e2e-'))
   const work = join(dir, 'work')
   const remote = join(dir, 'remote.git')
-  const run = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  const run = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...quiet } }).trim()
   mkdirSync(work)
   const tracked = run(root, 'ls-files', '--cached', '--others', '--exclude-standard', 'examples/workshop').split('\n')
   for (const f of tracked) if (existsSync(join(root, f))) cpSync(join(root, f), join(work, f), { recursive: true })
+  for (const [f, text] of Object.entries(options.files ?? {})) (mkdirSync(dirname(join(work, f)), { recursive: true }), writeFileSync(join(work, f), text))
   run(work, 'init', '-q', '-b', 'main')
   run(work, 'add', '-A')
   run(work, 'commit', '-qm', 'Workshop')
@@ -77,12 +109,26 @@ self.addEventListener('fetch', (e) => {
 
   const api = await serve(0)
   const pulls: World['pulls'] = []
+  const hub: World['github'] = {}
+  const link = (n: number) => `http://127.0.0.1/workshop/app/pull/${n}`
   const github = http.createServer(async (req, res) => {
     let body = ''
     for await (const c of req) body += c
-    const ok = req.method === 'POST' && req.url === '/repos/workshop/app/pulls' && req.headers.authorization === 'Bearer sample-github-token'
-    if (ok) pulls.push(JSON.parse(body))
-    res.writeHead(ok ? 201 : 401, { 'content-type': 'application/json' }).end(JSON.stringify(ok ? { html_url: `http://127.0.0.1/workshop/app/pull/${pulls.length}` } : { message: 'Bad credentials' }))
+    const say = (status: number, v: object) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(v))
+    if (!req.url!.startsWith('/repos/workshop/app/pulls') || req.headers.authorization !== 'Bearer sample-github-token') return void say(401, { message: 'Bad credentials' })
+    const open = (head: string) => pulls.findIndex((p) => p.head === head) + 1
+    if (req.method === 'GET') {
+      const head = new URL(req.url!, 'http://x').searchParams.get('head')!.replace('workshop:', '')
+      return void say(200, open(head) ? [{ html_url: link(open(head)), head: { ref: head } }] : [])
+    }
+    const next = hub.next
+    hub.next = undefined
+    if (typeof next === 'object') return void say(next.status, next.body)
+    const pull = JSON.parse(body) as World['pulls'][number]
+    if (open(pull.head)) return void say(422, { message: 'Validation Failed', errors: [{ message: `A pull request already exists for workshop:${pull.head}.` }] })
+    pulls.push(pull)
+    if (next) return void req.socket.destroy()
+    say(201, { html_url: link(pulls.length) })
   })
   await new Promise<void>((ok) => github.listen(0, '127.0.0.1', ok))
   const githubPort = (github.address() as { port: number }).port
@@ -108,6 +154,7 @@ self.addEventListener('fetch', (e) => {
     confine: confines,
     minutes: 2,
     megabytes: 1500,
+    ...options.ask,
   }))
 
   const app = `http://app.localhost:${options.port}`
@@ -116,22 +163,36 @@ self.addEventListener('fetch', (e) => {
   const data = join(dir, 'data')
   let child: ChildProcess | undefined
   let serving = ''
+  let said = ''
+  let last = ''
+  const stop = async (signal: NodeJS.Signals) => {
+    const old = child
+    if (!old || old.exitCode !== null || old.signalCode) return
+    old.removeAllListeners('exit')
+    const gone = new Promise((ok) => old.once('exit', ok))
+    old.kill(signal)
+    await gone
+  }
   const start = async (commit: string) => {
-    child?.kill()
-    if (child) await new Promise((ok) => child!.once('exit', ok))
+    await stop('SIGTERM')
+    last = commit
+    said = ''
     const editor = (serving = join(dir, `editor-${commit}`))
     if (!existsSync(editor)) cpSync(join(root, web, 'dist-live-edit'), editor, { recursive: true })
     const manifest = JSON.parse(readFileSync(join(root, web, 'dist-live-edit.manifest.json'), 'utf8'))
-    writeFileSync(`${editor}.manifest.json`, JSON.stringify({ ...manifest, commit, dirty: false }))
+    writeFileSync(`${editor}.manifest.json`, JSON.stringify({ ...manifest, commit, dirty: false, ...options.manifest }))
     child = spawn(gateBinary, [
       'serve', '--repo', join(dir, 'clone'), '--editor', editor, '--site', site, '--overlay', join(root, 'packages/overlay/dist/overlay.js'),
       '--data', data, '--listen', `127.0.0.1:${options.port}`, '--app-origin', app, '--gate-origin', gate, '--proxy', `/graphql=http://127.0.0.1:${api.port}`,
-      '--app-csp', CSP, '--github', 'workshop/app', '--github-token-file', join(dir, 'token'), '--github-api', `http://127.0.0.1:${githubPort}`,
-      '--preview-origin', locked, '--preview-api', `http://127.0.0.1:${api.port}/graphql`, '--preview-token-file', join(dir, 'preview-token'), '--ask', join(dir, 'ask.json'),
-    ], { stdio: ['ignore', 'ignore', 'pipe'] })
+      '--app-csp', CSP, ...(options.host === false ? [] : ['--github', 'workshop/app', '--github-token-file', join(dir, 'token'), '--github-api', `http://127.0.0.1:${githubPort}`]),
+      '--preview-origin', locked, '--preview-api', options.previewApi ?? `http://127.0.0.1:${api.port}/graphql`, '--preview-token-file', join(dir, 'preview-token'), '--ask', join(dir, 'ask.json'),
+      ...(options.args ?? []),
+      // The secret is there to be missed: an agent that could see the gate's variables would find it.
+    ], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, ...quiet, SAMPLE_SECRET: 'the gate knows this', ...options.env } })
     await new Promise<void>((ok, fail) => {
       child!.stderr!.on('data', (d: Buffer) => {
         const s = d.toString()
+        said += s
         if (s.includes('listening')) ok()
         else process.stderr.write(`[gate] ${s}`)
       })
@@ -149,7 +210,12 @@ self.addEventListener('fetch', (e) => {
     }
   }
   return {
-    app, gate, data, locked, remote,
+    app, gate, data, locked, remote, site,
+    clone: join(dir, 'clone'),
+    github: hub,
+    log: () => said,
+    kill: () => stop('SIGKILL'),
+    restart: () => start(last),
     get editor() {
       return serving
     },
@@ -159,9 +225,16 @@ self.addEventListener('fetch', (e) => {
     git: (...args) => run(remote, ...args),
     slowFetch(ms) {
       const pack = join(dir, 'upload-pack')
-      writeFileSync(pack, `#!/bin/sh\nsleep ${ms / 1000}\nexec git-upload-pack "$@"\n`, { mode: 0o755 })
+      rmSync(`${pack}-started`, { force: true })
+      writeFileSync(pack, `#!/bin/sh\ntouch ${pack}-started\nsleep ${ms / 1000}\nexec git-upload-pack "$@"\n`, { mode: 0o755 })
       run(join(dir, 'clone'), 'config', 'remote.origin.uploadpack', pack)
       return () => void run(join(dir, 'clone'), 'config', '--unset', 'remote.origin.uploadpack')
+    },
+    async fetching() {
+      const mark = join(dir, 'upload-pack-started')
+      for (let i = 0; i < 500 && !existsSync(mark); i++) await new Promise((ok) => setTimeout(ok, 20))
+      if (!existsSync(mark)) throw new Error('nothing was fetched')
+      rmSync(mark)
     },
     develop(path, change) {
       run(work, 'pull', '-q', 'origin', 'main')
@@ -173,7 +246,7 @@ self.addEventListener('fetch', (e) => {
       return run(work, 'rev-parse', 'HEAD')
     },
     async release(commit) {
-      run(join(dir, 'clone'), 'fetch', '-q', 'origin')
+      // The clone is left as it is. Getting the commit is up to the gate.
       await start(commit)
     },
     close() {

@@ -124,16 +124,21 @@ test('a visitor who is sent an editor’s page by a bad cache gets no toolbar, a
   const other = await browser.newContext()
   const p = await other.newPage()
   let first = true
+  const served: string[] = []
   await p.route(`${w.app}/**`, async (r) => {
     const hit = seen.get(r.request().url())
     // The page itself comes from the cache once, its files every time.
     if (!hit || (r.request().isNavigationRequest() && !first)) return r.continue()
     if (r.request().isNavigationRequest()) first = false
+    served.push(r.request().isNavigationRequest() ? hit.body.toString() : r.request().url())
     await r.fulfill({ status: hit.status, headers: hit.headers, body: hit.body })
   })
   await p.goto(w.app)
-  await expect(p.locator('live-edit')).toHaveCount(0)
   await expect(heading(p)).toHaveText('Todays jobs')
+  await expect(p.locator('live-edit')).toHaveCount(0)
+  // The editor's own page did reach them, and so did the toolbar's code.
+  expect(served[0]).toContain('/__live/start')
+  await expect.poll(() => served.some((u) => u.includes('overlay.js'))).toBe(true)
   await other.close()
 })
 
@@ -175,15 +180,46 @@ test('near the end it says so, and one press keeps going with the page left as i
   await e.change(heading(page), 'Still here')
   ageSessions(w.data, person, (s) => s.door === 'app' && (s.ends = Math.floor(Date.now() / 1000) + 300))
   await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
-  await expect(e.toast).toContainText('Editing stops in a few minutes')
+  await expect(e.toast).toContainText('You’ll be signed out soon')
   await e.shot('ending')
-  const [tab] = await Promise.all([page.context().waitForEvent('page'), e.toast.getByRole('link', { name: 'Keep going' }).click()])
+  // Wherever they are.
+  await e.tap(heading(page))
+  await expect(e.pop).toContainText('You’ll be signed out soon')
+  await e.pop.getByRole('button', { name: 'Close' }).click()
+  await e.open()
+  await expect(e.sheet).toContainText('You’ll be signed out soon')
+  await e.shut()
+  const [tab] = await Promise.all([page.context().waitForEvent('page'), e.toast.getByRole('link', { name: 'Stay signed in' }).click()])
   await tab.getByRole('button', { name: 'Edit the site' }).click()
   await expect(tab.locator('live-edit').getByRole('button', { name: 'Edit page' })).toBeVisible()
   await tab.close()
   await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
-  await expect(e.toast).not.toContainText('Editing stops')
+  await expect(e.toast).not.toContainText('signed out soon')
   await expect(heading(page)).toHaveText('Still here')
+})
+
+test('a sign-in that runs out takes every way to edit away, and says what happened', async ({ editor: e, page, w, person }) => {
+  await e.on()
+  await e.change(heading(page), 'Still here')
+  await e.tap(page.getByText('Tell people when'))
+  await e.words.fill('Half a sentence')
+  await page.evaluate(() => Object.assign(window, { same: true }))
+  ageSessions(w.data, person, (s) => s.door === 'app' && (s.ends = Math.floor(Date.now() / 1000) + 4))
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+  const card = e.ui.getByRole('alertdialog')
+  await expect(card).toContainText('You’ve been signed out', { timeout: 10_000 })
+  await expect(card).toContainText('Your change is saved.')
+  await expect(card).toContainText('Half a sentence')
+  await expect(card.getByRole('link', { name: 'Sign in again' })).toHaveAttribute('href', new RegExp(`^${w.gate}`))
+  await e.shot('signed-out')
+  for (const gone of [e.pop, e.toast, e.ui.locator('.bar'), e.ui.locator('textarea')]) await expect(gone).toHaveCount(0)
+  await heading(page).click()
+  await expect(e.pop).toHaveCount(0)
+  // The same page all along: nothing was swapped under them without a word.
+  expect(await page.evaluate(() => (window as unknown as { same?: boolean }).same)).toBe(true)
+  await card.getByRole('button', { name: 'Show the normal site' }).click()
+  await expect(heading(page)).toHaveText('Todays jobs')
+  await expect(page.locator('live-edit')).toHaveCount(0)
 })
 
 test('a site’s own worker can’t keep the editor for the next person', async ({ page, w, person, context }, info) => {

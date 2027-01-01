@@ -3,7 +3,9 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Component, Path, PathBuf},
+    io::Read,
+    net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -12,26 +14,27 @@ use anyhow::Result;
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{Query, Request, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use proteus_core::{Build, Desk, Edit, Policy, Tapped};
+use proteus_core::{Build, Desk, Edit, EditError, Look, Policy, Tapped};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Digest;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::ServiceExt;
 
 use crate::{
     ask::{self, Ask, Asks, Step},
-    auth::{Auth, Door, Person, now},
+    auth::{Auth, Door, IDLE_MINUTES, Person, now},
+    files::{self, Kind, Parts},
     origin,
     preview::{self, Previews},
-    repo::Snapshot,
-    send::{Deployed, Stop, Target},
+    repo::{Snapshot, trouble},
+    send::{Deployed, Done, Stop, Target},
     store::{List, Sent, Store},
-    trace, view,
+    view,
 };
 
 pub struct Gate {
@@ -42,7 +45,10 @@ pub struct Gate {
     pub base: Snapshot,
     pub allowed: Arc<HashSet<String>>,
     pub target: Option<Target>,
-    pub locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Held for a moment while someone's list is read or changed.
+    pub locks: Locks,
+    /// Held for as long as one of their Sends takes, so the list stays free for their other tabs.
+    pub sending: Locks,
     /// Folder of the editor build.
     pub editor: PathBuf,
     /// Folder of the normal build. Without one, everyone else gets a 404.
@@ -52,14 +58,28 @@ pub struct Gate {
     pub app_origin: String,
     pub gate_origin: String,
     pub proxy: Vec<(String, String)>,
+    /// The most bytes a request to one of those may bring.
+    pub proxy_body: usize,
     /// Extra header on app pages, for trying the editor under a site's own policy.
     pub app_csp: Option<String>,
     /// Local mode: reads the working folder, and can't send. Only ever set on a loopback address.
     pub local: bool,
     pub previews: Option<Previews>,
     pub asks: Option<Asks>,
+    /// The approved styles this build has rules for. Nothing if the build doesn't say.
+    pub classes: Option<HashSet<String>>,
+    /// Local mode: the source isn't what this build was made from.
+    pub stale: bool,
+    /// Whether the log has said that there's a newer editor build than the one this gate read.
+    pub behind: std::sync::atomic::AtomicBool,
 }
 pub type G = Arc<Gate>;
+
+/// One lock for each person.
+pub type Locks = Mutex<HashMap<String, Arc<Mutex<()>>>>;
+fn lock_of(all: &Locks, who: &Person) -> Arc<Mutex<()>> {
+    all.lock().expect("no panics while held").entry(who.email.clone()).or_default().clone()
+}
 
 pub fn router(gate: G) -> Router {
     // Only reached by someone who is editing. Everyone else falls through to the site.
@@ -116,9 +136,19 @@ pub fn router(gate: G) -> Router {
 
 /// How long a request may take to arrive.
 const BODY: Duration = Duration::from_secs(10);
-/// How many requests may wait on servers behind this one, and how long each may take.
-static BEHIND: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+/// How many requests may wait on servers behind this one, and how long each may take to start an answer.
+static BEHIND: Semaphore = Semaphore::const_new(64);
 const ANSWER: Duration = Duration::from_secs(30);
+/// How many long answers may be under way, with places of their own, and how long each may take.
+static LONG: Semaphore = Semaphore::const_new(64);
+const ALL_OF_IT: Duration = Duration::from_secs(300);
+/// An answer up to this size is taken in at once, so a slow visitor holds up nobody.
+const AHEAD: usize = 1024 * 1024;
+/// How many bodies may be on their way in, and how many requests one visitor may have under way.
+static ARRIVING: Semaphore = Semaphore::const_new(256);
+const EACH: usize = 32;
+/// How much of a body that's too big is read before giving up on it.
+const SPILL: usize = 64 * 1024 * 1024;
 
 /// Never kept by the browser or by anything in between, whatever its usual rules are.
 fn private(h: &mut HeaderMap) {
@@ -184,8 +214,17 @@ impl Gate {
             // Every browser we support sends these over https.
             (None, _) => !self.secure(),
         };
-        let watching = req.uri().path() == "/__live/api/alive";
+        let watching = watching(req.uri());
         own.then(|| self.auth.check(&self.cookie(req.headers(), Door::App)?, Door::App, !watching))?
+    }
+    /// The styles people can pick: approved, and with a rule in this build, or picking one would do nothing.
+    fn looks(&self) -> Vec<Look> {
+        let mut out = self.policy.looks.clone();
+        for l in &mut out {
+            l.options.retain(|o| self.classes.as_ref().is_none_or(|c| c.contains(&o.class)));
+        }
+        out.retain(|l| !l.options.is_empty());
+        out
     }
     fn set_cookie(&self, door: Door, value: &str, life: u64) -> String {
         let secure = if self.secure() { "; Secure" } else { "" };
@@ -206,8 +245,10 @@ impl Gate {
 
     /// One person's list, moved to this release if it was made on an older one.
     pub fn with_list<T>(&self, who: &Person, f: impl FnOnce(&mut List) -> Result<T>) -> Result<T> {
-        let lock = self.locks.lock().expect("no panics while held").entry(who.email.clone()).or_default().clone();
+        let lock = lock_of(&self.locks, who);
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Left by something on this thread that stopped before it asked.
+        let _ = trouble();
         let mut list = self.store.load(&who.email)?;
         let before = serde_json::to_vec(&list)?;
         if list.set.base != self.build.commit {
@@ -221,13 +262,18 @@ impl Gate {
                 list.asks.retain(|a| a.sent.is_none() || a.pieces.iter().any(|p| self.base.repo.read(&self.build.commit, &p.path) != p.after));
             }
         }
+        self.desk().settle(&mut list.set);
+        // A file that couldn't be read looks like one that isn't there. Nothing decided on that is kept.
+        trouble()?;
         // Cut off by a restart.
         for a in list.asks.iter_mut().filter(|a| a.step == Step::Working) {
             if !self.asks.as_ref().is_some_and(|x| x.is_running(who, a.id)) {
                 (a.step, a.note) = (Step::Failed, "This one was cut off. Ask again.".into());
             }
         }
-        let out = f(&mut list)?;
+        let out = f(&mut list);
+        trouble()?;
+        let out = out?;
         if serde_json::to_vec(&list)? != before {
             self.store.save(&who.email, &list)?;
         }
@@ -248,7 +294,7 @@ impl Gate {
         let sends: Vec<Value> = list
             .sends
             .iter()
-            .map(|s| json!({ "id": s.id, "at": s.at, "url": s.url, "count": s.changes.len() + s.asks.len(), "live": !list.set.changes.iter().any(|c| c.sent.as_deref() == Some(&s.id)) && !list.asks.iter().any(|a| a.sent.as_deref() == Some(&s.id)) }))
+            .map(|s| json!({ "id": s.id, "at": s.at, "url": s.url, "count": s.changes.len() + s.asks.len(), "items": s.items(), "live": list.live(s) }))
             .collect();
         json!({
             "version": list.set.version,
@@ -257,11 +303,32 @@ impl Gate {
             "sends": sends,
             "ask": self.asks.is_some(),
             "asks": list.asks.iter().map(Ask::view).collect::<Vec<_>>(),
-            "looks": self.policy.looks,
+            "looks": self.looks(),
             "send": self.target.as_ref().map(|_| format!("{}/send", self.gate_origin)),
             "home": self.gate_origin,
+            "idle": IDLE_MINUTES * 60,
             "local": self.local,
+            "stale": self.stale,
         })
+    }
+
+    /// Whether the editor build was replaced since this gate started. A reload won't help then: the gate has to
+    /// start again, which reads the new one.
+    fn behind(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        let mut path = self.editor.clone().into_os_string();
+        path.push(".manifest.json");
+        let now = std::fs::read(path).ok().and_then(|t| serde_json::from_slice::<Id>(&t).ok());
+        let behind = now.is_some_and(|m| m.id != self.build.id);
+        if behind && !self.behind.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "The editor build was replaced while the gate was running. Restart the gate to use the new one. Until then, editors who open a page are told to wait"
+            );
+        }
+        behind
     }
 }
 
@@ -300,6 +367,11 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 
 
 // ---- the app's address ----
 
+/// A page that only keeps watch, or a timer in it, isn't someone at work, so it doesn't keep them signed in.
+fn watching(uri: &axum::http::Uri) -> bool {
+    uri.path() == "/__live/api/alive" || (uri.path() == "/__live/api/state" && uri.query() == Some("watch"))
+}
+
 #[derive(Deserialize)]
 struct Start {
     #[serde(default)]
@@ -308,11 +380,15 @@ struct Start {
 async fn start_js(State(g): State<G>, Query(q): Query<Start>, headers: HeaderMap) -> Reply {
     // The page is from another release. It won't start, and a reload gets the right one.
     if q.build != g.build.id {
+        if g.who(&headers, Door::App).is_some() {
+            g.behind();
+        }
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let code = blocking(move || g.with_list(&who, |l| g.desk().script(&l.set, &BTreeMap::new(), None).map(|r| r.0).map_err(anyhow::Error::msg))).await?;
-    Ok(script(format!("{WORKERS}{code}")))
+    if g.who(&headers, Door::App).is_none() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    Ok(script(format!("{WORKERS}{}", g.desk().start())))
 }
 
 /// A service worker from the normal build could keep an editor's page and show it to whoever uses this
@@ -322,11 +398,16 @@ const WORKERS: &str = r"(async()=>{const r=(await navigator.serviceWorker?.getRe
 
 #[derive(Deserialize)]
 struct PatchQuery {
+    /// The page's own first request names its build. The toolbar's don't.
+    build: Option<String>,
     #[serde(default)]
     have: String,
     without: Option<u32>,
 }
 async fn patch_js(State(g): State<G>, Query(q): Query<PatchQuery>, headers: HeaderMap) -> Reply {
+    if q.build.is_some_and(|b| b != g.build.id) {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
     let Some(who) = g.who(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     let Ok(have) = serde_json::from_str::<BTreeMap<u32, Vec<String>>>(if q.have.is_empty() { "{}" } else { &q.have }) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
@@ -358,6 +439,8 @@ struct Added {
     edit: Edit,
     route: String,
     version: u64,
+    /// What the element of a style change says, as the page shows it.
+    label: Option<String>,
 }
 #[derive(Deserialize)]
 struct Asked {
@@ -374,7 +457,7 @@ struct One {
 /// Work on one person's list. The inner error is a sentence for them.
 type Work = Box<dyn FnOnce(&Gate, &mut List) -> Result<Result<Value, String>> + Send>;
 
-async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<String>, headers: HeaderMap, body: Body) -> Reply {
+async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<String>, uri: axum::http::Uri, headers: HeaderMap, body: Body) -> Reply {
     // Only the app's own page may ask, and only in a way a plain form can't.
     let same = headers.get(header::ORIGIN).is_some_and(|o| o == g.app_origin.as_str());
     let json = headers.get(header::CONTENT_TYPE).is_some_and(|c| c.as_bytes().starts_with(b"application/json"));
@@ -386,15 +469,19 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
     };
     // Checked again now that all of it is here, and once more when it's this request's turn.
     let Some(cookie) = g.cookie(&headers, Door::App) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let Some(who) = g.auth.check(&cookie, Door::App, true) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    let bad = || Ok(refuse(StatusCode::BAD_REQUEST, "That request didn't make sense."));
+    let Some(who) = g.auth.check(&cookie, Door::App, !watching(&uri)) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+    let bad = || Ok(refuse(StatusCode::BAD_REQUEST, "Something went wrong, and nothing changed. Reload the page and try again."));
     #[derive(Deserialize)]
     struct Page {
         build: String,
     }
     // Marks only mean something to the build they came from.
     if !serde_json::from_slice::<Page>(&body).is_ok_and(|p| p.build == g.build.id) {
-        return Ok(refuse(StatusCode::CONFLICT, "The site was updated. Reload the page to keep editing. Your changes are safe."));
+        let why = match g.behind() {
+            true => "The site was updated, and the editor isn't ready for it yet. Your changes are safe. Try again later, or tell a developer.",
+            false => "The site was updated. Reload the page to keep editing. Your changes are safe.",
+        };
+        return Ok(refuse(StatusCode::CONFLICT, why));
     }
     let (me, who2) = (g.clone(), who.clone());
     let run = move |f: Work| async move {
@@ -427,7 +514,22 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
                 if a.version != l.set.version {
                     return Ok(Err("Your list changed in another window. Try that again.".into()));
                 }
-                Ok(l.set.add(a.edit, &route(&a.route), &g.base, &g.policy).map(|id| json!({ "id": id })).map_err(|e| sentence(&e.to_string())))
+                if let Edit::Look { to: Some(to), .. } = &a.edit
+                    && !g.looks().iter().flat_map(|l| &l.options).any(|o| o.class == *to)
+                {
+                    return Ok(Err("That style can't be used here.".into()));
+                }
+                let at = a.edit.at().path.clone();
+                let id = l.set.add(a.edit, &route(&a.route), &g.base, &g.policy);
+                match (&id, a.label) {
+                    (Ok(Some(id)), Some(label)) => l.set.label(*id, &label),
+                    (Err(why @ (EditError::NotAllowed | EditError::BadWords(_) | EditError::Parse(_))), _) => {
+                        eprintln!("an edit was turned away: {why:?} in {at:?}")
+                    }
+                    _ => {}
+                }
+                g.desk().settle(&mut l.set);
+                Ok(id.map(|id| json!({ "id": id })).map_err(|e| sentence(&e.to_string())))
             }))
             .await?
         }
@@ -435,7 +537,24 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
             let Ok(One { id }) = serde_json::from_slice::<One>(&body) else { return bad() };
             let undo = op == "undo";
             run(Box::new(move |_, l| {
+                if undo && l.set.get(id).is_some_and(|c| c.sent.is_some()) {
+                    return Ok(Err("You've already sent that one.".into()));
+                }
                 Ok(if if undo { l.set.undo(id) } else { l.set.keep_mine(id) } { Ok(json!({})) } else { Err("That change isn't in your list any more.".into()) })
+            }))
+            .await?
+        }
+        "back" => {
+            let Ok(One { id }) = serde_json::from_slice::<One>(&body) else { return bad() };
+            run(Box::new(move |g, l| {
+                let asked = l.asks.iter().any(|a| a.id == id);
+                if !l.back(id) {
+                    return Ok(Err("That one isn't with a developer any more.".into()));
+                }
+                if let Some(a) = g.asks.as_ref().filter(|_| asked) {
+                    a.stop(&who2, id);
+                }
+                Ok(Ok(json!({})))
             }))
             .await?
         }
@@ -476,7 +595,8 @@ async fn api(State(g): State<G>, axum::extract::Path(op): axum::extract::Path<St
             }))
             .await?
         }
-        _ => return Ok(StatusCode::NOT_FOUND.into_response()),
+        // Not a 404, which the toolbar would take for being signed out.
+        _ => return bad(),
     };
     Ok(match out {
         Ok(v) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(v)).into_response(),
@@ -497,10 +617,10 @@ fn sentence(s: &str) -> String {
 async fn look(State(g): State<G>, axum::extract::Path(id): axum::extract::Path<u32>, headers: HeaderMap) -> Reply {
     let (Some(who), Some(asks)) = (g.who(&headers, Door::App), &g.asks) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     let dir = asks.built(&who, id);
-    if !dir.join("index.html").is_file() {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    }
-    let id = g.auth.add_preview(&who.email, dir)?;
+    let (g2, who2) = (g.clone(), who.clone());
+    let ask = blocking(move || g2.with_list(&who2, |l| Ok(l.asks.iter().find(|a| a.id == id && matches!(a.step, Step::Ready | Step::Kept)).cloned()))).await?;
+    let Some(ask) = ask.filter(|_| dir.join("index.html").is_file()) else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+    let id = g.auth.add_preview(&who.email, dir, Some(preview::Asked { id, text: ask.text, route: ask.route }))?;
     Ok(Redirect::to(&format!("/__live/preview/{id}")).into_response())
 }
 
@@ -510,7 +630,7 @@ fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
     let (value, life) = g.auth.use_pass(std::str::from_utf8(body).ok()?.strip_prefix("pass=")?)?;
     // A page that moves on by itself, not a redirect: the browser would still count the gate as the
     // one asking for the next page, and a site's own service worker can't pass such a request on as ours.
-    let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Opening the site</title><link rel=\"icon\" href=\"data:,\"><p><a href=\"/\">Open the site</a></p></html>";
+    let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Opening the site</title><link rel=\"icon\" href=\"data:,\"><main><h1>Opening the site</h1><p><a href=\"/\">Open it now</a></p></main></html>";
     let mut res = script_free(html.into(), "default-src 'none'; img-src data:; base-uri 'none'; frame-ancestors 'none'");
     let h = res.headers_mut();
     private(h);
@@ -523,30 +643,34 @@ fn enter(g: &Gate, body: &[u8]) -> Option<Response> {
 async fn site(g: G, req: Request, editing: bool) -> Reply {
     let path = req.uri().path().to_string();
     if let Some((_, to)) = g.proxy.iter().find(|(p, _)| path == *p || path.starts_with(&format!("{p}/"))) {
-        return Ok(proxy(to.clone(), req).await);
+        return Ok(proxy(to.clone(), g.proxy_body, req).await);
     }
     let get = req.method() == Method::GET || req.method() == Method::HEAD;
     // A service worker from the editor build would stay in this browser after signing out.
     let worker = editing && req.headers().contains_key("service-worker");
     let root = if editing { Some(&g.editor) } else { g.site.as_ref() }.filter(|_| get && !worker);
     let page = req.headers().get(header::ACCEPT).and_then(|a| a.to_str().ok()).is_some_and(|a| a.contains("text/html"));
-    let kind = if editing { Kind::Editor } else { Kind::Site };
-    let mut res = match root {
-        None => None,
-        Some(root) => match file(root, &path, kind).await {
-            Some(r) => Some(r),
-            // A page address the router handles. A missing script must stay missing.
-            None if page => file(root, "/", kind).await,
-            None => None,
-        },
+    // Its marks mean nothing to this gate, so the new page would stay blank.
+    if root.is_some() && editing && page && g.behind() {
+        let next = if g.local { "Restart the gate to use the new editor build." } else { "The editor isn't ready for it yet. Your changes are safe." };
+        let mut res = preview::waiting("The site was just updated", next, &origin::path(&path), &g.gate_origin);
+        private(res.headers_mut());
+        return Ok(res);
     }
-    .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
+    let kind = if editing { Kind::Editor } else { Kind::Site };
+    let found = match root {
+        // A missing page is one the app's router handles. A missing script must stay missing.
+        Some(root) => files::get(root.clone(), path, kind, req.headers().clone(), page).await,
+        None => None,
+    };
+    let there = found.is_some();
+    let mut res = found.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     let h = res.headers_mut();
     if editing {
         private(h);
         h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
         h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
-    } else {
+    } else if !there {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
     if let Some(csp) = &g.app_csp {
@@ -555,71 +679,57 @@ async fn site(g: G, req: Request, editing: bool) -> Reply {
     Ok(res)
 }
 
-/// The editor build's pages have a name no web server would serve as a page by mistake.
-pub const PAGE: &str = ".editor";
-
-/// Whether a file from the normal build is free of the editor. Looks once at each version of a file.
-fn clean(path: &Path, name: &str, bytes: &[u8]) -> bool {
-    type Seen = HashMap<PathBuf, ([u8; 32], bool)>;
-    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.get_or_insert_default();
-    if let Some((_, ok)) = seen.get(path).filter(|s| s.0 == digest) {
-        return *ok;
+/// Who is asking, as far as that can be told. Something in front that ends https adds the visitor's
+/// address last, and anything before that is only what the visitor says. Without it, and from this
+/// machine, nobody knows.
+fn visitor(req: &Request) -> Option<String> {
+    let from = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    let told = req.headers().get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next()).map(str::trim);
+    match told.filter(|t| !t.is_empty()) {
+        Some(t) => Some(format!("{from:?} {t}")),
+        None => from.filter(|ip| !ip.is_loopback()).map(|ip| ip.to_string()),
     }
-    let why = trace::why(name, bytes);
-    if !why.is_empty() {
-        eprintln!("NOT SERVED: {} belongs to an editor build ({}). The site folder was written over", path.display(), why.join(", "));
-    }
-    seen.insert(path.into(), (digest, why.is_empty()));
-    why.is_empty()
+}
+/// One of this visitor's places. They wait for one like anyone else.
+async fn place(who: Option<String>) -> Option<Option<OwnedSemaphorePermit>> {
+    static ALL: Mutex<Option<HashMap<String, Arc<Semaphore>>>> = Mutex::new(None);
+    let Some(who) = who else { return Some(None) };
+    let own = {
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let all = all.get_or_insert_default();
+        if all.len() > 10_000 {
+            all.retain(|_, s| Arc::strong_count(s) > 1);
+        }
+        all.entry(who).or_insert_with(|| Arc::new(Semaphore::new(EACH))).clone()
+    };
+    tokio::time::timeout(Duration::from_secs(2), own.acquire_owned()).await.ok()?.ok().map(Some)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Site,
-    Editor,
-    Preview,
-}
-pub async fn file(root: &Path, url: &str, kind: Kind) -> Option<Response> {
-    let mut full = root.to_path_buf();
-    let rel = url.trim_start_matches('/');
-    let rel = if rel.is_empty() { "index.html" } else { rel };
-    for part in Path::new(rel).components() {
-        match part {
-            Component::Normal(p) if !p.to_string_lossy().starts_with('.') => full.push(p),
-            _ => return None,
+/// A body, if it's no bigger than that. One that is gets read a while longer and thrown away, because a
+/// browser that is cut off in the middle of sending never sees the answer that says why.
+async fn all_of(mut body: Body, most: usize) -> Option<Vec<u8>> {
+    use axum::body::HttpBody;
+    let (mut all, mut size) = (vec![], 0);
+    while let Some(part) = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
+        let Ok(part) = part.ok()?.into_data() else { continue };
+        size += part.len();
+        if size <= most {
+            all.extend_from_slice(&part);
+        } else if size > most + SPILL {
+            break;
+        } else {
+            all = vec![];
         }
     }
-    let on_disk = if kind == Kind::Editor && rel.ends_with(".html") { root.join(format!("{rel}{PAGE}")) } else { full.clone() };
-    let bytes = tokio::fs::read(&on_disk).await.ok()?;
-    // The folder was searched at the start, but a deploy may have written over it since.
-    if kind == Kind::Site && !clean(&on_disk, rel, &bytes) {
-        return None;
-    }
-    let mime = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        "wasm" => "application/wasm",
-        "txt" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    };
-    Some(([(header::CONTENT_TYPE, mime), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response())
+    (size <= most).then_some(all)
 }
 
 /// Passes a request on to the app's API, for a site with nothing else in front. Whatever goes wrong,
 /// the answer is a bare status, because anyone can cause one.
-async fn proxy(to: String, req: Request) -> Response {
-    let Ok(_turn) = tokio::time::timeout(Duration::from_secs(2), BEHIND.acquire()).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+async fn proxy(to: String, most: usize, req: Request) -> Response {
+    let soon = Duration::from_secs(2);
+    let busy = || StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let who = visitor(&req);
     let (parts, body) = req.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     // Only what's under the path that was opened.
@@ -632,10 +742,17 @@ async fn proxy(to: String, req: Request) -> Response {
     if climbs(parts.uri.path()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let body = match tokio::time::timeout(BODY, to_bytes(body, 16 * 1024 * 1024)).await {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    let Some(own) = place(who).await else { return busy() };
+    // All of it first, because a slow visitor must not hold a place that others wait for.
+    let body = if axum::body::HttpBody::is_end_stream(&body) {
+        vec![]
+    } else {
+        let Ok(_turn) = tokio::time::timeout(soon, ARRIVING.acquire()).await else { return busy() };
+        match tokio::time::timeout(BODY, all_of(body, most)).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        }
     };
     let hop = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "keep-alive", "te", "trailer", "accept-encoding"];
     // A visitor can write these themselves, and the API may believe them.
@@ -652,27 +769,50 @@ async fn proxy(to: String, req: Request) -> Response {
             out = out.header(k, v);
         }
     }
-    let Ok(out) = out.body(body.to_vec()) else { return StatusCode::BAD_REQUEST.into_response() };
+    let Ok(out) = out.body(body) else { return StatusCode::BAD_REQUEST.into_response() };
+    let Ok(Ok(turn)) = tokio::time::timeout(soon, BEHIND.acquire()).await else { return busy() };
     let answer = blocking(move || {
+        // Held for as long as this thread is, whether or not anyone still waits for it.
+        let _turn = turn;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .allow_non_standard_methods(true)
-            .timeout_global(Some(ANSWER))
+            .timeout_connect(Some(ANSWER))
+            .timeout_send_body(Some(ANSWER))
+            .timeout_recv_response(Some(ANSWER))
+            .timeout_recv_body(Some(ALL_OF_IT))
+            .timeout_per_read(Some(ANSWER))
             .build()
             .into();
-        let (head, mut body) = agent.run(out)?.into_parts();
-        Ok((head, body.with_config().limit(64 * 1024 * 1024).read_to_vec()?))
+        let (head, body) = agent.run(out)?.into_parts();
+        let mut body = body.into_reader();
+        // Events and answers in parts are wanted as they come.
+        let live =
+            head.headers.get(header::CONTENT_TYPE).is_some_and(|c| [&b"text/event-stream"[..], b"multipart/mixed"].iter().any(|t| c.as_bytes().starts_with(t)));
+        let mut first = vec![];
+        if !live {
+            body.by_ref().take(AHEAD as u64).read_to_end(&mut first)?;
+        }
+        let more = live || first.len() == AHEAD;
+        Ok((head, first, more.then_some(body)))
     })
     .await;
-    let (head, bytes) = match answer {
+    let (head, first, rest) = match answer {
         Ok(a) => a,
         Err(e) => {
             eprintln!("passing on a request failed: {e:#}");
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
-    let mut res = Response::new(Body::from(bytes));
+    let body = match rest {
+        None => Body::from(first),
+        Some(rest) => {
+            let Ok(Ok(long)) = tokio::time::timeout(soon, LONG.acquire()).await else { return busy() };
+            Body::new(Parts::new(std::io::Cursor::new(first).chain(rest), None, (own, long)))
+        }
+    };
+    let mut res = Response::new(body);
     *res.status_mut() = head.status;
     for (k, v) in head.headers.iter().filter(|(k, _)| !hop.contains(&k.as_str()) && *k != header::CONTENT_ENCODING) {
         res.headers_mut().append(k, v.clone());
@@ -703,7 +843,7 @@ async fn home(State(g): State<G>, headers: HeaderMap) -> Reply {
         let (g, who) = (g.clone(), who.clone());
         blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?
     };
-    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, &g.app_origin, &g.auth.pass(&who, &cookie))).into_response())
+    Ok(view::page("Your changes", view::home(&who, &list.0, &list.1, g.target.is_some(), &g.app_origin, &g.auth.pass(&who, &cookie))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -747,8 +887,7 @@ fn own_form(g: &Gate, headers: &HeaderMap) -> bool {
 
 #[derive(Deserialize)]
 struct Pick {
-    #[serde(default)]
-    pick: String,
+    pick: Option<String>,
 }
 fn numbers(s: &str) -> Vec<u32> {
     s.split(',').filter_map(|n| n.parse().ok()).collect()
@@ -757,7 +896,7 @@ fn numbers(s: &str) -> Vec<u32> {
 async fn send_page(State(g): State<G>, Query(q): Query<Pick>, headers: HeaderMap) -> Reply {
     let Some(who) = g.who(&headers, Door::Gate) else { return Ok(Redirect::to("/").into_response()) };
     let cookie = g.cookie(&headers, Door::Gate).unwrap_or_default();
-    review(g, who, cookie, Some(numbers(&q.pick)).filter(|p| !p.is_empty()), None).await
+    review(g, who, cookie, q.pick.as_deref().map(numbers), None).await
 }
 
 async fn review(g: G, who: Person, cookie: String, pick: Option<Vec<u32>>, note: Option<String>) -> Reply {
@@ -766,7 +905,55 @@ async fn review(g: G, who: Person, cookie: String, pick: Option<Vec<u32>>, note:
     let (list, views) = blocking(move || g.with_list(&who, |l| Ok((l.clone(), g.desk().views(&l.set))))).await?;
     let open: Vec<_> = views.into_iter().filter(|v| v.sent.is_none()).collect();
     let asks: Vec<_> = list.asks.iter().filter(|a| a.step == Step::Kept && a.sent.is_none()).collect();
-    Ok(view::page("Send changes", view::send(&open, &asks, pick.as_deref(), list.set.version, &token, &app, note.as_deref())).into_response())
+    let title = if note.is_some() { "Error: Send your changes" } else { "Send your changes" };
+    Ok(view::page(title, view::send(&open, &asks, pick.as_deref(), list.set.version, &token, &app, note.as_deref())).into_response())
+}
+
+/// One Send, from the list that was on screen. The list itself is only held while it's read and while
+/// the result is written down, because fetching, building the branch and asking GitHub take a while.
+fn deliver(g: &Gate, who: &Person, pick: &[u32], version: u64, cookie: &str) -> Result<Result<(usize, usize, Done), Stop>> {
+    // A second Send waits here, and then finds that the list has moved on.
+    let turn = lock_of(&g.sending, who);
+    let _held = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let list = g.with_list(who, |l| Ok(l.clone()))?;
+    // What was on screen is what goes. Anything else needs another look.
+    if list.set.version != version {
+        return Ok(Err(Stop("Your list changed since you opened this page. Check it and send again.".into())));
+    }
+    let Some(target) = &g.target else { return Ok(Err(Stop("Sending isn't set up here.".into()))) };
+    let views = g.desk().views(&list.set);
+    let still = || g.auth.still(cookie, Door::Gate);
+    let keep = |left| {
+        g.with_list(who, |l| {
+            l.left = Some(left);
+            Ok(())
+        })
+    };
+    let done = match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, &list, pick, &views, who, &still, &keep) {
+        Ok(done) => done,
+        Err(e) => return e.downcast::<Stop>().map(Err),
+    };
+    g.with_list(who, |l| {
+        // Something they changed again in the meantime went as it was. What they have now is still theirs to send.
+        for c in l.set.changes.iter_mut().filter(|c| pick.contains(&c.id) && c.sent.is_none() && list.set.get(c.id).is_some_and(|was| was.edit == c.edit)) {
+            c.sent = Some(done.id.clone());
+        }
+        let mut asks = vec![];
+        for a in list.asks.iter().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()) {
+            asks.push(a.text.clone());
+            if let Some(a) = l.asks.iter_mut().find(|x| x.id == a.id) {
+                a.sent = Some(done.id.clone());
+            }
+        }
+        l.set.version += 1;
+        l.left = None;
+        let changes: Vec<_> = views.into_iter().filter(|v| pick.contains(&v.id) && v.sent.is_none()).collect();
+        let (n, asked) = (changes.len() + asks.len(), asks.len());
+        let went =
+            l.set.changes.iter().filter(|c| c.sent.as_ref() == Some(&done.id)).count() + l.asks.iter().filter(|a| a.sent.as_ref() == Some(&done.id)).count();
+        l.sends.push(Sent { id: done.id.clone(), at: now(), branch: done.branch.clone(), url: done.url.clone(), changes, asks, loose: went < n });
+        Ok(Ok((n, asked, done)))
+    })
 }
 
 async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Reply {
@@ -789,42 +976,12 @@ async fn send_post(State(g): State<G>, headers: HeaderMap, body: String) -> Repl
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
     let (g2, who2, pick2, cookie2) = (g.clone(), who.clone(), pick.clone(), cookie.clone());
-    let out = blocking(move || {
-        let (g, who, pick) = (g2, who2, pick2);
-        g.with_list(&who, |l| {
-            // What was on screen is what goes. Anything else needs another look.
-            if l.set.version != version {
-                return Ok(Err(Stop("Your list changed since you opened this page. Check it and send again.".into())));
-            }
-            let Some(target) = &g.target else { return Ok(Err(Stop("Sending isn't set up here.".into()))) };
-            let views = g.desk().views(&l.set);
-            let still = || g.auth.still(&cookie2, Door::Gate);
-            match target.send(&Deployed { base: &g.base, allowed: &g.allowed, policy: &g.policy }, l, &pick, &views, &who, &still) {
-                Ok(done) => {
-                    for c in l.set.changes.iter_mut().filter(|c| pick.contains(&c.id) && c.sent.is_none()) {
-                        c.sent = Some(done.id.clone());
-                    }
-                    let mut asks = vec![];
-                    for a in l.asks.iter_mut().filter(|a| pick.contains(&a.id) && a.step == Step::Kept && a.sent.is_none()) {
-                        a.sent = Some(done.id.clone());
-                        asks.push(a.text.clone());
-                    }
-                    l.set.version += 1;
-                    let changes: Vec<_> = views.into_iter().filter(|v| pick.contains(&v.id)).collect();
-                    let n = changes.len() + asks.len();
-                    l.sends.push(Sent { id: done.id, at: now(), branch: done.branch.clone(), url: done.url.clone(), changes, asks });
-                    Ok(Ok((n, done.url)))
-                }
-                Err(e) => match e.downcast::<Stop>() {
-                    Ok(s) => Ok(Err(s)),
-                    Err(e) => Err(e),
-                },
-            }
-        })
-    })
-    .await;
+    let out = blocking(move || deliver(&g2, &who2, &pick2, version, &cookie2)).await;
     match out {
-        Ok(Ok((n, url))) => Ok(view::page("Sent", view::sent(n, url.as_deref(), &g.app_origin)).into_response()),
+        Ok(Ok((n, asks, done))) => {
+            let (title, body) = view::sent(n, asks, &done, &g.app_origin);
+            Ok(view::page(title, body).into_response())
+        }
         _ if !g.auth.still(&cookie, Door::Gate) => Ok(nothing()),
         Ok(Err(stop)) => review(g, who, cookie, Some(pick), Some(stop.0)).await,
         Err(e) => {

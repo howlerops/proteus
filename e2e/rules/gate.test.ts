@@ -58,20 +58,33 @@ test('a visitor gets exactly what any missing file gives', async () => {
 })
 
 test('the answer takes no longer when it is hiding something', async () => {
-  const time = async (path: string, c?: string) => {
-    const all: number[] = []
-    for (let i = 0; i < 60; i++) {
+  // Taken in turns, so whatever else this machine is doing slows both the same. The middle of the
+  // differences shows a gap of 2 ms on a busy machine, and the last check proves that it does.
+  const apart = async (a: () => Promise<unknown>, b: () => Promise<unknown>) => {
+    const time = async (go: () => Promise<unknown>) => {
       const from = performance.now()
-      await send(`${w.app}${path}`, { headers: { ...SCRIPT, ...(c ? { cookie: c } : {}) } })
-      all.push(performance.now() - from)
+      await go()
+      return performance.now() - from
     }
-    return all.sort((a, b) => a - b)[30]!
+    const all: number[] = []
+    for (let i = 0; i < 120; i++) all.push(i % 2 ? (await time(a)) - (await time(b)) : -((await time(b)) - (await time(a))))
+    return all.sort((x, y) => x - y)[60]!
   }
-  const plain = await time('/nothing/here')
-  for (const [path, c] of [['/__live/overlay.js'], ['/__live/start.js'], ['/__live/overlay.js', 'live=nope'], ['/nothing/here', 'live=nope']] as const) {
-    const t = await time(path, c)
-    assert.ok(Math.abs(t - plain) < 3, `${path} ${c ?? ''}: ${t.toFixed(2)}ms against ${plain.toFixed(2)}ms`)
+  const ask = (path: string, c?: string, via?: number) => () => send(`${w.app}${path}`, { ...(via ? { via } : {}), headers: { ...SCRIPT, ...(c ? { cookie: c } : {}) } })
+  for (const [path, c] of [['/__live/overlay.js'], ['/__live/start.js'], ['/__live/overlay.js', 'live=nope'], ['/nothing/here', 'live=nope'], [`/__live/start.js?build=${build()}`], ['/__live/api/state']] as const) {
+    const gap = await apart(ask(path, c), ask('/nothing/here'))
+    assert.ok(Math.abs(gap) < 1, `${path} ${c ?? ''}: ${gap.toFixed(2)} ms apart`)
   }
+  // The same gate, with something in front that takes 2 ms more over one address.
+  const slower = http.createServer(async (req, res) => {
+    for (const until = performance.now() + (req.url === '/slow' ? 2 : 0); performance.now() < until; );
+    res.end((await send(`${w.app}${req.url}`)).text)
+  })
+  await new Promise<void>((ok) => slower.listen(0, '127.0.0.1', ok))
+  const { port } = slower.address() as { port: number }
+  const gap = await apart(ask('/slow', undefined, port), ask('/nothing/here', undefined, port))
+  slower.close()
+  assert.ok(gap > 1, `2 ms looked like ${gap.toFixed(2)} ms`)
 })
 
 test('nothing a page or a visitor can set turns it on', async () => {

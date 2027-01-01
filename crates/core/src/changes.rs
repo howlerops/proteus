@@ -3,11 +3,21 @@
 //! Each change says what it does to which string, not which bytes it replaced. Rebuilding the
 //! list from the deployed files is how undo, sending some, and moving to a new release all work.
 
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EditError, Level, Loc, Place, Policy, classify, scan, set_look, set_words};
+use crate::{
+    EditError, Level, Loc, Place, Policy, Scan,
+    classify::compare,
+    edit::{Classes, new_words, splice},
+    place::{Goal, Mine, Version},
+    scan,
+    text::{carry, plain, same},
+};
 
 /// Read access to one version of the source.
 pub trait Files {
@@ -69,6 +79,12 @@ pub struct Change {
     /// Set once it is in a pull request. It keeps showing to the person until the release has it.
     #[serde(default)]
     pub sent: Option<String>,
+    /// Can't show in place. Nothing while nobody has worked it out, as in lists from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold: Option<bool>,
+    /// What the element says, for a change to how it looks. The page's word for it, so only ever shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,27 +117,112 @@ impl Rendered {
     }
 }
 
-/// Applies one edit, then proves from the two versions that it did no more than it said.
-fn apply(source: &str, edit: &Edit, policy: &Policy) -> Result<String, EditError> {
-    let path = &edit.at().path;
-    let s = scan(source, path, policy)?;
-    let out = match edit {
-        Edit::Words { at, from, to } => {
-            let site = s.at(at).filter(|x| x.value == *from).ok_or(EditError::Gone)?;
-            set_words(source, site, to)?
-        }
-        Edit::Look { at, look, to, .. } => {
-            let ord = at.ord.ok_or(EditError::Gone)?;
-            if s.element(ord).map(|e| &e.name) != at.tag.as_ref() {
-                return Err(EditError::Gone);
+/// Applies edits to one file, then proves from the two versions that they did no more than they said.
+/// Edits that no longer fit are left out and listed.
+fn apply<'e>(source: &str, path: &str, edits: &[(u32, &'e Edit)], policy: &Policy) -> Result<(String, Vec<(u32, EditError)>), EditError> {
+    let before = scan(source, path, policy)?;
+    let mut skipped = vec![];
+    // What each piece of the file is to become. Later edits build on earlier ones.
+    let mut words: BTreeMap<usize, &'e str> = BTreeMap::new();
+    let mut looks: BTreeMap<u32, Classes> = BTreeMap::new();
+    let mut level = Level::None;
+    for (id, edit) in edits {
+        let mut one = || -> Result<(), EditError> {
+            match edit {
+                Edit::Words { at, from, to } => {
+                    let i = before.find(at).ok_or(EditError::Gone)?;
+                    if words.get(&i).copied().unwrap_or(&before.sites[i].value) != from {
+                        return Err(EditError::Gone);
+                    }
+                    new_words(source, &before.sites[i], to)?;
+                    words.insert(i, to);
+                }
+                Edit::Look { at, look, to, .. } => {
+                    let ord = at.ord.ok_or(EditError::Gone)?;
+                    if before.element(ord).map(|e| &e.name) != at.tag.as_ref() {
+                        return Err(EditError::Gone);
+                    }
+                    let classes = match looks.remove(&ord) {
+                        Some(c) => looks.entry(ord).or_insert(c),
+                        None => looks.entry(ord).or_insert(Classes::of(&before, ord)?),
+                    };
+                    classes.set(policy, look, to.as_deref())?;
+                }
             }
-            set_look(source, &s, ord, policy, look, to.as_deref())?
+            Ok(())
+        };
+        match one() {
+            Ok(()) => level = level.max(edit.level()),
+            Err(e) => skipped.push((*id, e)),
         }
-    };
-    if classify(source, &out, path, policy)?.level > edit.level() {
-        return Err(EditError::NotAllowed);
     }
-    Ok(out)
+    let mut with: Vec<(u32, u32, String)> = looks.values().flat_map(|c| c.write(source, &before)).collect();
+    for (i, to) in &words {
+        let s = &before.sites[*i];
+        with.push((s.start, s.end, new_words(source, s, to)?));
+    }
+    let out = splice(source, with);
+    let after = scan(&out, path, policy)?;
+    if !proven((source, &before), (&out, &after), &words, &looks, level, policy) {
+        // One of them did something else than it said. Taking them one by one shows which.
+        if let [_] = edits {
+            return Err(EditError::NotAllowed);
+        }
+        let (mut out, mut skipped) = (source.to_string(), vec![]);
+        for e in edits {
+            match apply(&out, path, &[*e], policy) {
+                Ok((next, bad)) => (out, _) = (next, skipped.extend(bad)),
+                Err(why) => skipped.push((e.0, why)),
+            }
+        }
+        return Ok((out, skipped));
+    }
+    Ok((out, skipped))
+}
+
+/// Whether the new version holds exactly the words and looks that were asked for, and is otherwise the same.
+fn proven(old: (&str, &Scan), new: (&str, &Scan), words: &BTreeMap<usize, &str>, looks: &BTreeMap<u32, Classes>, level: Level, policy: &Policy) -> bool {
+    let (before, after) = (old.1, new.1);
+    if old.0 != new.0 && compare(old, new, policy).level > level {
+        return false;
+    }
+    let texts = |s: &Scan| -> Vec<usize> { (0..s.sites.len()).filter(|i| s.sites[*i].place != Place::Class).collect() };
+    let (a, b) = (texts(before), texts(after));
+    let said = a.len() == b.len()
+        && a.iter().zip(&b).all(|(i, j)| {
+            let (x, y) = (&before.sites[*i].text, &after.sites[*j].text);
+            words.get(i).map_or(x == y, |to| {
+                let (lead, trail) = (x.len() - x.trim_start().len(), x.trim_end().len());
+                *y == format!("{}{}{}", &x[..lead], to.trim(), &x[trail..])
+            })
+        });
+    let styled = before.elements.iter().all(|e| {
+        let now = after.classes(e.ord).map(|s| s.value.split_whitespace().map(String::from).collect::<Vec<_>>());
+        match looks.get(&e.ord) {
+            Some(c) => now.filter(|t| !t.is_empty()).eq(c.strings.iter().filter(|t| !t.is_empty()).cloned()),
+            None => now.eq(before.classes(e.ord).map(|s| s.value.split_whitespace().map(String::from).collect::<Vec<_>>())),
+        }
+    });
+    said && styled
+}
+
+/// The files as a person's list has them, worked out one at a time as they're asked for.
+pub(crate) struct Shown<'a, F> {
+    pub set: &'a ChangeSet,
+    pub base: &'a F,
+    pub policy: &'a Policy,
+    done: RefCell<HashMap<String, Option<String>>>,
+}
+
+impl<F: Files> Files for Shown<'_, F> {
+    fn read(&self, path: &str) -> Option<String> {
+        if let Some(hit) = self.done.borrow().get(path) {
+            return hit.clone();
+        }
+        let text = self.set.render_file(path, self.base, self.policy, None).0.or_else(|| self.base.read(path));
+        self.done.borrow_mut().insert(path.into(), text.clone());
+        text
+    }
 }
 
 impl ChangeSet {
@@ -136,47 +237,73 @@ impl ChangeSet {
     /// Applies the ready changes, or only those in `pick`, to the deployed files.
     pub fn render(&self, base: &impl Files, policy: &Policy, pick: Option<&[u32]>) -> Rendered {
         let mut out = Rendered::default();
+        let mut seen = HashSet::new();
         for c in &self.changes {
-            if c.status != Status::Ready || pick.is_some_and(|p| !p.contains(&c.id)) {
-                continue;
-            }
             let path = &c.edit.at().path;
-            let Some(src) = out.files.get(path).cloned().or_else(|| base.read(path)) else {
-                out.skipped.push((c.id, EditError::Gone));
-                continue;
-            };
-            match apply(&src, &c.edit, policy) {
-                Ok(next) => _ = out.files.insert(path.clone(), next),
-                Err(e) => out.skipped.push((c.id, e)),
+            if seen.insert(path) {
+                let (text, skipped) = self.render_file(path, base, policy, pick);
+                out.files.extend(text.map(|t| (path.clone(), t)));
+                out.skipped.extend(skipped);
             }
         }
         out
     }
 
+    /// One file with its changes, if it has any.
+    fn render_file(&self, path: &str, base: &impl Files, policy: &Policy, pick: Option<&[u32]>) -> (Option<String>, Vec<(u32, EditError)>) {
+        let edits: Vec<(u32, &Edit)> = self
+            .changes
+            .iter()
+            .filter(|c| c.edit.at().path == path && c.status == Status::Ready && pick.is_none_or(|p| p.contains(&c.id)))
+            .map(|c| (c.id, &c.edit))
+            .collect();
+        if edits.is_empty() {
+            return (None, vec![]);
+        }
+        let all = |e: EditError| (None, edits.iter().map(|(id, _)| (*id, e.clone())).collect());
+        let Some(source) = base.read(path) else { return all(EditError::Gone) };
+        match apply(&source, path, &edits, policy) {
+            Ok((_, skipped)) if skipped.len() == edits.len() => (None, skipped),
+            Ok((text, skipped)) => (Some(text), skipped),
+            Err(e) => all(e),
+        }
+    }
+
+    pub(crate) fn shown<'a, F: Files>(&'a self, base: &'a F, policy: &'a Policy) -> Shown<'a, F> {
+        Shown { set: self, base, policy, done: RefCell::default() }
+    }
+
     /// Adds an edit made on the version the person is looking at. A second edit of the same text
     /// replaces the first, and putting the original back removes it. Returns the change, if one is left.
     pub fn add(&mut self, mut edit: Edit, route: &str, base: &impl Files, policy: &Policy) -> Result<Option<u32>, EditError> {
-        let shown = self.render(base, policy, None);
-        let src = shown.over(base).read(&edit.at().path).ok_or(EditError::Gone)?;
+        let path = edit.at().path.clone();
+        let src = self.shown(base, policy).read(&path).ok_or(EditError::Gone)?;
+        let twin = self.changes.iter().position(|c| c.status == Status::Ready && c.edit.same_target(&edit));
         // `from` is what the page says is there now. Never take it on trust.
-        let s = scan(&src, &edit.at().path, policy)?;
+        let s = scan(&src, &path, policy)?;
         match &mut edit {
             Edit::Words { at, from, to } => {
-                let site = s.at(at).filter(|x| x.value == *from).ok_or(EditError::Gone)?;
-                *to = to.split_whitespace().collect::<Vec<_>>().join(" ");
-                if site.value == *to {
+                // The page can't tell one kind of space from another, so the source's own words count.
+                let site = s.at(at).filter(|x| same(&x.value, from)).ok_or(EditError::Gone)?;
+                from.clone_from(&site.value);
+                if same(from, to) {
                     return Ok(None);
                 }
+                let first = match twin.map(|i| &self.changes[i].edit) {
+                    Some(Edit::Words { from, .. }) => from,
+                    _ => &*from,
+                };
+                *to = if same(first, to) { first.clone() } else { carry(first, to) };
             }
             Edit::Look { at, look, from, .. } => {
                 let look = policy.look(look).ok_or(EditError::NotAllowed)?;
-                let on: Vec<&str> = s.sites.iter().filter(|x| x.ord == at.ord && x.place == Place::Class).flat_map(|x| x.value.split_whitespace()).collect();
-                *from = look.options.iter().rev().find(|o| on.contains(&o.class.as_str())).map(|o| o.class.clone());
+                *from = at.ord.and_then(|o| look.on(&on(&s, o)));
             }
         }
-        apply(&src, &edit, policy)?;
-
-        let twin = self.changes.iter().position(|c| c.status == Status::Ready && c.edit.same_target(&edit));
+        // It has to fit by itself, on what is there now.
+        if let Some((_, why)) = apply(&src, &path, &[(0, &edit)], policy)?.1.pop() {
+            return Err(why);
+        }
         if twin.is_some_and(|i| self.changes[i].sent.is_some()) {
             return Err(EditError::OnItsWay);
         }
@@ -197,6 +324,7 @@ impl ChangeSet {
                 self.changes.remove(i);
                 return Ok(None);
             }
+            self.changes[i].cold = None;
             return Ok(Some(self.changes[i].id));
         }
         if matches!(&edit, Edit::Look { from, to, .. } if from == to) {
@@ -204,8 +332,16 @@ impl ChangeSet {
         }
         let id = self.next.max(1);
         self.next = id + 1;
-        self.changes.push(Change { id, edit, route: route.into(), status: Status::Ready, sent: None });
+        self.changes.push(Change { id, edit, route: route.into(), status: Status::Ready, sent: None, cold: None, label: None });
         Ok(Some(id))
+    }
+
+    /// Notes what the element of a style change says, so that people can tell it from the others.
+    pub fn label(&mut self, id: u32, text: &str) {
+        let text = plain(text, 80);
+        if let Some(c) = self.changes.iter_mut().find(|c| c.id == id && matches!(c.edit, Edit::Look { .. })).filter(|_| !text.is_empty()) {
+            c.label = Some(text);
+        }
     }
 
     pub fn undo(&mut self, id: u32) -> bool {
@@ -224,54 +360,42 @@ impl ChangeSet {
         }
         self.base = base.into();
         self.version += 1;
-        self.changes.retain_mut(|c| {
-            let sent = c.sent.is_some();
-            let path = c.edit.at().path.clone();
-            let src = new.read(&path);
-            let s = src.as_deref().and_then(|t| scan(t, &path, policy).ok());
-            let was = old.read(&path).and_then(|t| scan(&t, &path, policy).ok());
-            let Some(s) = s else {
-                c.status = Status::Clash { now: None };
-                return !sent;
-            };
-            match &mut c.edit {
-                Edit::Words { at, from, to } => {
-                    // Follow the text if other code moved around it.
-                    let mut like = s.sites.iter().filter(|x| x.place == at.place && x.ord.and_then(|o| s.element(o)).map(|e| &e.name) == at.tag.as_ref());
-                    let here = s.at(at);
-                    let unmoved = was.as_ref().is_some_and(|w| w.sites.len() == s.sites.len() && w.elements.len() == s.elements.len());
-                    let exact = |v: &str| {
-                        let mut m = like.clone().filter(|x| x.value == v);
-                        m.next().filter(|_| m.next().is_none())
-                    };
-                    if let Some(x) = here.filter(|x| x.value == *from).or_else(|| exact(from)) {
-                        *at = s.loc(&path, x);
-                        c.status = Status::Ready;
-                        return true;
-                    }
-                    if here.is_some_and(|x| x.value == *to) || like.any(|x| x.value == *to) {
-                        return false;
-                    }
-                    c.status = Status::Clash { now: here.filter(|_| unmoved).map(|x| x.value.clone()) };
-                }
-                Edit::Look { at, look, from, to } => {
-                    let same = at.ord.and_then(|o| s.element(o)).is_some_and(|e| Some(&e.name) == at.tag.as_ref());
-                    let shape = was.as_ref().is_some_and(|w| w.elements.iter().map(|e| &e.name).eq(s.elements.iter().map(|e| &e.name)));
-                    if !same || !shape {
-                        c.status = Status::Clash { now: None };
-                        return !sent;
-                    }
-                    let on: Vec<&str> =
-                        s.sites.iter().filter(|x| x.ord == at.ord && x.place == Place::Class).flat_map(|x| x.value.split_whitespace()).collect();
-                    let now = policy.look(look).and_then(|l| l.options.iter().rev().find(|o| on.contains(&o.class.as_str()))).map(|o| o.class.clone());
-                    if now == *to {
-                        return false;
-                    }
-                    c.status = if now == *from { Status::Ready } else { Status::Clash { now } };
+        let paths: HashSet<String> = self.changes.iter().map(|c| c.edit.at().path.clone()).collect();
+        for path in paths {
+            let (was, now) = (old.read(&path), new.read(&path));
+            let was = was.as_deref().and_then(|t| Version::new(t, &path, policy).ok());
+            let now = now.as_deref().and_then(|t| Version::new(t, &path, policy).ok());
+            self.follow(&path, was.as_ref(), now.as_ref(), policy);
+        }
+    }
+
+    /// Moves the changes in one file from its old version to its new one.
+    fn follow(&mut self, path: &str, was: Option<&Version>, now: Option<&Version>, policy: &Policy) {
+        // Some of this list may have landed while the rest hasn't.
+        let mut mine = Mine::new();
+        if let Some(was) = was {
+            for c in &self.changes {
+                if let Edit::Words { at, to, .. } = &c.edit
+                    && at.path == path
+                    && let Some(i) = was.scan.find(at)
+                {
+                    mine.entry(i).or_default().insert(to.clone());
                 }
             }
+        }
+        self.changes.retain_mut(|c| {
+            if c.edit.at().path != path {
+                return true;
+            }
+            c.cold = None;
+            let status = std::mem::replace(&mut c.status, Status::Clash { now: None });
+            let landed = match (was, now) {
+                // Lost once is lost for good: its position is from a version nobody has any more.
+                (Some(was), Some(now)) if status != (Status::Clash { now: None }) => moved(c, &status, was, now, &mine, policy),
+                _ => false,
+            };
             // A reviewer may merge other words than the ones sent. Theirs are the last word.
-            !(sent && c.status != Status::Ready)
+            !landed && (c.sent.is_none() || c.status == Status::Ready)
         });
     }
 
@@ -285,7 +409,78 @@ impl ChangeSet {
             _ => return false,
         }
         c.status = Status::Ready;
+        c.cold = None;
         self.version += 1;
         true
+    }
+}
+
+/// The class names on an element.
+fn on(s: &Scan, ord: u32) -> Vec<&str> {
+    s.classes(ord).flat_map(|x| x.value.split_whitespace()).collect()
+}
+
+/// Points a change at the same place in a new version, and says what is there now. True if that is what was asked for.
+fn moved(c: &mut Change, status: &Status, was: &Version, now: &Version, mine: &Mine, policy: &Policy) -> bool {
+    let stays = was.same_source(now);
+    let follow = |goal: Goal| if stays { Some(goal) } else { was.find(goal, now, mine) };
+    let path = c.edit.at().path.clone();
+    match &mut c.edit {
+        Edit::Words { at, from, to } => {
+            // What the list was last told stands there. If that's no longer so, the position can't be trusted either.
+            let expected = if let Status::Clash { now: Some(n) } = status { n } else { &*from };
+            let Some(i) = was.scan.find(at).filter(|i| was.scan.sites[*i].value == *expected) else { return false };
+            let Some(site) = follow(Goal::Site(i)).and_then(|g| now.site(g)) else { return false };
+            *at = now.scan.loc(&path, site);
+            if site.value == *to {
+                return true;
+            }
+            c.status = if site.value == *from { Status::Ready } else { Status::Clash { now: Some(site.value.clone()) } };
+        }
+        Edit::Look { at, look, from, to } => {
+            let Some(look) = policy.look(look) else { return false };
+            let Some(ord) = at.ord.filter(|o| was.scan.element(*o).map(|e| &e.name) == at.tag.as_ref()) else { return false };
+            let expected = if let Status::Clash { now } = status { now } else { &*from };
+            if look.on(&on(&was.scan, ord)) != *expected {
+                return false;
+            }
+            let Some(Goal::Element(ord)) = follow(Goal::Element(ord)) else { return false };
+            at.ord = Some(ord);
+            let there = look.on(&on(&now.scan, ord));
+            if there == *to {
+                return true;
+            }
+            c.status = if there == *from { Status::Ready } else { Status::Clash { now: there } };
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// If the part that writes ever gets something wrong, the part that checks has to notice.
+    #[test]
+    fn a_result_that_is_not_what_was_said_is_refused() {
+        let p = Policy::default();
+        let src = "const A = () => <p title=\"One\" className=\"text-sm\">Two {n}</p>";
+        let before = scan(src, "a.tsx", &p).unwrap();
+        let two = before.sites.iter().position(|s| s.value == "Two").unwrap();
+        let ok =
+            |out: &str, level| proven((src, &before), (out, &scan(out, "a.tsx", &p).unwrap()), &BTreeMap::from([(two, "Three")]), &BTreeMap::new(), level, &p);
+        assert!(ok(&src.replace("Two", "Three"), Level::Words));
+        for bad in [
+            src.replace("Two", "Tree"),
+            src.replace("Two", "Three").replace("One", "Three"),
+            src.replace("One", "Three"),
+            src.replace("Two ", "Three"),
+            src.replace("Two", "Three").replace("text-sm", "text-lg"),
+            src.replace("Two", "Three").replace("{n}", "{m}"),
+            src.replace("Two", "Three").replace("<p", "<b").replace("</p", "</b"),
+            src.into(),
+        ] {
+            assert!(!ok(&bad, Level::Looks), "{bad}");
+        }
     }
 }

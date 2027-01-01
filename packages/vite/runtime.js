@@ -1,4 +1,5 @@
 // Runs inside the editor build. It keeps a way into every module, and swaps in the person's changes.
+import { createElement } from 'react'
 import * as jsx from 'react/jsx-runtime'
 import RR from 'react-refresh/runtime'
 
@@ -21,6 +22,7 @@ if (!globalThis.__LE__) {
   const patches = new Map() // file -> [names, data, factory]
   const swapped = new Map() // file -> names that differ from the build
   const owners = new WeakMap() // props -> mark
+  const makers = new Map() // file -> what its JSX is made with, where that isn't React
   const types = new Map() // name -> the component as written
   const signatures = new WeakMap() // component -> what its hooks look like
   let version = 0
@@ -33,12 +35,25 @@ if (!globalThis.__LE__) {
         for (const s of scopes.get(file) ?? []) if (name in s) return s[name]
       },
     })
+  /** What a module hangs on a component after making it, such as `Card.Title`. */
+  const dress = (next, last) => {
+    const has = (x) => typeof x === 'function' || (typeof x === 'object' && !!x?.$$typeof)
+    if (has(next) && has(last)) for (const k of Object.keys(last)) if (!(k in next)) next[k] = last[k]
+    return next
+  }
+  /** One that fails leaves its part of the page as it was built. */
   const run = (file, [names, , make]) => {
     const all = scopes.get(file)
-    if (!all) return
-    const out = make(view(file))
-    for (const name of names) for (const s of all) if (Object.getOwnPropertyDescriptor(s, name)?.set) s[name] = out[name]
+    if (!all) return false
+    try {
+      const out = make(view(file))
+      for (const name of names) for (const s of all) if (Object.getOwnPropertyDescriptor(s, name)?.set) s[name] = dress(out[name], s[name])
+    } catch (e) {
+      console.warn('A change could not be shown here.', e)
+      return false
+    }
     swapped.set(file, new Set([...(swapped.get(file) ?? []), ...names]))
+    return true
   }
   /** The same component as a new function. React drops what an unchanged one draws, even when a value it uses has changed. */
   const fresh = (type) => {
@@ -49,20 +64,25 @@ if (!globalThis.__LE__) {
       }
       const signature = signatures.get(type)
       if (signature) RR.setSignature(copy, ...signature)
-      return copy
+      return dress(copy, type)
     }
     if (type?.render) return { ...type, render: fresh(type.render) }
     if (type?.type) return { ...type, type: fresh(type.type) }
     return type
   }
   const redraw = (all) => {
-    if (all) for (const [id, type] of types) RR.register(fresh(type), id)
-    RR.performReactRefresh()
+    try {
+      if (all) for (const [id, type] of types) RR.register(fresh(type), id)
+      RR.performReactRefresh()
+    } catch (e) {
+      console.warn('A change could not be shown here.', e)
+    }
     for (const r of renderers.values()) r.setRefreshHandler?.(RR.getFamilyByType)
   }
 
   globalThis.__LE__ = {
-    jsx,
+    /** What a file's JSX is made with. */
+    jsx: (file) => ({ createElement, ...jsx, ...makers.get(file) }),
     /** Notes which source element made a component. */
     c(mark, el) {
       if (el?.props) owners.set(el.props, mark)
@@ -80,13 +100,12 @@ if (!globalThis.__LE__) {
       }
     },
     /** A module finished loading. */
-    m(file, scope) {
+    m(file, scope, maker) {
       if (!scopes.has(file)) scopes.set(file, new Set())
       scopes.get(file).add(scope)
+      if (maker) makers.set(file, maker)
       const patch = patches.get(file)
-      if (!patch) return
-      run(file, patch)
-      if (!queued) {
+      if (patch && run(file, patch) && !queued) {
         queued = true
         queueMicrotask(() => {
           queued = false
@@ -107,7 +126,7 @@ if (!globalThis.__LE__) {
         patches.clear()
         for (const [file, ...patch] of list) {
           patches.set(file, patch)
-          run(file, patch)
+          if (!run(file, patch)) continue
           data ||= patch[1]
           any = true
         }

@@ -10,6 +10,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::{
     ParseError,
+    cold::{Uses, component, own_jsx},
     instrument::top_level,
     js::{Step, print, transform},
     mark,
@@ -25,16 +26,20 @@ pub struct Patch {
     /// A plain value changed, so everything on the page should draw again.
     pub data: bool,
     pub code: String,
-    /// Changed parts that only run once, when the page starts. They show after a new build.
+    /// Changed parts that can't be swapped while the page is open. They show after a new build.
     pub cold: Vec<String>,
+    /// Those of `names` that other code reads as plain values, so a copy made earlier would go on showing the old one.
+    pub(crate) values: Vec<String>,
 }
 
 struct Piece {
     names: Vec<String>,
     /// Text without `export`.
     text: String,
+    span: Span,
     swap: Swap,
 }
+#[derive(PartialEq, Eq)]
 enum Swap {
     Component,
     Data,
@@ -60,21 +65,24 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
 
     // Module syntax, so JSX compiles to an import rather than a `require`.
     let mut source = String::from("export {};\n");
+    let mut uses = None;
     for p in pieces(&after, &new) {
         let changed = was.get(&p.names) != Some(&p.text);
         if !changed && !p.names.iter().any(|n| also.contains(n)) {
             continue;
         }
-        match p.swap {
-            Swap::No => {
-                if changed {
-                    out.cold.push(if p.names.is_empty() { "code that runs at start".into() } else { p.names.join(", ") });
-                }
-                continue;
+        let uses = uses.get_or_insert_with(|| if own_jsx(&new, &after) { None } else { Some(Uses::of(&new)) });
+        let value = |n: &String| p.swap == Swap::Data || !component(n);
+        let fits = p.swap != Swap::No && uses.as_ref().is_some_and(|u| !u.foreign(p.span) && !p.names.iter().any(|n| u.kept(n, value(n))));
+        if !fits {
+            if changed {
+                out.cold.push(if p.names.is_empty() { "code that runs at start".into() } else { p.names.join(", ") });
             }
-            Swap::Data => out.data = true,
-            Swap::Component => {}
+            continue;
         }
+        // React finds the parts that draw a component. Whoever reads anything else has to draw again.
+        out.values.extend(p.names.iter().filter(|n| value(n)).cloned());
+        out.data |= p.names.iter().any(value);
         source.push_str(&p.text);
         source.push('\n');
         out.names.extend(p.names);
@@ -83,7 +91,7 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
         return Ok(out);
     }
 
-    let lowered = lower(&source, path)?;
+    let lowered = lower(&source, path, file)?;
     let refreshed = {
         // React's bookkeeping treats a hook it can't see as a new one, and would throw away what the
         // person has open. So the module's other names stand here as imports while it runs.
@@ -97,7 +105,12 @@ pub fn patch(before: &str, after: &str, path: &str, file: u32, also: &[String]) 
     let body = into_scope(&without_imports(&refreshed)?, &known)?;
     // Anything new that the page's copy has no name for stays local to the patch.
     out.names.retain(|n| known.contains(n));
+    out.values.retain(|n| known.contains(n));
     out.code = format!("{}const $RefreshReg$=(t,n)=>__LE__.r(t,\"{file} \"+n),$RefreshSig$=__LE__.s;\n{body}\nreturn {{{}}}", lowered.jsx, out.names.join(","));
+    // A plain script is what the page runs. Anything that isn't one would stop all of it.
+    if parse(&Allocator::default(), &format!("(S)=>{{{}\n}}", out.code), SourceType::script()).is_err() {
+        return Ok(Patch { cold: out.names, ..Patch::default() });
+    }
     Ok(out)
 }
 
@@ -110,7 +123,7 @@ fn pieces(src: &str, p: &Program) -> Vec<Piece> {
     let mut decl = |d: &Declaration, whole: Span| {
         out.push(match d {
             Declaration::FunctionDeclaration(f) => {
-                Piece { names: f.id.iter().map(|i| i.name.to_string()).collect(), text: text(src, f.span), swap: Swap::Component }
+                Piece { names: f.id.iter().map(|i| i.name.to_string()).collect(), text: text(src, f.span), span: whole, swap: Swap::Component }
             }
             Declaration::VariableDeclaration(v) => {
                 let names: Vec<String> = v.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()).map(|i| i.name.to_string()).collect();
@@ -122,10 +135,10 @@ fn pieces(src: &str, p: &Program) -> Vec<Piece> {
                 } else {
                     Swap::Component
                 };
-                Piece { names, text: text(src, v.span), swap }
+                Piece { names, text: text(src, v.span), span: whole, swap }
             }
             Declaration::TSEnumDeclaration(_) | Declaration::ClassDeclaration(_) => {
-                Piece { names: d.id().iter().map(|i| i.name.to_string()).collect(), text: text(src, whole), swap: Swap::No }
+                Piece { names: d.id().iter().map(|i| i.name.to_string()).collect(), text: text(src, whole), span: whole, swap: Swap::No }
             }
             // Types disappear.
             _ => return,
@@ -138,22 +151,22 @@ fn pieces(src: &str, p: &Program) -> Vec<Piece> {
             Statement::ExportDeclaration(e) => decl(&e.declaration, e.declaration.span()),
             Statement::ExportDefaultDeclaration(e) => rest.push(match &e.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
-                    Piece { names: f.id.iter().map(|i| i.name.to_string()).collect(), text: text(src, f.span), swap: Swap::Component }
+                    Piece { names: f.id.iter().map(|i| i.name.to_string()).collect(), text: text(src, f.span), span: f.span, swap: Swap::Component }
                 }
-                _ => Piece { names: vec!["default".into()], text: text(src, e.span), swap: Swap::No },
+                _ => Piece { names: vec!["default".into()], text: text(src, e.span), span: e.span, swap: Swap::No },
             }),
             s if s.as_declaration().is_some() => {
                 let d = s.as_declaration().expect("checked");
                 decl(d, d.span());
             }
-            s => rest.push(Piece { names: vec![], text: text(src, s.span()), swap: Swap::No }),
+            s => rest.push(Piece { names: vec![], text: text(src, s.span()), span: s.span(), swap: Swap::No }),
         }
     }
     // Nameless statements all share a key, so fold them into one piece.
     let nameless: Vec<String> = rest.iter().filter(|p| p.names.is_empty()).map(|p| p.text.clone()).collect();
     out.extend(rest.into_iter().filter(|p| !p.names.is_empty()));
     if !nameless.is_empty() {
-        out.push(Piece { names: vec![], text: nameless.join("\n"), swap: Swap::No });
+        out.push(Piece { names: vec![], text: nameless.join("\n"), span: Span::empty(0), swap: Swap::No });
     }
     out
 }
@@ -253,12 +266,12 @@ fn without_imports(js: &str) -> Result<String, ParseError> {
 }
 
 struct Lowered {
-    /// `const {jsx: _jsx} = __LE__.jsx;`
+    /// `const {jsx: _jsx} = __LE__.jsx(7);`, where 7 is the file.
     jsx: String,
     body: String,
 }
 
-fn lower(source: &str, path: &str) -> Result<Lowered, ParseError> {
+fn lower(source: &str, path: &str, file: u32) -> Result<Lowered, ParseError> {
     let a = Allocator::default();
     let mut p = parse(&a, source, source_type(path))?;
     transform(&a, &mut p, path, Step::Lower)?;
@@ -271,7 +284,7 @@ fn lower(source: &str, path: &str) -> Result<Lowered, ParseError> {
         if let Statement::ImportDeclaration(i) = s {
             for sp in i.specifiers.iter().flatten() {
                 if let ImportDeclarationSpecifier::ImportSpecifier(sp) = sp {
-                    jsx.push_str(&format!("const {{{}:{}}}=__LE__.jsx;\n", sp.imported.name(), sp.local.name));
+                    jsx.push_str(&format!("const {{{}:{}}}=__LE__.jsx({file});\n", sp.imported.name(), sp.local.name));
                 }
             }
         } else if !matches!(s, Statement::ExportNamedDeclaration(_)) {
@@ -287,25 +300,25 @@ fn into_scope(js: &str, known: &HashSet<String>) -> Result<String, ParseError> {
     let a = Allocator::default();
     let p = parse(&a, js, SourceType::mjs())?;
     let sem = SemanticBuilder::new().build(&p).semantic;
-    let mut v = Uses { sem: &sem, known, add: vec![], done: HashSet::new() };
+    let mut v = Scoped { sem: &sem, known, add: vec![], done: HashSet::new() };
     v.visit_program(&p);
     Ok(splice(js, v.add))
 }
 
-struct Uses<'s, 'a> {
+struct Scoped<'s, 'a> {
     sem: &'s Semantic<'a>,
     known: &'s HashSet<String>,
     add: Vec<(u32, u8, String)>,
     done: HashSet<u32>,
 }
 
-impl<'a> Uses<'_, 'a> {
+impl<'a> Scoped<'_, 'a> {
     fn ours(&self, i: &IdentifierReference<'a>) -> bool {
         self.known.contains(i.name.as_str()) && self.sem.is_reference_to_global_variable(i)
     }
 }
 
-impl<'a> Visit<'a> for Uses<'_, 'a> {
+impl<'a> Visit<'a> for Scoped<'_, 'a> {
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if self.ours(it) && self.done.insert(it.span.start) {
             self.add.push((it.span.start, 1, "S.".into()));

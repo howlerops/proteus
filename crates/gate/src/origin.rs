@@ -35,6 +35,16 @@ pub fn is(origin: &str, header: &str) -> bool {
     h.strip_suffix(usual).unwrap_or(&h) == host(origin)
 }
 
+/// The path of a page, made safe to put after an address or in a link. The app's page says where it was,
+/// so this may hold anything: it always starts with one slash, and everything that isn't plainly part
+/// of a path is written as a number. What follows a `?` or a `#` is left out.
+pub fn path(route: &str) -> String {
+    let route = route.split(['?', '#']).next().unwrap_or("");
+    let rest = if route.starts_with('/') { route.trim_start_matches(['/', '\\']) } else { "" };
+    let fine = |b: u8| b.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,;=:@".contains(&b);
+    std::iter::once("/".to_string()).chain(rest.bytes().map(|b| if fine(b) { (b as char).to_string() } else { format!("%{b:02X}") })).collect()
+}
+
 /// Browsers treat names under one domain as one site, and let their cookies and pages mix.
 pub fn apart(a: &str, b: &str) -> Result<()> {
     let bare = |o: &str| host(o).split(':').next().unwrap_or("").to_string();
@@ -47,6 +57,33 @@ pub fn apart(a: &str, b: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_never_leaves_its_address() {
+        for (route, safe) in [
+            ("/customers/c1", "/customers/c1"),
+            ("/a%20b/é", "/a%20b/%C3%A9"),
+            ("/a?next=//evil.example#x", "/a"),
+            ("", "/"),
+            ("customers", "/"),
+            ("//evil.example/x", "/evil.example/x"),
+            ("/\\evil.example", "/evil.example"),
+            ("/\\/\\evil.example", "/evil.example"),
+            ("\\\\evil.example", "/"),
+            ("https://evil.example", "/"),
+            ("javascript:alert(1)", "/"),
+            ("/\t/evil.example", "/%09/evil.example"),
+            ("/a\r\nset-cookie: x=1", "/a%0D%0Aset-cookie:%20x=1"),
+            ("/\"><script>", "/%22%3E%3Cscript%3E"),
+            ("/a\\b", "/a%5Cb"),
+            ("/\u{202e}x", "/%E2%80%AEx"),
+        ] {
+            assert_eq!(path(route), safe, "{route:?}");
+            // And as a browser would put it together.
+            let whole: axum::http::Uri = format!("https://preview.example{}", path(route)).parse().unwrap();
+            assert_eq!(whole.host(), Some("preview.example"), "{route:?}");
+        }
+    }
 
     #[test]
     fn one_way_to_write_an_address() {

@@ -27,11 +27,12 @@ export function http(runtime: Runtime): Transport {
   }
 
   return {
-    state: async () => (await ask<{ state: State }>('state')).state,
+    state: async (watch) => (await ask<{ state: State }>(watch ? 'state?watch' : 'state')).state,
     inspect: (marks, texts) => ask<Inspect>('inspect', { marks, texts }),
-    change: (edit: Edit, route, version) => ask('change', { edit, route, version }),
+    change: (edit: Edit, route, version, label) => ask('change', { edit, route, version, label }),
     undo: async (id) => (await ask<{ state: State }>('undo', { id })).state,
     keep: async (id) => (await ask<{ state: State }>('keep', { id })).state,
+    back: async (id) => (await ask<{ state: State }>('back', { id })).state,
     ask: async (text, route, marks, seen) => (await ask<{ state: State }>('ask', { text, route, marks, seen })).state,
     accept: async (id) => (await ask<{ state: State }>('accept', { id })).state,
     drop: async (id) => (await ask<{ state: State }>('drop', { id })).state,
@@ -44,7 +45,7 @@ export function http(runtime: Runtime): Transport {
         if (without !== undefined) q.set('without', String(without))
         s.src = `${base}patch.js?${q}`
         s.onload = () => (s.remove(), ok())
-        s.onerror = () => (s.remove(), fail(new Said("The page couldn't be updated. Reload and try again.")))
+        s.onerror = () => (s.remove(), fail(new Said("This page couldn't be updated. Reload it to see your changes. They're safe.")))
         document.head.append(s)
       }),
     gone: async () => {

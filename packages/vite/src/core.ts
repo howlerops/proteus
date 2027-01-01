@@ -5,6 +5,7 @@ export interface Core {
   mark(source: string, path: string, file: number): string
   instrument(source: string, path: string, file: number, runtime: string): string
   policy(json: string): Policy
+  version(): { scan: number }
 }
 export interface Policy {
   words: string[]
@@ -48,6 +49,7 @@ export function loadCore(): Core {
     mark: (source, path, file) => call({ op: 'mark', source, path, file }) as string,
     instrument: (source, path, file, runtime) => call({ op: 'instrument', source, path, file, runtime }) as string,
     policy: (json) => call({ op: 'policy', json }) as Policy,
+    version: () => call({ op: 'version' }) as { scan: number },
   }
   return core
 }

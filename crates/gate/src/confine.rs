@@ -1,7 +1,11 @@
 //! Runs a command that can only touch the folders and ports it was given. The kernel holds it to
 //! that, so it doesn't matter what the command is talked into trying.
 
-use std::{path::PathBuf, process::Command};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Result, bail};
 
@@ -42,6 +46,7 @@ const SYSTEM: &[&str] = &[
 #[cfg(target_os = "linux")]
 const DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full"];
 
+#[derive(Clone)]
 pub struct Bounds {
     pub write: Vec<PathBuf>,
     pub read: Vec<PathBuf>,
@@ -51,13 +56,81 @@ pub struct Bounds {
     pub udp: bool,
     /// Memory for the command and everything it starts, together.
     pub megabytes: u64,
+    /// A control group to make this command's own in, from [`group`].
+    pub group: Option<PathBuf>,
 }
 /// How many programs a command may have running at once.
 const PROGRAMS: usize = 400;
+/// The same for the kernel, which counts every thread.
+const THREADS: usize = 4096;
 /// It ends when this much of the disk is all that's left, so the gate can always write.
 const SPARE: u64 = 1 << 30;
 /// How the wrapper says that a limit ended it.
 pub const TOO_MUCH: i32 = 97;
+
+/// Gets the gate's own control group ready to hold others, if it may: under systemd, that takes
+/// `Delegate=yes`. Then the kernel itself stops a command that takes too much memory. Without it the
+/// command is only looked at ten times a second, and can go over in between.
+pub fn group() -> Option<PathBuf> {
+    let own = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+    group_in(&Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/')))
+}
+fn group_in(own: &Path) -> Option<PathBuf> {
+    let has = |file: &Path| fs::read_to_string(file).is_ok_and(|t| ["memory", "pids"].iter().all(|c| t.split_whitespace().any(|x| x == *c)));
+    if !has(&own.join("cgroup.controllers")) {
+        return None;
+    }
+    // Started again in the same place, or put there by systemd.
+    let (top, inner) = if own.ends_with("gate") { (own.parent()?.to_path_buf(), own.to_path_buf()) } else { (own.to_path_buf(), own.join("gate")) };
+    let me = std::process::id().to_string();
+    let go = || -> io::Result<()> {
+        // A group that hands out memory to others can't have programs of its own, this one included.
+        if inner != own {
+            fs::create_dir_all(&inner)?;
+            fs::write(inner.join("cgroup.procs"), &me)?;
+        }
+        fs::write(top.join("cgroup.subtree_control"), "+memory +pids")
+    };
+    if go().is_ok() {
+        return Some(top);
+    }
+    if inner != own {
+        let _ = fs::write(own.join("cgroup.procs"), &me);
+        let _ = fs::remove_dir(&inner);
+    }
+    None
+}
+
+/// One command's control group. Ending it ends everything in it.
+struct Group(PathBuf);
+impl Group {
+    fn new(top: &Path, megabytes: u64) -> io::Result<Self> {
+        let g = Self(top.join(format!("ask-{}", std::process::id())));
+        fs::create_dir(&g.0)?;
+        fs::write(g.0.join("memory.max"), (megabytes << 20).to_string())?;
+        fs::write(g.0.join("pids.max"), THREADS.to_string())?;
+        // Not everywhere: no swap to spill into, and all of it goes at once.
+        let _ = fs::write(g.0.join("memory.swap.max"), "0");
+        let _ = fs::write(g.0.join("memory.oom.group"), "1");
+        Ok(g)
+    }
+    fn went_over(&self) -> bool {
+        let text = fs::read_to_string(self.0.join("memory.events")).unwrap_or_default();
+        text.lines().any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n.trim() != "0"))
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = fs::write(self.0.join("cgroup.kill"), "1");
+        for _ in 0..200 {
+            if fs::remove_dir(&self.0).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
 
 /// The gate starts itself again with this, so the limits are on before the command exists.
 pub fn command(b: &Bounds, run: &[String]) -> Result<Command> {
@@ -74,6 +147,9 @@ pub fn command(b: &Bounds, run: &[String]) -> Result<Command> {
     if b.udp {
         c.arg("--udp");
     }
+    if let Some(g) = &b.group {
+        c.arg("--group").arg(g);
+    }
     c.arg("--megabytes").arg(b.megabytes.to_string()).arg("--").args(run);
     Ok(c)
 }
@@ -89,12 +165,13 @@ pub async fn hold(b: &Bounds, run: &[String]) -> Result<i32> {
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
     let mut told = signal(SignalKind::terminate())?;
     let gate = rustix::process::getppid();
-    let outer = command(b, run)?;
+    let own = b.group.as_ref().map(|g| Group::new(g, b.megabytes)).transpose()?;
+    let outer = command(&Bounds { group: own.as_ref().map(|g| g.0.clone()), ..b.clone() }, run)?;
     let mut args = outer.get_args();
     let mut c = Command::new(outer.get_program());
     c.args(args.next()).arg("--held").args(args);
     let mut child = c.spawn()?;
-    let code = loop {
+    let mut code = loop {
         tokio::select! {
             _ = told.recv() => break 143,
             () = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -113,6 +190,10 @@ pub async fn hold(b: &Bounds, run: &[String]) -> Result<i32> {
             break TOO_MUCH;
         }
     };
+    if own.is_some_and(|g| g.went_over()) {
+        eprintln!("stopped a request: it reached {} MB of memory", b.megabytes);
+        code = TOO_MUCH;
+    }
     // Whatever is started while this runs is caught by the next round.
     for _ in 0..200 {
         let left = below(std::process::id());
@@ -158,12 +239,11 @@ fn below(top: u32) -> Vec<u32> {
 }
 #[cfg(target_os = "linux")]
 fn memory(pid: u32) -> u64 {
-    let pages = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok().and_then(|s| {
-        let mut n = s.split(' ').skip(1).map(|x| x.parse::<u64>().unwrap_or(0));
-        // What several programs share would count again for each.
-        Some(n.next()?.saturating_sub(n.next()?))
-    });
-    pages.unwrap_or(0) * rustix::param::page_size() as u64
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    // Its own, and what it shares with others, which counts for each of them. Files it has open don't,
+    // because the kernel can drop those at any time.
+    let kb = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok()).unwrap_or(0);
+    (kb("RssAnon:") + kb("RssShmem:")) << 10
 }
 
 /// Limits for each program on its own, which hold between two looks at the whole.
@@ -186,6 +266,10 @@ pub fn enter(b: &Bounds, run: &[String]) -> Result<()> {
 
     use anyhow::Context;
     use landlock::{ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope, path_beneath_rules};
+    if let Some(g) = &b.group {
+        // Before the limits below, which close this door. Everything it starts is in there too.
+        fs::write(g.join("cgroup.procs"), std::process::id().to_string())?;
+    }
     limits(b.megabytes)?;
     // Version 4 is the first that covers the network, and 6 the first that covers signals, without which
     // it could end the gate. Anything older is refused, not worked around.
@@ -220,10 +304,10 @@ fn sockets(network: bool, udp: bool) -> Vec<seccompiler::sock_filter> {
     const FROM: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
     const RETURN: u16 = 0x06;
     #[cfg(target_arch = "x86_64")]
-    const HERE: (u32, u32) = (0xc000_003e, 41);
+    const HERE: (u32, u32, [u32; 2]) = (0xc000_003e, 41, [319, 29]);
     #[cfg(target_arch = "aarch64")]
-    const HERE: (u32, u32) = (0xc000_00b7, 198);
-    let (arch, socket) = HERE;
+    const HERE: (u32, u32, [u32; 2]) = (0xc000_00b7, 198, [279, 194]);
+    let (arch, socket, [memfd, shmget]) = HERE;
     let (nr, args) = (0, |n: u32| 16 + 8 * n);
 
     #[derive(Clone, Copy)]
@@ -242,6 +326,10 @@ fn sockets(network: bool, udp: bool) -> Vec<seccompiler::sock_filter> {
         // The same calls under other numbers, and io_uring, which opens sockets without this one.
         (FROM, 0x4000_0000, Deny, Next),
         (EQ, 425, Deny, Next),
+        // Memory that belongs to no program, so nobody would count it, and some of it outlives them all.
+        (EQ, memfd, Deny, Next),
+        (EQ, 447, Deny, Next),
+        (EQ, shmget, Deny, Next),
         (EQ, socket, Next, Allow),
     ];
     if network {
@@ -283,4 +371,39 @@ fn sockets(network: bool, udp: bool) -> Vec<seccompiler::sock_filter> {
 #[cfg(not(target_os = "linux"))]
 pub fn enter(_: &Bounds, _: &[String]) -> Result<()> {
     bail!("programs can only be confined on Linux")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_control_group_is_only_used_where_all_of_it_works() {
+        let d = tempfile::tempdir().unwrap();
+        let own = d.path().join("proteus.service");
+        fs::create_dir(&own).unwrap();
+        assert_eq!(group_in(&own), None);
+        fs::write(own.join("cgroup.controllers"), "cpu pids\n").unwrap();
+        assert_eq!(group_in(&own), None, "no say over memory");
+        fs::write(own.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        // As when other programs are in it: it can't hand anything out, and everything is put back.
+        fs::create_dir(own.join("cgroup.subtree_control")).unwrap();
+        assert_eq!(group_in(&own), None);
+        assert_eq!(fs::read_to_string(own.join("cgroup.procs")).unwrap(), std::process::id().to_string());
+        fs::remove_dir(own.join("cgroup.subtree_control")).unwrap();
+        assert_eq!(group_in(&own), Some(own.clone()));
+        assert_eq!(fs::read_to_string(own.join("cgroup.subtree_control")).unwrap(), "+memory +pids");
+        assert_eq!(fs::read_to_string(own.join("gate/cgroup.procs")).unwrap(), std::process::id().to_string());
+        // Started again from where it moved to.
+        fs::write(own.join("gate/cgroup.controllers"), "memory pids").unwrap();
+        assert_eq!(group_in(&own.join("gate")), Some(own.clone()));
+
+        let g = Group::new(&own, 100).unwrap();
+        assert_eq!(fs::read_to_string(g.0.join("memory.max")).unwrap(), (100 << 20).to_string());
+        assert_eq!(fs::read_to_string(g.0.join("pids.max")).unwrap(), "4096");
+        fs::write(g.0.join("memory.events"), "low 0\nmax 9\noom 0\noom_kill 0\n").unwrap();
+        assert!(!g.went_over());
+        fs::write(g.0.join("memory.events"), "low 0\nmax 9\noom 1\noom_kill 3\n").unwrap();
+        assert!(g.went_over());
+    }
 }

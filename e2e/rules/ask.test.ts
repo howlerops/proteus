@@ -65,10 +65,14 @@ test('a change is built and waits for the person to look', async () => {
 
 test('anything outside the app’s own code is refused, and nothing of it is kept', async () => {
   const e = await editor()
-  for (const [text, why] of [['change the settings', /vite\.config\.ts/], ['add a package', /package\.json/], ['link out', /people\.ts/], ['never works', /didn't work/], ['nothing to do', /a developer should do it/]] as const) {
+  // They hear it in plain words, and the log has the rest.
+  const dev = /^This one needs a developer\. Nothing changed\.$/
+  for (const [text, why, log] of [['change the settings', dev, /only developers may change \S+vite\.config\.ts/], ['add a package', dev, /only developers may change \S+package\.json/], ['link out', dev, /only developers may change \S+people\.ts/], ['never works', /^The AI couldn't get this to work\. Nothing changed\. Ask a developer/, /the app didn't build:\n[^]*\n {2}\| .*index\.tsx/], ['nothing to do', /a developer should do it/, /failed: That needs a new kind of record/]] as const) {
     const a = await e.ask(text)
     assert.deepEqual([a.step, a.files], ['failed', 0], text)
     assert.match(a.note, why)
+    assert.doesNotMatch(a.note, /\/|\.tsx?/)
+    assert.match(w.log(), log)
     assert.equal((await e.api('accept', { id: a.id })).status, 409)
     assert.equal((await send(`${w.app}/__live/look/${a.id}`, { headers: { cookie: e.app } })).status, 404)
   }
@@ -85,7 +89,7 @@ test('it can’t get out of its folder', { skip: !confines && !process.env.CI &&
   assert.equal(got['write here'], 'worked')
   assert.equal(got.secrets, 'none')
   const rest = Object.entries(got).filter(([k]) => k !== 'write here' && k !== 'secrets')
-  assert.equal(rest.length, 9)
+  assert.equal(rest.length, 11)
   for (const [k, v] of rest) assert.match(v, /^refused \((EACCES|EPERM)\)$/, k)
   assert.deepEqual(w.outside, [])
 })
@@ -102,10 +106,33 @@ test('nothing it starts outlives it, and it can’t use up the machine', { skip:
   assert.deepEqual(ticks(), before)
   for (const text of ['eat the memory', 'start hundreds']) {
     const a = await e.ask(text)
-    assert.deepEqual([a.step, /more of the machine/.test(a.note)], ['failed', true], `${text}: ${a.note}`)
+    assert.deepEqual([a.step, a.note], ['failed', 'That was too big for one go. Ask for a smaller part.'], `${text}: ${a.note}`)
   }
+  assert.match(w.log(), /used more of the machine than one request may/)
   assert.equal(spawnSync('pgrep', ['-f', '^sleep 60$']).status, 1)
   assert.equal((await e.ask('show how late')).step, 'ready')
+})
+
+test('memory that programs share, or that belongs to none of them, counts too', { skip: !confines && !process.env.CI && 'this kernel can’t confine programs' }, async () => {
+  const run = (script: string) => new Promise<{ code: number; out: string }>((ok) => {
+    const p = execFile(gateBinary, ['confined', '--megabytes', '300', '--', 'python3', '-S', '-c', script], { timeout: 20_000 }, (_, a, b) => ok({ code: p.exitCode ?? -1, out: a + b }))
+  })
+  const shared = (mb: number) => `
+import mmap, time
+m = mmap.mmap(-1, ${mb} << 20)
+for o in range(0, ${mb} << 20, 4096): m[o] = 1
+time.sleep(${mb > 300 ? 10 : 0.5})
+print('done')`
+  assert.deepEqual(await run(shared(200)), { code: 0, out: 'done\n' })
+  const over = await run(shared(500))
+  assert.equal(over.code, 97)
+  assert.match(over.out, /stopped a request: \d+ programs, \d+ MB/)
+  const odd = await run(`
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+for name, go in [('memfd', lambda: libc.memfd_create(b'x', 0)), ('secret', lambda: libc.syscall(447, 0)), ('shmget', lambda: libc.shmget(0, 4096, 0o1600))]:
+    ctypes.set_errno(0); print(name, go(), ctypes.get_errno())`)
+  assert.equal(odd.out, 'memfd -1 13\nsecret -1 13\nshmget -1 13\n')
 })
 
 test('with a port to its model open, the rest stays shut', { skip: !confines && !process.env.CI && 'this kernel can’t confine programs' }, async () => {
@@ -117,10 +144,14 @@ test('with a port to its model open, the rest stays shut', { skip: !confines && 
   const [model, database] = [await listen(), await listen()]
   // Python, because Node can't ask for the odd kinds of socket.
   const script = `
-import socket, sys
+import ctypes, socket, sys
 def t(name, f):
+    # 13 is what the limits answer. Another number means it failed for a reason of its own.
     try: f(); print(name, 'worked')
-    except OSError as e: print(name, 'refused')
+    except OSError as e: print(name, 'refused' if e.errno == 13 else 'failed %s' % e.errno)
+libc = ctypes.CDLL(None, use_errno=True)
+def ring():
+    if libc.syscall(425, 1, ctypes.create_string_buffer(120)) < 0: raise OSError(ctypes.get_errno(), 'io_uring')
 def go(port, *kind):
     s = socket.socket(*kind); s.settimeout(2); s.connect(('127.0.0.1', port))
 I, S = socket.AF_INET, socket.SOCK_STREAM
@@ -131,10 +162,16 @@ t('database', lambda: go(${database.port}, I, S))
 t('multipath', lambda: go(${database.port}, I, S, 262))
 t('sctp', lambda: go(${database.port}, I, socket.SOCK_SEQPACKET))
 t('raw', lambda: socket.socket(I, socket.SOCK_RAW, 1))
+t('ring', ring)
 t('file', lambda: socket.socket(socket.AF_UNIX, S).connect('${join(w.data, '../socket')}'))
 `
-  const out = await new Promise<string>((ok) => execFile(gateBinary, ['confined', '--port', String(model.port), '--', 'python3', '-S', '-c', script], (_, a, b) => ok(a + b)))
-  assert.deepEqual(out.trim().split('\n'), ['model worked', 'names worked', 'udp refused', 'database refused', 'multipath refused', 'sctp refused', 'raw refused', 'file refused'])
+  const go = (file: string, args: string[]) => new Promise<string[]>((ok) => execFile(file, args, (_, a, b) => ok((a + b).trim().split('\n'))))
+  const python = ['python3', '-S', '-c', script]
+  assert.deepEqual(await go(gateBinary, ['confined', '--port', String(model.port), '--', ...python]), ['model worked', 'names worked', 'udp refused', 'database refused', 'multipath refused', 'sctp refused', 'raw refused', 'ring refused', 'file refused'])
+  // With no limits, none of them is refused that way. Some may not exist on this machine at all.
+  const free = await go(python[0]!, python.slice(1))
+  assert.deepEqual(free.filter((l) => / refused$/.test(l)), [])
+  for (const must of ['udp', 'database', 'file']) assert.ok(free.includes(`${must} worked`), free.join())
   for (const s of [model, database]) s.close()
 })
 
@@ -152,16 +189,26 @@ test('one at a time, it can be stopped, and stopping leaves nothing', async () =
 })
 
 test('someone taken off the list stops their agent, and their previews close', async () => {
+  const CHROME = { accept: 'text/html', 'sec-ch-ua': '"Chromium";v="152"' }
   const e = await editor()
   const a = await e.ask('show how late')
-  const look = await send(`${w.app}/__live/look/${a.id}`, { headers: { cookie: e.app } })
+  const look = () => send(`${w.app}/__live/look/${a.id}`, { headers: { cookie: e.app } })
+  const { location } = (await look()).headers
+  // Looking again leaves nothing more behind.
+  const records = readdirSync(join(w.data, 'previews')).length
+  for (let i = 0; i < 3; i++) assert.equal((await look()).headers.location, location)
+  assert.equal(readdirSync(join(w.data, 'previews')).length, records)
+  const open = (cookie: string) => send(`${w.app}${location}`, { headers: { ...CHROME, cookie } })
+  assert.match((await open(e.app)).text, /<iframe/)
   const other = await editor()
   assert.equal((await send(`${w.app}/__live/look/${a.id}`, { headers: { cookie: other.app } })).status, 404)
+  assert.equal((await open(other.app)).status, 404)
   await e.start('take your time')
   w.cli('remove', '--data', w.data, e.email)
-  w.invite(e.email, 'Ana')
-  const back = await send(`${w.app}${look.headers.location}`, { headers: { cookie: other.app, accept: 'text/html' } })
-  assert.doesNotMatch(back.text, /iframe/)
+  // Back on the list, with a session of their own that works. The old preview still doesn't open.
+  const back = await signIn(send, w, w.invite(e.email, 'Ana'))
+  assert.equal((await send(`${w.app}/`, { headers: { ...CHROME, cookie: back.app } })).headers['cache-control'], 'private, no-store')
+  assert.equal((await open(back.app)).status, 404)
   const jobs = join(w.data, 'ask/jobs')
   for (let i = 0; i < 50 && readdirSync(jobs).length; i++) await new Promise((ok) => setTimeout(ok, 100))
   assert.deepEqual(readdirSync(jobs), [])
@@ -176,7 +223,7 @@ test('kept requests go with the next Send, on top of words changed before and af
   // A developer changes another part of the same file in the meantime.
   w.develop('examples/workshop/apps/web/src/routes/index.tsx', (t) => t.replace('Something went wrong. Try again.', 'Something went wrong. Try that again.'))
   const page = await send(`${w.gate}/send`, { headers: { accept: 'text/html', cookie: e.gate } })
-  assert.match(page.text, /You asked an AI<\/span><ins>add a file/)
+  assert.match(page.text, /You asked an AI<\/span> <ins>add a file/)
   const f = Object.fromEntries([...page.text.matchAll(/name="(token|version)" value="([^"]*)"/g)].map((m) => [m[1], m[2]]))
   const picks = [...page.text.matchAll(/name="pick" value="(\d+)"/g)].map((m) => `pick=${m[1]}`).join('&')
   const from = w.pulls.length

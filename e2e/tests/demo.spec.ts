@@ -30,10 +30,22 @@ test('the demo works with no server behind it', async ({ page }, info) => {
   const ui = page.locator('live-edit')
   await ui.getByRole('button', { name: 'Edit page' }).click()
   await page.getByRole('heading', { level: 1 }).click()
-  await ui.getByLabel('Words').fill("Today's jobs")
+  await ui.getByLabel('Words on the page').fill("Today's jobs")
   await page.screenshot({ path: `shots/${info.project.name}-demo-1.png` })
   await ui.getByRole('button', { name: 'Change', exact: true }).click()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText("Today's jobs")
+
+  // A second one, in a list this time, and then the first one taken back.
+  const typo = page.getByRole('link', { name: 'Custmers' })
+  await typo.click()
+  await ui.getByLabel('Words on the page').fill('Customers')
+  await ui.getByRole('button', { name: 'Change', exact: true }).click()
+  await expect(page.getByRole('link', { name: 'Customers', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText("Today's jobs")
+  await ui.getByRole('button', { name: 'Undo', exact: true }).click()
+  await expect(typo).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText("Today's jobs")
+
   await ui.getByRole('button', { name: /^Changes/ }).click()
   await ui.getByRole('button', { name: 'Send 1' }).click()
   await expect(page.locator('#request')).toContainText('+ <h1 className="text-3xl font-bold">Today\'s jobs</h1>')

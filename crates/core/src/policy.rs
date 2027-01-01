@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// What people may change without writing code. Read from the deployed commit, never from an edit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "Written", rename_all = "camelCase")]
 pub struct Policy {
     /// Attribute and object keys whose string values are shown to people.
     pub words: Vec<String>,
@@ -10,6 +10,35 @@ pub struct Policy {
     pub class_functions: Vec<String>,
     /// Approved style choices. At most one option of each look is on at a time.
     pub looks: Vec<Look>,
+}
+
+/// `proteus.json` as people write it.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Default)]
+struct Written {
+    /// Added to the built-in list. One that starts with `-` is taken out of it.
+    words: Vec<String>,
+    class_functions: Vec<String>,
+    /// Used in place of the built-in ones.
+    looks: Option<Vec<Look>>,
+}
+
+impl From<Written> for Policy {
+    fn from(w: Written) -> Self {
+        let mut p = Self::default();
+        for (list, given) in [(&mut p.words, w.words), (&mut p.class_functions, w.class_functions)] {
+            for g in given {
+                match g.strip_prefix('-') {
+                    Some(out) => list.retain(|x| x != out),
+                    None if list.contains(&g) => {}
+                    None => list.push(g),
+                }
+            }
+        }
+        p.looks = w.looks.unwrap_or(p.looks);
+        p
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,6 +53,16 @@ pub struct Look {
 pub struct LookOption {
     pub name: String,
     pub class: String,
+}
+
+impl Look {
+    pub(crate) fn has(&self, class: &str) -> bool {
+        self.options.iter().any(|o| o.class == class)
+    }
+    /// The option that is on. The last one wins, as in a merge.
+    pub(crate) fn on(&self, classes: &[&str]) -> Option<String> {
+        self.options.iter().rev().find(|o| classes.contains(&o.class.as_str())).map(|o| o.class.clone())
+    }
 }
 
 impl Policy {
@@ -61,7 +100,6 @@ impl Default for Policy {
             "helperText",
             "emptyText",
             "tooltip",
-            "text",
             "children",
         ];
         let looks: [(&str, &[(&str, &str)]); 6] = [
