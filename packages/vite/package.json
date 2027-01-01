@@ -2,6 +2,7 @@
   "name": "@howlerops/proteus-vite",
   "version": "0.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {
@@ -13,7 +14,8 @@
   "files": [
     "dist",
     "core.wasm",
-    "runtime.js"
+    "runtime.js",
+    "THIRD-PARTY-NOTICES.txt"
   ],
   "scripts": {
     "build": "tsc -p .",

@@ -1,6 +1,7 @@
 {
   "name": "proteus",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@10.28.0",
   "engines": {
@@ -12,6 +13,7 @@
     "example": "pnpm --filter @workshop/notices build && pnpm --filter @workshop/web build && PROTEUS_EDITOR_BUILD=yes pnpm --filter @workshop/web build:editor",
     "test": "node --test 'packages/*/test/*.test.ts'",
     "check": "pnpm -r check",
+    "notices": "node scripts/notices.mjs",
     "demo": "pnpm --filter @howlerops/proteus-demo build"
   },
   "devDependencies": {

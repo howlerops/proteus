@@ -2,7 +2,7 @@
 
 Thanks for looking. Two things first:
 
-- **There's no license yet**, so please open an issue before you write code.
+- **Open an issue before you write much code,** so we can agree on it. What you contribute goes under this repo's [MIT license](LICENSE).
 - **Security problems:** don't put the details in an issue. See [Reporting a problem](docs/safety.md#reporting-a-problem).
 
 [AGENTS.md](AGENTS.md) has the layout, the commands, the rules that must never break and how to test. It's written for coding agents and holds for people too.

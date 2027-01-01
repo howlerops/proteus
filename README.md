@@ -4,7 +4,7 @@ Edit a running Vite and React app from the browser, and send the changes back as
 
 Someone who doesn't code opens the real app, taps some text, types new words and sees them in place. Their changes collect in a private list. **Send** turns the ones they pick into one pull request, with a commit for each. Everyone else keeps getting the normal site.
 
-> **Early work.** It runs on the sample app in this repo and on a few small test apps. Nobody has used it on a real product yet, nothing is published to npm or crates.io, and no license has been chosen, so for now you can read it and try it, not reuse it.
+> **Early work.** It runs on the sample app in this repo and on a few small test apps. Nobody has used it on a real product yet, and nothing is published to npm or crates.io.
 
 **Who it's for:** teams with a Vite and React app where product, support or marketing people ask developers for small text and style fixes.
 
@@ -99,3 +99,7 @@ More in [How it works](docs/how-it-works.md).
 - [How it works](docs/how-it-works.md) and [Troubleshooting](docs/troubleshooting.md)
 - For coding agents: [working on Proteus](AGENTS.md) and [adding it to an app](docs/agents/add-to-an-app.md)
 - [Contributing](CONTRIBUTING.md) and the [changelog](CHANGELOG.md)
+
+## License
+
+[MIT](LICENSE). What Proteus is built from keeps its own licenses, listed for [the plugin](packages/vite/THIRD-PARTY-NOTICES.txt) and [the gate](crates/gate/THIRD-PARTY-NOTICES.txt).

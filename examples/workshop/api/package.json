@@ -2,6 +2,7 @@
   "name": "@workshop/server",
   "version": "0.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "exports": "./server.ts",
   "scripts": { "start": "node server.ts" },

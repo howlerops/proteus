@@ -2,6 +2,7 @@
   "name": "@workshop/api",
   "version": "0.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "exports": { ".": "./src/index.ts", "./schema.graphql": "./schema.graphql" },
   "scripts": { "codegen": "graphql-codegen --config codegen.json", "check": "tsc --noEmit -p ." },

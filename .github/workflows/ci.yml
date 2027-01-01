@@ -48,6 +48,7 @@ jobs:
       - run: pnpm example
       - run: pnpm demo
       - run: pnpm check
+      - run: pnpm notices --check
       - run: pnpm test
       - run: cargo build --locked -p proteus-gate
       - name: The normal build holds none of the editor

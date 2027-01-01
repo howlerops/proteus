@@ -86,7 +86,7 @@ Also:
 
 **Style.** Match what's around you. Comments are short and say why. Messages people see are plain sentences with no jargon, and say what to do next. The reason for a failure goes to the gate's log.
 
-**Dependencies.** Few, and only well-known ones. Say why in the pull request.
+**Dependencies.** Few, and only well-known ones. Say why in the pull request. After any change to `Cargo.lock`, run `pnpm notices`, which writes down their licenses.
 
 **This repo is public.** No names, code, data or figures from any real company or app, in code, tests, samples or commits. Samples are made up.
 
@@ -99,4 +99,4 @@ Also:
 
 ## Needs a person
 
-Ask before you: loosen anything under "What must never break", publish a package, make a release, add or change a license, deploy the gate anywhere, use a real token or a real AI model, add a dependency that runs code at install time, or decide whether a change may merge without review.
+Ask before you: loosen anything under "What must never break", publish a package, make a release, change the license or accept a new one in `scripts/notices.mjs`, deploy the gate anywhere, use a real token or a real AI model, add a dependency that runs code at install time, or decide whether a change may merge without review.
